@@ -1,0 +1,937 @@
+use crate::agent::attachments::{base64_encode, content_text_only};
+use crate::agent::tools::{
+    ask_oracle_tool_def, ask_user_tool_def, bash_tool_def, context_prune_tool_def,
+    delegate_tool_def, plan_tool_def, repo_map_tool_def, widget_tool_def,
+};
+use crate::agent::Config;
+use crate::http::{stream_idle_timeout, Client, CANCELLED_ERR, STREAM_ABORTED_ERR};
+use crate::json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// Attempts per transport (stream / non-stream). Kept small on purpose: local
+/// servers fail fast (connection refused) and the fallback path doubles the
+/// budget, so 2 + 2 keeps a dead server error under ~2s instead of ~6s.
+const ATTEMPTS: usize = 2;
+
+fn backoff(attempt: usize) {
+    thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnTimings {
+    pub cache_n: usize,
+    pub prompt_n: usize,
+    pub predicted_n: usize,
+    pub prompt_per_second: f64,
+    pub predicted_per_second: f64,
+}
+
+impl TurnTimings {
+    pub fn cache_hit_ratio(&self) -> Option<f32> {
+        let denom = self.cache_n + self.prompt_n;
+        if denom == 0 {
+            None
+        } else {
+            Some(self.cache_n as f32 / denom as f32)
+        }
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.cache_n > 0
+            || self.prompt_n > 0
+            || self.predicted_n > 0
+            || self.prompt_per_second > 0.1
+            || self.predicted_per_second > 0.1
+    }
+}
+
+pub(crate) struct ChatResult {
+    pub(crate) message: Value,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) completion_tokens: usize,
+    /// "stop", "tool_calls", "length", ... ("" when the server omitted it).
+    pub(crate) finish_reason: String,
+    pub(crate) timings: TurnTimings,
+}
+
+pub(crate) fn is_local_url(base_url: &str) -> bool {
+    let rest = base_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base_url.trim().strip_prefix("https://"))
+        .unwrap_or(base_url.trim());
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority)
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn parse_timings(root: &Value, dst: &mut TurnTimings) {
+    if let Some(t) = root.get("timings") {
+        if let Some(n) = t.get_num("cache_n") {
+            dst.cache_n = n.max(0.0) as usize;
+        }
+        if let Some(n) = t.get_num("prompt_n") {
+            dst.prompt_n = n.max(0.0) as usize;
+        }
+        if let Some(n) = t.get_num("predicted_n") {
+            dst.predicted_n = n.max(0.0) as usize;
+        }
+        if let Some(n) = t.get_num("prompt_per_second") {
+            if n.is_finite() && n >= 0.0 {
+                dst.prompt_per_second = n;
+            }
+        }
+        if let Some(n) = t.get_num("predicted_per_second") {
+            if n.is_finite() && n >= 0.0 {
+                dst.predicted_per_second = n;
+            }
+        }
+    }
+    if dst.cache_n == 0 {
+        if let Some(u) = root.get("usage") {
+            if let Some(cached) = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get_num("cached_tokens"))
+            {
+                dst.cache_n = cached.max(0.0) as usize;
+                let total_pt = u.get_num("prompt_tokens").unwrap_or(0.0).max(0.0) as usize;
+                if dst.prompt_n == 0 && total_pt >= dst.cache_n {
+                    dst.prompt_n = total_pt - dst.cache_n;
+                }
+            }
+        }
+    }
+}
+
+/// Detect degenerate tail repetition loops (period 24..=96 chars repeated >= 8x
+/// immediately at the end with >= 4 distinct non-whitespace chars).
+pub(crate) fn detect_repetition_tail(text: &str) -> bool {
+    let tail_chars: Vec<char> = text.chars().rev().take(900).collect();
+    let n = tail_chars.len();
+    if n < 24 * 8 {
+        return false;
+    }
+    for period in 24..=96 {
+        let span = period * 8;
+        if span > n {
+            break;
+        }
+        let mut all_match = true;
+        for i in 0..period {
+            let expected = tail_chars[i];
+            for rep in 1..8 {
+                if tail_chars[i + rep * period] != expected {
+                    all_match = false;
+                    break;
+                }
+            }
+            if !all_match {
+                break;
+            }
+        }
+        if all_match {
+            let mut distinct = Vec::new();
+            for &c in &tail_chars[..period] {
+                if !c.is_whitespace() && !distinct.contains(&c) {
+                    distinct.push(c);
+                    if distinct.len() >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reasoning text for a message/delta: Qwen4 on Basalt and llama.cpp send
+/// `reasoning_content`; some OpenAI-compatible servers call it `reasoning`.
+fn reasoning_of(v: &Value) -> Option<&str> {
+    v.get_str("reasoning_content")
+        .or_else(|| v.get_str("reasoning"))
+        .filter(|r| !r.is_empty())
+}
+
+/// Strip persisted `reasoning_content` / `reasoning` from assistant messages
+/// belonging to earlier completed user turns, and keep `folk_image` parts
+/// base64-expanded only for the 2 most recent real user turns (protecting
+/// local 30–40B KV cache from screenshot bloat).
+pub(crate) fn prepare_wire_messages(messages: &[Value]) -> Vec<Value> {
+    let real_user_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.get_str("role") == Some("user")
+                && !content_text_only(m).starts_with("<context_summary>")
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let cutoff = real_user_indices.last().copied().unwrap_or(0);
+    let img_keep_from = if real_user_indices.len() >= 2 {
+        real_user_indices[real_user_indices.len() - 2]
+    } else {
+        0
+    };
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i < cutoff && m.get_str("role") == Some("assistant") {
+                if let Value::Obj(pairs) = m {
+                    let filtered: Vec<(String, Value)> = pairs
+                        .iter()
+                        .filter(|(k, _)| k != "reasoning_content" && k != "reasoning")
+                        .cloned()
+                        .collect();
+                    return Value::Obj(filtered);
+                }
+            }
+            if m.get_str("role") == Some("user") {
+                if let Some(Value::Arr(parts)) = m.get("content") {
+                    let expand_images = i >= img_keep_from;
+                    let wire_parts: Vec<Value> = parts
+                        .iter()
+                        .map(|p| {
+                            if p.get_str("type") != Some("folk_image") {
+                                return p.clone();
+                            }
+                            let name = p.get_str("name").unwrap_or("image");
+                            let path_s = p.get_str("path").unwrap_or("");
+                            let mime = p.get_str("mime").unwrap_or("image/png");
+                            if !expand_images {
+                                return Value::obj(vec![
+                                    ("type".into(), Value::str("text")),
+                                    (
+                                        "text".into(),
+                                        Value::str(format!(
+                                            "[Earlier image omitted to preserve KV cache: {name} ({path_s})]"
+                                        )),
+                                    ),
+                                ]);
+                            }
+                            match std::fs::read(path_s) {
+                                Ok(bytes) => {
+                                    let url = format!("data:{mime};base64,{}", base64_encode(&bytes));
+                                    Value::obj(vec![
+                                        ("type".into(), Value::str("image_url")),
+                                        (
+                                            "image_url".into(),
+                                            Value::obj(vec![("url".into(), Value::str(url))]),
+                                        ),
+                                    ])
+                                }
+                                Err(_) => Value::obj(vec![
+                                    ("type".into(), Value::str("text")),
+                                    (
+                                        "text".into(),
+                                        Value::str(format!("[Missing image attachment: {name} ({path_s})]")),
+                                    ),
+                                ]),
+                            }
+                        })
+                        .collect();
+                    if let Value::Obj(pairs) = m {
+                        let replaced: Vec<(String, Value)> = pairs
+                            .iter()
+                            .map(|(k, v)| {
+                                if k == "content" {
+                                    (k.clone(), Value::Arr(wire_parts.clone()))
+                                } else {
+                                    (k.clone(), v.clone())
+                                }
+                            })
+                            .collect();
+                        return Value::Obj(replaced);
+                    }
+                }
+            }
+            m.clone()
+        })
+        .collect()
+}
+
+pub(crate) fn active_tool_defs(
+    depth: usize,
+    include_oracle: bool,
+    include_ask_user: bool,
+) -> Vec<Value> {
+    if depth >= 1 {
+        vec![bash_tool_def(), repo_map_tool_def(), context_prune_tool_def()]
+    } else {
+        let mut defs = vec![
+            bash_tool_def(),
+            repo_map_tool_def(),
+            plan_tool_def(),
+            delegate_tool_def(),
+            widget_tool_def(),
+            context_prune_tool_def(),
+        ];
+        if include_oracle {
+            defs.push(ask_oracle_tool_def());
+        }
+        if include_ask_user {
+            defs.push(ask_user_tool_def());
+        }
+        defs
+    }
+}
+
+pub(crate) fn active_tool_schema_tokens(
+    depth: usize,
+    include_oracle: bool,
+    include_ask_user: bool,
+) -> usize {
+    let arr = Value::arr(active_tool_defs(depth, include_oracle, include_ask_user));
+    arr.to_json().chars().count() / 4
+}
+
+pub(crate) fn chat_body_with_tools(
+    cfg: &Config,
+    messages: &[Value],
+    tools: bool,
+    stream: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+) -> Value {
+    let wire_msgs = prepare_wire_messages(messages);
+    let mut body_pairs: Vec<(String, Value)> = vec![
+        ("model".into(), Value::str(cfg.model.clone())),
+        ("messages".into(), Value::arr(wire_msgs)),
+        ("temperature".into(), Value::num(cfg.temperature)),
+        ("max_tokens".into(), Value::num(cfg.max_tokens as f64)),
+    ];
+    body_pairs.push((
+        "tools".into(),
+        Value::arr(active_tool_defs(cfg.depth, include_oracle, include_ask_user)),
+    ));
+    body_pairs.push((
+        "tool_choice".into(),
+        Value::str(if tools { "auto" } else { "none" }),
+    ));
+    if stream {
+        body_pairs.push(("stream".into(), Value::Bool(true)));
+        body_pairs.push((
+            "stream_options".into(),
+            Value::obj(vec![("include_usage".into(), Value::Bool(true))]),
+        ));
+    }
+    if is_local_url(&cfg.base_url) {
+        body_pairs.push(("cache_prompt".into(), Value::Bool(true)));
+        if cfg.slot_id >= 0 {
+            body_pairs.push(("id_slot".into(), Value::num(cfg.slot_id as f64)));
+        }
+    }
+    // Qwen4 accepts reasoning_effort (none/low/high/xhigh). Only sent when the
+    // user configured one, so servers without the knob keep their default.
+    if !cfg.reasoning_effort.trim().is_empty() {
+        body_pairs.push((
+            "reasoning_effort".into(),
+            Value::str(cfg.reasoning_effort.trim().to_string()),
+        ));
+    }
+    // tools are always declared so the server's grammar parser accepts replies;
+    // "none" forces a plain-text answer for compaction / final messages.
+    Value::obj(body_pairs)
+}
+
+#[cfg(test)]
+pub(crate) fn chat_body(cfg: &Config, messages: &[Value], tools: bool, stream: bool) -> Value {
+    chat_body_with_tools(cfg, messages, tools, stream, cfg.oracle.is_enabled(), false)
+}
+
+pub(crate) fn chat(
+    client: &Client,
+    cfg: &Config,
+    messages: &[Value],
+    tools: bool,
+    cancel: Option<&AtomicBool>,
+    on_delta: &dyn Fn(&str),
+    on_reasoning: &dyn Fn(&str),
+) -> Result<ChatResult, String> {
+    chat_with_tools(
+        client,
+        cfg,
+        messages,
+        tools,
+        cfg.oracle.is_enabled(),
+        false,
+        cancel,
+        on_delta,
+        on_reasoning,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_with_tools(
+    client: &Client,
+    cfg: &Config,
+    messages: &[Value],
+    tools: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+    cancel: Option<&AtomicBool>,
+    on_delta: &dyn Fn(&str),
+    on_reasoning: &dyn Fn(&str),
+) -> Result<ChatResult, String> {
+    let mut stream_err: Option<String> = None;
+    let emitted_any = AtomicBool::new(false);
+    if cfg.stream {
+        let tracked_delta = |t: &str| {
+            if !t.is_empty() {
+                emitted_any.store(true, Ordering::Relaxed);
+            }
+            on_delta(t);
+        };
+        let tracked_reasoning = |t: &str| {
+            if !t.is_empty() {
+                emitted_any.store(true, Ordering::Relaxed);
+            }
+            on_reasoning(t);
+        };
+        match chat_stream(
+            client,
+            cfg,
+            messages,
+            tools,
+            include_oracle,
+            include_ask_user,
+            cancel,
+            &tracked_delta,
+            &tracked_reasoning,
+        ) {
+            Ok(r) => return Ok(r),
+            Err(e) if e == CANCELLED_ERR => return Err(CANCELLED_ERR.to_string()),
+            Err(e) if e.contains("repetition loop") => return Err(e),
+            Err(e) if is_client_http_err(&e) => return Err(e),
+            Err(e) if emitted_any.load(Ordering::Relaxed) => return Err(e),
+            Err(e) => stream_err = Some(e),
+        }
+    }
+    match chat_nonstreaming(
+        client,
+        cfg,
+        messages,
+        tools,
+        include_oracle,
+        include_ask_user,
+        cancel,
+        on_reasoning,
+    ) {
+        Ok(r) => Ok(r),
+        Err(e) if e == CANCELLED_ERR => Err(CANCELLED_ERR.to_string()),
+        Err(e) => match stream_err {
+            Some(se) if !e.contains(&se) && err_cause(&e) != err_cause(&se) => {
+                Err(format!("{} (stream: {})", e, se))
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+fn is_client_http_err(e: &str) -> bool {
+    if let Some(rest) = e.strip_prefix("HTTP ") {
+        if let Some(code_str) = rest.split(':').next() {
+            if let Ok(code) = code_str.trim().parse::<u16>() {
+                return (400..500).contains(&code);
+            }
+        }
+    }
+    false
+}
+
+/// The underlying cause of a chat error (text after the last "attempts: ").
+fn err_cause(e: &str) -> &str {
+    e.rsplit("attempts: ").next().unwrap_or(e).trim()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_nonstreaming(
+    client: &Client,
+    cfg: &Config,
+    messages: &[Value],
+    tools: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+    cancel: Option<&AtomicBool>,
+    on_reasoning: &dyn Fn(&str),
+) -> Result<ChatResult, String> {
+    let body = chat_body_with_tools(cfg, messages, tools, false, include_oracle, include_ask_user);
+    let mut last_err = String::new();
+    for attempt in 0..ATTEMPTS {
+        match client.post_cancelable("/chat/completions", &body, cancel) {
+            Ok((200, bytes)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let v = crate::json::parse(&text)
+                    .map_err(|e| format!("invalid JSON from server: {}", e))?;
+                let choice = v
+                    .get("choices")
+                    .and_then(|c| c.as_arr())
+                    .and_then(|a| a.first())
+                    .ok_or("no choices in response")?;
+                let message = choice
+                    .get("message")
+                    .cloned()
+                    .ok_or("no message in choice")?;
+                if let Some(r) = reasoning_of(&message) {
+                    on_reasoning(r);
+                }
+                let finish_reason = choice.get_str("finish_reason").unwrap_or("").to_string();
+                let usage = v.get("usage");
+                let mut timings = TurnTimings::default();
+                parse_timings(&v, &mut timings);
+                return Ok(ChatResult {
+                    message,
+                    prompt_tokens: usage
+                        .and_then(|u| u.get_num("prompt_tokens"))
+                        .unwrap_or(0.0) as usize,
+                    completion_tokens: usage
+                        .and_then(|u| u.get_num("completion_tokens"))
+                        .unwrap_or(0.0) as usize,
+                    finish_reason,
+                    timings,
+                });
+            }
+            Ok((status, bytes)) if status >= 500 => {
+                last_err = format!(
+                    "HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&bytes).into_owned()
+                );
+                if attempt + 1 < ATTEMPTS {
+                    backoff(attempt);
+                }
+            }
+            Ok((status, bytes)) => {
+                return Err(format!(
+                    "HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&bytes).into_owned()
+                ));
+            }
+            Err(e) if e == CANCELLED_ERR => return Err(CANCELLED_ERR.to_string()),
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < ATTEMPTS {
+                    backoff(attempt);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "chat request failed after {} attempts: {}",
+        ATTEMPTS, last_err
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_stream(
+    client: &Client,
+    cfg: &Config,
+    messages: &[Value],
+    tools: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+    cancel: Option<&AtomicBool>,
+    on_delta: &dyn Fn(&str),
+    on_reasoning: &dyn Fn(&str),
+) -> Result<ChatResult, String> {
+    let body = chat_body_with_tools(cfg, messages, tools, true, include_oracle, include_ask_user);
+    let idle = stream_idle_timeout();
+    let mut last_err = String::new();
+    for attempt in 0..ATTEMPTS {
+        let mut content = String::new();
+        // (index, id, name, arguments) in arrival order; sorted by index later.
+        let mut calls: Vec<(usize, String, String, String)> = Vec::new();
+        let mut prompt_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut timings = TurnTimings::default();
+        let mut finish_reason = String::new();
+        let mut saw_choice = false;
+        // accumulated reasoning is persisted on the assistant message
+        // (reasoning_content) so reloaded sessions keep their Thinking chip
+        let mut reasoning = String::new();
+        let repeat_abort = AtomicBool::new(false);
+        let mut last_content_check = 0usize;
+        let mut last_reasoning_check = 0usize;
+        let mut on_data = |payload: &[u8]| {
+            let Ok(v) = crate::json::parse(std::str::from_utf8(payload).unwrap_or("")) else {
+                return;
+            };
+            // Usage and llama.cpp/Basalt timings may arrive in a final chunk
+            // with `choices: []` (include_usage) or alongside the final delta.
+            if let Some(u) = v.get("usage") {
+                if let Some(pt) = u.get_num("prompt_tokens") {
+                    prompt_tokens = pt.max(0.0) as usize;
+                }
+                if let Some(ct) = u.get_num("completion_tokens") {
+                    completion_tokens = ct.max(0.0) as usize;
+                }
+            }
+            parse_timings(&v, &mut timings);
+            let Some(choice) = v
+                .get("choices")
+                .and_then(|c| c.as_arr())
+                .and_then(|a| a.first())
+            else {
+                return;
+            };
+            saw_choice = true;
+            if let Some(fr) = choice.get_str("finish_reason") {
+                if !fr.is_empty() {
+                    finish_reason = fr.to_string();
+                }
+            }
+            let Some(delta) = choice.get("delta") else {
+                return;
+            };
+            if let Some(text) = delta.get_str("content") {
+                if !text.is_empty() {
+                    content.push_str(text);
+                    on_delta(text);
+                    if content.len().saturating_sub(last_content_check) >= 512 {
+                        last_content_check = content.len();
+                        if detect_repetition_tail(&content) {
+                            repeat_abort.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = reasoning_of(delta) {
+                reasoning.push_str(r);
+                on_reasoning(r);
+                if reasoning.len().saturating_sub(last_reasoning_check) >= 512 {
+                    last_reasoning_check = reasoning.len();
+                    if detect_repetition_tail(&reasoning) {
+                        repeat_abort.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(tc) = delta.get("tool_calls").and_then(|t| t.as_arr()) {
+                for part in tc {
+                    let idx = part.get_num("index").unwrap_or(0.0) as usize;
+                    let entry = calls
+                        .iter_mut()
+                        .find(|(i, ..)| *i == idx)
+                        .map(|e| (&mut e.1, &mut e.2, &mut e.3));
+                    let (id, name, args) = match entry {
+                        Some(e) => e,
+                        None => {
+                            calls.push((idx, String::new(), String::new(), String::new()));
+                            let e = calls.last_mut().unwrap();
+                            (&mut e.1, &mut e.2, &mut e.3)
+                        }
+                    };
+                    if let Some(s) = part.get_str("id") {
+                        if !s.is_empty() && id.is_empty() {
+                            *id = s.to_string();
+                        }
+                    }
+                    if let Some(f) = part.get("function") {
+                        if let Some(n) = f.get_str("name") {
+                            if !n.is_empty() && name.as_str() != n {
+                                if name.is_empty() {
+                                    *name = n.to_string();
+                                } else if !name.ends_with(n) {
+                                    name.push_str(n);
+                                }
+                            }
+                        }
+                        if let Some(a) = f.get_str("arguments") {
+                            args.push_str(a);
+                        }
+                    }
+                }
+            }
+        };
+        let res = client.post_stream_with_options(
+            "/chat/completions",
+            &body,
+            cancel,
+            Some(&repeat_abort),
+            idle,
+            &mut on_data,
+        );
+        match res {
+            Ok((200, _)) => {
+                if !saw_choice {
+                    return Err("server returned no SSE events".into());
+                }
+                let mut pairs: Vec<(String, Value)> = vec![
+                    ("role".into(), Value::str("assistant")),
+                    ("content".into(), Value::str(content.clone())),
+                ];
+                if !reasoning.is_empty() {
+                    pairs.push((
+                        "reasoning_content".into(),
+                        Value::str(std::mem::take(&mut reasoning)),
+                    ));
+                }
+                if !calls.is_empty() {
+                    calls.sort_by(|a, b| a.0.cmp(&b.0));
+                    let arr = calls
+                        .iter()
+                        .map(|(_, id, name, args)| {
+                            Value::obj(vec![
+                                ("id".into(), Value::str(id.clone())),
+                                ("type".into(), Value::str("function")),
+                                (
+                                    "function".into(),
+                                    Value::obj(vec![
+                                        ("name".into(), Value::str(name.clone())),
+                                        ("arguments".into(), Value::str(args.clone())),
+                                    ]),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    pairs.push(("tool_calls".into(), Value::arr(arr)));
+                }
+                return Ok(ChatResult {
+                    message: Value::obj(pairs),
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason: std::mem::take(&mut finish_reason),
+                    timings,
+                });
+            }
+            Err(e) if e == STREAM_ABORTED_ERR => {
+                return Err("model entered a degenerate repetition loop (aborted early)".into());
+            }
+            Ok((status, bytes)) if status >= 500 => {
+                last_err = format!(
+                    "HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&bytes).into_owned()
+                );
+                if attempt + 1 < ATTEMPTS {
+                    backoff(attempt);
+                }
+            }
+            Ok((status, bytes)) => {
+                return Err(format!(
+                    "HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&bytes).into_owned()
+                ));
+            }
+            Err(e) if e == CANCELLED_ERR => return Err(CANCELLED_ERR.to_string()),
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < ATTEMPTS {
+                    backoff(attempt);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "streaming chat request failed after {} attempts: {}",
+        ATTEMPTS, last_err
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msgs() -> Vec<Value> {
+        vec![Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("hi")),
+        ])]
+    }
+
+    #[test]
+    fn chat_body_omits_reasoning_effort_unless_set() {
+        let cfg = Config::default();
+        let body = chat_body(&cfg, &msgs(), true, true);
+        assert_eq!(body.get_str("model"), Some("Qwen4-35B-A3B"));
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body.get_str("tool_choice"), Some("auto"));
+        assert_eq!(body.get("stream"), Some(&Value::Bool(true)));
+        let tools = body.get("tools").and_then(|t| t.as_arr()).unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("function").and_then(|f| f.get_str("name")))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["bash", "repo_map", "plan", "delegate", "widget", "context_prune"]
+        );
+    }
+
+    #[test]
+    fn subagent_chat_body_scopes_tools_to_bash_and_prune() {
+        let mut cfg = Config::default();
+        cfg.depth = 1;
+        let body = chat_body(&cfg, &msgs(), true, true);
+        let tools = body.get("tools").and_then(|t| t.as_arr()).unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("function").and_then(|f| f.get_str("name")))
+            .collect();
+        assert_eq!(names, vec!["bash", "repo_map", "context_prune"]);
+    }
+
+    #[test]
+    fn chat_body_sends_reasoning_effort_for_qwen() {
+        let mut cfg = Config::default();
+        cfg.reasoning_effort = "none".into();
+        let body = chat_body(&cfg, &msgs(), false, false);
+        assert_eq!(body.get_str("reasoning_effort"), Some("none"));
+        assert_eq!(body.get_str("tool_choice"), Some("none"));
+        assert!(body.get("stream").is_none());
+        cfg.reasoning_effort = "  high  ".into();
+        let body = chat_body(&cfg, &msgs(), true, true);
+        assert_eq!(body.get_str("reasoning_effort"), Some("high"));
+    }
+
+    #[test]
+    fn prepare_wire_messages_strips_only_prior_turn_reasoning() {
+        let messages = vec![
+            Value::obj(vec![
+                ("role".into(), Value::str("system")),
+                ("content".into(), Value::str("sys")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("user")),
+                ("content".into(), Value::str("turn 1")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("assistant")),
+                ("reasoning_content".into(), Value::str("old secret thought")),
+                ("content".into(), Value::str("answer 1")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("user")),
+                ("content".into(), Value::str("turn 2")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("assistant")),
+                ("reasoning_content".into(), Value::str("fresh thought")),
+                ("reasoning".into(), Value::str("fresh thought alt")),
+                ("content".into(), Value::str("calling tool")),
+            ]),
+        ];
+        let wire = prepare_wire_messages(&messages);
+        assert!(wire[2].get("reasoning_content").is_none());
+        assert_eq!(wire[2].get_str("content"), Some("answer 1"));
+        assert_eq!(wire[4].get_str("reasoning_content"), Some("fresh thought"));
+        assert_eq!(wire[4].get_str("reasoning"), Some("fresh thought alt"));
+    }
+
+    #[test]
+    fn prepare_wire_messages_evicts_older_images_for_kv_cache() {
+        let img_path = std::env::temp_dir().join(format!("folk-wire-img-{}.png", std::process::id()));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 24]);
+        std::fs::write(&img_path, &png).unwrap();
+        let att = crate::agent::Attachment {
+            name: "s.png".into(),
+            saved_path: img_path.clone(),
+            bytes: png.len(),
+            kind: crate::agent::AttachmentKind::Image {
+                mime: "image/png".into(),
+                width: Some(1),
+                height: Some(1),
+            },
+            inline_text: None,
+        };
+        let msgs = vec![
+            Value::obj(vec![
+                ("role".into(), Value::str("system")),
+                ("content".into(), Value::str("sys")),
+            ]),
+            crate::agent::build_user_message("turn 1", &[att.clone()]),
+            crate::agent::build_user_message("turn 2", &[att.clone()]),
+            crate::agent::build_user_message("turn 3", &[att]),
+        ];
+        let wire = prepare_wire_messages(&msgs);
+        let _ = std::fs::remove_file(&img_path);
+        let t1 = wire[1].get("content").unwrap().as_arr().unwrap();
+        assert_eq!(t1[1].get_str("type"), Some("text"));
+        assert!(t1[1].get_str("text").unwrap().contains("omitted to preserve KV cache"));
+        let t2 = wire[2].get("content").unwrap().as_arr().unwrap();
+        assert_eq!(t2[1].get_str("type"), Some("image_url"));
+        let t3 = wire[3].get("content").unwrap().as_arr().unwrap();
+        assert_eq!(t3[1].get_str("type"), Some("image_url"));
+    }
+
+    #[test]
+    fn chat_body_adds_stream_options_and_local_cache_prompt_only() {
+        let mut cfg = Config::default();
+        cfg.slot_id = 2;
+        let body = chat_body(&cfg, &msgs(), true, true);
+        assert_eq!(
+            body.get("stream_options")
+                .and_then(|o| o.get("include_usage")),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(body.get("cache_prompt"), Some(&Value::Bool(true)));
+        assert_eq!(body.get_num("id_slot"), Some(2.0));
+
+        cfg.base_url = "http://10.0.0.5:8082/v1".into();
+        let remote = chat_body(&cfg, &msgs(), true, false);
+        assert!(remote.get("stream_options").is_none());
+        assert!(remote.get("cache_prompt").is_none());
+        assert!(remote.get("id_slot").is_none());
+        assert!(is_local_url("http://localhost:8082/v1"));
+        assert!(is_local_url("http://[::1]:8082/v1"));
+        assert!(!is_local_url("http://192.168.1.2:8082/v1"));
+    }
+
+    #[test]
+    fn parse_timings_supports_llama_and_openai_cached_tokens() {
+        let llama = crate::json::parse(
+            r#"{"timings":{"cache_n":4200,"prompt_n":800,"predicted_n":120,"prompt_per_second":390.5,"predicted_per_second":55.2}}"#,
+        )
+        .unwrap();
+        let mut t = TurnTimings::default();
+        parse_timings(&llama, &mut t);
+        assert_eq!(t.cache_n, 4200);
+        assert_eq!(t.prompt_n, 800);
+        assert!((t.cache_hit_ratio().unwrap() - 0.84).abs() < 0.001);
+
+        let openai = crate::json::parse(
+            r#"{"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":750}}}"#,
+        )
+        .unwrap();
+        let mut t2 = TurnTimings::default();
+        parse_timings(&openai, &mut t2);
+        assert_eq!(t2.cache_n, 750);
+        assert_eq!(t2.prompt_n, 250);
+        assert!((t2.cache_hit_ratio().unwrap() - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn detect_repetition_tail_flags_loops_not_tables() {
+        let unit = "Checking file foo.rs line 42 again. ";
+        let loop_text = format!("intro {}\n{}", "a", unit.repeat(9));
+        assert!(detect_repetition_tail(&loop_text));
+        let utf8_unit = "Analisando módulo café.rs linha 12. ";
+        assert!(detect_repetition_tail(&utf8_unit.repeat(9)));
+
+        let table = "| col | val |\n|-----|-----|\n".repeat(12);
+        let dashes = "----------------------------------------".repeat(8);
+        assert!(!detect_repetition_tail(&dashes));
+        // Distinct short non-loop text must not trigger
+        assert!(!detect_repetition_tail("normal reply with unique words."));
+        let _ = table;
+    }
+}

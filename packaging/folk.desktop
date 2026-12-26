@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Folk
+GenericName=Local agent
+Comment=Local coding agent for your files and your model
+Exec=folk-gui
+Icon=folk
+Terminal=false
+Categories=Development;
+StartupWMClass=folk
+Keywords=folk;agent;llm;local;coding;

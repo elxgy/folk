@@ -1,0 +1,48 @@
+# Personal PKGBUILD for folk (Arch/CachyOS). Packages the local tree with cargo.
+# Build (from the packaging dir):   cd packaging && makepkg -f
+# Install (needs root):             sudo pacman -U packaging/folk-0.2.0-1-x86_64.pkg.tar.zst
+# The registry cache must be warm: the release build runs with --offline first.
+pkgname=folk
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Local-model coding agent: CLI, daemon, MCP/ACP/web, egui desktop app"
+arch=('x86_64')
+license=('MIT')
+conflicts=('minag')
+replaces=('minag')
+options=('!strip')
+makedepends=('cargo')
+optdepends=(
+    'opencode: optional read-only Oracle advisor CLI'
+    'poppler: PDF text and scanned page extraction for attachments'
+    'zenity: GTK file picker dialog'
+    'wl-clipboard: Wayland clipboard image paste'
+)
+
+# The PKGBUILD lives in packaging/, while the cargo workspace is one level up.
+# $startdir is the directory containing this PKGBUILD, so resolve the repo root
+# relative to it (works for `makepkg` in packaging/ and `makepkg -D packaging`).
+_repo_root() {
+    cd "$startdir/.." && pwd
+}
+
+build() {
+    local repo
+    repo="$(_repo_root)"
+    cd "$repo"
+    cargo build --release --offline || cargo build --release
+}
+
+package() {
+    local repo
+    repo="$(_repo_root)"
+    install -Dm755 "$repo/target/release/folk" "$pkgdir/usr/bin/folk"
+    install -Dm755 "$repo/target/release/folk-gui" "$pkgdir/usr/bin/folk-gui"
+    install -Dm644 "$repo/packaging/folk.desktop" "$pkgdir/usr/share/applications/folk.desktop"
+    install -Dm644 "$repo/assets/folk-icon-128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/folk.png"
+    install -Dm644 "$repo/assets/folk-icon-512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/folk.png"
+    install -Dm644 "$repo/assets/folk-icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/folk.svg"
+    if [[ -f "$repo/LICENSE" ]]; then
+        install -Dm644 "$repo/LICENSE" "$pkgdir/usr/share/licenses/folk/LICENSE"
+    fi
+}

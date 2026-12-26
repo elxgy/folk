@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+/Cargo.lock.bak
+
+# Local state / machine-specific
+/.folk/
+/.minag/
+/*.log
+
+# Packaging outputs
+/packaging/pkg/
+/packaging/src/
+/packaging/*.pkg.tar.*
+
+# Editors / OS
+.DS_Store
+*.swp

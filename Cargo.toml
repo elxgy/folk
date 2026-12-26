@@ -1,0 +1,25 @@
+[package]
+name = "folk"
+version = "0.2.0"
+edition = "2021"
+
+# The agent core (lib + CLI) is std-only on purpose: hand-rolled JSON and
+# HTTP, no serde/reqwest/tokio — builds offline, no dependency risk.
+# folk-gui (egui/eframe 0.38) is the only binary with dependencies; every
+# surface shares the same agent loop through the library.
+[lib]
+name = "folk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "folk"
+path = "src/main.rs"
+
+[[bin]]
+name = "folk-gui"
+path = "src/gui_main.rs"
+
+[dependencies]
+eframe = "0.38.1"
+egui = "0.38.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
