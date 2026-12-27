@@ -52,7 +52,8 @@ pub fn parse_health(v: &Value) -> ServerHealth {
     let starting = status.eq_ignore_ascii_case("starting");
     let loaded = matches!(v.get("loaded"), Some(Value::Bool(true)));
     let loading = matches!(v.get("loading"), Some(Value::Bool(true)));
-    let asleep = matches!(v.get("asleep"), Some(Value::Bool(true)));
+    let asleep = matches!(v.get("asleep"), Some(Value::Bool(true)))
+        || matches!(v.get("paused"), Some(Value::Bool(true)));
     let percent = v
         .get_num("percent")
         .filter(|n| n.is_finite() && *n >= 0.0)
@@ -97,17 +98,16 @@ pub fn basalt_control(
     action: &str,
     api_key: Option<&str>,
 ) -> Result<String, String> {
-    let path = match action {
-        "sleep" => "/sleep",
-        "wake" => "/wake",
-        "unload" => "/v1/unload",
-        "load" => "/v1/load",
+    let (path, timeout) = match action {
+        "sleep" => ("/sleep", Duration::from_secs(15)),
+        "wake" => ("/wake", Duration::from_secs(30)),
+        "unload" => ("/v1/unload", Duration::from_secs(20)),
+        "load" => ("/v1/load", Duration::from_secs(180)),
         other => return Err(format!("unsupported basalt action: {other}")),
     };
     let root = root_base_url(base_url);
     let client = parse_base_url(&root)?.with_api_key(api_key.map(|s| s.trim().to_string()));
-    let (status, bytes) =
-        client.post_timeout(path, &Value::obj(vec![]), Duration::from_secs(10))?;
+    let (status, bytes) = client.post_timeout(path, &Value::obj(vec![]), timeout)?;
     let text = String::from_utf8_lossy(&bytes).trim().to_string();
     if status == 200 {
         if let Ok(v) = crate::json::parse(&text) {
@@ -177,13 +177,31 @@ pub fn start_local_basalt() -> Result<u32, String> {
 }
 
 pub fn stop_local_basalt() -> Result<usize, String> {
+    let pattern = "[b]asalt.*(--serve|serve --config|serve\\.server)";
     let out = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "[b]asalt.*(--serve|serve --config)"])
+        .args(["-TERM", "-f", pattern])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("failed to stop basalt: {e}"))?;
     match out.status.code() {
-        Some(0) => Ok(1),
+        Some(0) => {
+            // Wait briefly for the server socket to close so the follow-up probe sees it stopped.
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(100));
+                let alive = std::process::Command::new("pgrep")
+                    .args(["-f", pattern])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+            Ok(1)
+        }
         Some(1) => Ok(0),
         _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
     }
@@ -377,5 +395,18 @@ mod tests {
         .unwrap();
         let ha = parse_health(&asleep);
         assert!(ha.loaded && ha.asleep && ha.max_context == 262144);
+
+        let unloaded = crate::json::parse(
+            r#"{"status":"ok","service":"basalt","loaded":false,"loading":false,"model":"Qwen4-35B-A3B","max_context":262144}"#,
+        )
+        .unwrap();
+        let hu = parse_health(&unloaded);
+        assert!(hu.is_basalt && !hu.loaded && !hu.loading && !hu.asleep);
+
+        let paused = crate::json::parse(
+            r#"{"status":"ok","service":"basalt","loaded":true,"loading":false,"paused":true}"#,
+        )
+        .unwrap();
+        assert!(parse_health(&paused).asleep);
     }
 }

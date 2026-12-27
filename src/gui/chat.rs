@@ -91,6 +91,9 @@ impl FolkApp {
                 let h_opt = self.server_health.as_ref();
                 let is_loading = h_opt.map(|h| h.loading || h.starting).unwrap_or(false);
                 let is_asleep = h_opt.map(|h| h.asleep).unwrap_or(false);
+                let is_unloaded = h_opt
+                    .map(|h| h.is_basalt && !h.loaded && !h.loading && !h.starting && !h.asleep)
+                    .unwrap_or(false);
                 let model_pill_txt = if is_loading {
                     match h_opt.and_then(|h| h.percent) {
                         Some(pct) => format!("Loading {pct}%…"),
@@ -98,6 +101,8 @@ impl FolkApp {
                     }
                 } else if is_asleep {
                     format!("{} · asleep", self.server_model)
+                } else if is_unloaded {
+                    format!("{} · unloaded", self.server_model)
                 } else {
                     format!("{}{}", self.server_model, effort_tag)
                 };
@@ -363,7 +368,7 @@ impl FolkApp {
                                     theme().hover_side,
                                 );
                             }
-                            let dot_col = if is_loading || is_asleep {
+                            let dot_col = if is_loading || is_asleep || is_unloaded {
                                 theme().warn
                             } else if !self.probed_once {
                                 theme().faint
@@ -405,6 +410,8 @@ impl FolkApp {
                                         "loading model"
                                     } else if is_asleep {
                                         "asleep (VRAM freed)"
+                                    } else if is_unloaded {
+                                        "model unloaded (VRAM free)"
                                     } else if self.probe_pending {
                                         "probing…"
                                     } else if self.server_ok {
@@ -636,6 +643,8 @@ impl FolkApp {
         let b_loading = h_opt.as_ref().map(|h| h.loading || h.starting).unwrap_or(false);
         let b_asleep = h_opt.as_ref().map(|h| h.asleep).unwrap_or(false);
         let b_is_basalt = h_opt.as_ref().map(|h| h.is_basalt).unwrap_or(false);
+        let b_loaded = h_opt.as_ref().map(|h| h.loaded).unwrap_or(false);
+        let b_unloaded = b_is_basalt && !b_loaded && !b_loading && !b_asleep;
         let b_pending = self.basalt_action_pending;
         let b_has_bin = self.basalt_bin_present;
         let b_server_ok = self.server_ok;
@@ -861,6 +870,8 @@ impl FolkApp {
                                     }
                                 } else if b_asleep {
                                     "Basalt · Asleep".to_string()
+                                } else if b_unloaded {
+                                    "Basalt · Unloaded".to_string()
                                 } else if b_server_ok {
                                     "Basalt · Running".to_string()
                                 } else {
@@ -888,9 +899,19 @@ impl FolkApp {
                                         if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
                                             basalt_act = Some("stop");
                                         }
+                                    } else if b_unloaded {
+                                        if Self::s_button(ui, "mm-b-load", "Load model", None, true) {
+                                            basalt_act = Some("load");
+                                        }
+                                        if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
+                                            basalt_act = Some("stop");
+                                        }
                                     } else if b_server_ok && b_is_basalt {
                                         if Self::s_button(ui, "mm-b-sleep", "Sleep", None, false) {
                                             basalt_act = Some("sleep");
+                                        }
+                                        if Self::s_button(ui, "mm-b-unload", "Unload", None, false) {
+                                            basalt_act = Some("unload");
                                         }
                                         if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
                                             basalt_act = Some("stop");
@@ -3278,11 +3299,7 @@ impl FolkApp {
                                 pick = Some(projects[sel_clamped].clone());
                             }
                         }
-                        let sel_clamped = if projects.is_empty() {
-                            0
-                        } else {
-                            self.picker_sel.min(projects.len() - 1)
-                        };
+                        let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.25);
                         egui::ScrollArea::vertical()
                             .id_salt("picker-list-scroll")
                             .auto_shrink([false, true])
@@ -3296,12 +3313,15 @@ impl FolkApp {
                                         Sense::click(),
                                     );
                                     let hovered = presp.hovered();
-                                    let is_sel = pi == sel_clamped;
-                                    if hovered || is_sel || is_cur {
+                                    if hovered && pointer_moved {
+                                        self.picker_sel = pi;
+                                    }
+                                    let is_sel = pi == self.picker_sel.min(projects.len().saturating_sub(1));
+                                    if hovered || is_sel {
                                         ui.painter().rect_filled(
                                             rect,
                                             CornerRadius::same(theme().r_ctrl),
-                                            if is_sel {
+                                            if hovered {
                                                 theme().sel_side
                                             } else {
                                                 theme().hover_side

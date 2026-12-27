@@ -809,6 +809,7 @@ impl FolkApp {
                     });
                     ui.add_space(12.0);
                 } else {
+                    let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.25);
                     egui::ScrollArea::vertical()
                         .id_salt("palette-scroll")
                         .max_height(336.0)
@@ -819,15 +820,19 @@ impl FolkApp {
                                     Vec2::new(ui.available_width(), 40.0),
                                     Sense::click(),
                                 );
+                                if iresp.hovered() && pointer_moved {
+                                    self.palette_sel = i;
+                                }
                                 if moved && i == next_sel {
                                     ui.scroll_to_rect(r, None);
                                 }
-                                let active = i == next_sel || iresp.hovered();
+                                let cur_sel = i == self.palette_sel.min(filtered.len() - 1);
+                                let active = cur_sel || iresp.hovered();
                                 if active {
                                     ui.painter().rect(
                                         r,
                                         CornerRadius::same(theme().r_ctrl),
-                                        if i == next_sel { theme().sel_side } else { theme().hover_side },
+                                        if iresp.hovered() || cur_sel { theme().sel_side } else { theme().hover_side },
                                         Stroke::NONE,
                                         egui::StrokeKind::Inside,
                                     );

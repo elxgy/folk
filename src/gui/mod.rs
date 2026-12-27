@@ -3986,6 +3986,9 @@ impl FolkApp {
             return;
         }
         self.basalt_action_pending = true;
+        if matches!(action, "start" | "load" | "wake") {
+            self.next_auto_probe = Instant::now() + Duration::from_millis(800);
+        }
         let base = self.cfg.base_url.clone();
         let api_key = (!self.cfg.api_key.is_empty()).then(|| self.cfg.api_key.clone());
         let tx = self.basalt_action_tx.clone();
@@ -4336,6 +4339,14 @@ impl FolkApp {
                 }
                 self.server_model = m.id.clone();
                 self.probed_efforts = m.reasoning_efforts.clone();
+                if let Some(h) = self.server_health.as_mut() {
+                    if m.asleep {
+                        h.asleep = true;
+                    }
+                    if h.is_basalt && m.loaded {
+                        h.loaded = true;
+                    }
+                }
                 if ctx > 0 {
                     self.ctx_window = ctx;
                 }

@@ -220,10 +220,10 @@ pub(crate) fn theme_storm_slate_dark() -> Theme {
         faint: rgb(0x728499),
         hair: rgb(0x283546),
         input_border: rgb(0x344559),
-        hover_side: rgb(0x202c3a),
-        sel_side: rgb(0x29394c),
-        press_side: rgb(0x314358),
-        hover_strong: rgb(0x3e526b),
+        hover_side: rgb(0x273547),
+        sel_side: rgb(0x314358),
+        press_side: rgb(0x3a4f68),
+        hover_strong: rgb(0x475e7a),
         hover_bg: rgb(0x1d2836),
         select: rgb(0x2b445e),
         guide_line: rgba_hex(0x5a6f87, 130),
@@ -354,10 +354,10 @@ pub(crate) fn theme_elbe_nocturne_dark() -> Theme {
     t.code_border = rgb(0x243336);
     t.hair = rgb(0x1e2b2d);
     t.input_border = rgb(0x2b3b3d);
-    t.hover_side = rgb(0x152022);
-    t.sel_side = rgb(0x1d2b2d);
-    t.press_side = rgb(0x243638);
-    t.hover_strong = rgb(0x304548);
+    t.hover_side = rgb(0x1e2c2f);
+    t.sel_side = rgb(0x27383c);
+    t.press_side = rgb(0x31454a);
+    t.hover_strong = rgb(0x3d555b);
     t.hover_bg = rgb(0x131c1e);
     t.select = rgb(0x293b37);
     t.guide_line = rgba_hex(0x526966, 110);
@@ -443,10 +443,10 @@ pub(crate) fn theme_dresden_lantern_dark() -> Theme {
     t.err_bg = rgb(0x261614);
     t.hair = rgb(0x27231f);
     t.input_border = rgb(0x36302b);
-    t.hover_side = rgb(0x191714);
-    t.sel_side = rgb(0x23201c);
-    t.press_side = rgb(0x2c2823);
-    t.hover_strong = rgb(0x3a342e);
+    t.hover_side = rgb(0x24201c);
+    t.sel_side = rgb(0x2f2a25);
+    t.press_side = rgb(0x3a342e);
+    t.hover_strong = rgb(0x494139);
     t.hover_bg = rgb(0x151311);
     t.select = rgb(0x3b2c1e);
     t.guide_line = rgba_hex(0x75685a, 110);
@@ -544,10 +544,10 @@ pub(crate) fn theme_obsidian_dark() -> Theme {
         faint: rgb(0x63636b),
         hair: rgb(0x1f1f23),
         input_border: rgb(0x2a2a30),
-        hover_side: rgb(0x151518),
-        press_side: rgb(0x242429),
-        sel_side: rgb(0x1d1d21),
-        hover_strong: rgb(0x2d2d33),
+        hover_side: rgb(0x1d1d22),
+        press_side: rgb(0x2f2f37),
+        sel_side: rgb(0x26262d),
+        hover_strong: rgb(0x3a3a44),
         hover_bg: rgb(0x131316),
         select: rgb(0x24334f),
         guide_line: rgba_hex(0x3d3d45, 110),

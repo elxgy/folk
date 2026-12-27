@@ -1255,6 +1255,8 @@ impl FolkApp {
             let b_loading = h_opt.as_ref().map(|h| h.loading || h.starting).unwrap_or(false);
             let b_asleep = h_opt.as_ref().map(|h| h.asleep).unwrap_or(false);
             let b_is_basalt = h_opt.as_ref().map(|h| h.is_basalt).unwrap_or(false);
+            let b_loaded = h_opt.as_ref().map(|h| h.loaded).unwrap_or(false);
+            let b_unloaded = b_is_basalt && !b_loaded && !b_loading && !b_asleep;
             let is_local = folk::agent::is_local_url(&self.cfg.base_url);
             let desc = if b_loading {
                 match h_opt.as_ref().and_then(|h| h.percent) {
@@ -1263,6 +1265,8 @@ impl FolkApp {
                 }
             } else if b_asleep {
                 format!("{} · asleep (VRAM freed)", self.server_model)
+            } else if b_unloaded {
+                format!("{} · unloaded (VRAM free)", self.server_model)
             } else if self.server_ok {
                 format!("{} · {} tok", self.server_model, fmt_k(self.ctx_window))
             } else {
@@ -1272,6 +1276,8 @@ impl FolkApp {
                 (theme().warn, "Loading…".to_string(), theme().warn)
             } else if b_asleep {
                 (theme().warn, "Asleep".to_string(), theme().warn)
+            } else if b_unloaded {
+                (theme().warn, "Unloaded".to_string(), theme().warn)
             } else if self.probe_pending {
                 (theme().faint, "Probing…".to_string(), theme().muted)
             } else if self.server_ok {
@@ -1293,6 +1299,11 @@ impl FolkApp {
                         } else if b_asleep {
                             if Self::s_button(ui, "st-b-wake", "Wake", None, false) {
                                 basalt_settings_act = Some("wake");
+                            }
+                            ui.add_space(6.0);
+                        } else if b_unloaded {
+                            if Self::s_button(ui, "st-b-load", "Load", None, false) {
+                                basalt_settings_act = Some("load");
                             }
                             ui.add_space(6.0);
                         } else if self.server_ok && b_is_basalt {
