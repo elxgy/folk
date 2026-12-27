@@ -140,8 +140,13 @@ impl FolkApp {
                 let raw_title = self
                     .cfg
                     .session_dir
-                    .as_ref()
-                    .and_then(|d| session_title(d))
+                    .clone()
+                    .and_then(|d| {
+                        let t = self.cached(format!("title:{d:?}"), || {
+                            session_title(&d).unwrap_or_default()
+                        });
+                        if t.is_empty() { None } else { Some(t) }
+                    })
                     .or_else(|| {
                         self.lines
                             .iter()
@@ -2598,20 +2603,27 @@ impl FolkApp {
                     .collect();
 
                 let out = egui::ScrollArea::vertical()
+                    .id_salt("chat-transcript-scroll")
+                    .auto_shrink([false, false])
                     .scroll_bar_visibility(
-                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .stick_to_bottom(follow)
                     .show(ui, |ui| {
                         let vh = ui.max_rect().height();
-                        ui.horizontal(|ui| {
-                            let free = ui.available_width() - lane_w;
-                            if free > 0.0 {
-                                ui.add_space(free / 2.0);
-                            }
-                            ui.vertical(|ui| {
-                                let col_w = ui.available_width().min(lane_w);
+                        let avail_w = ui.available_width();
+                        let col_w = avail_w.min(lane_w).max(160.0);
+                        let pad_x = ((avail_w - col_w) * 0.5).max(0.0).round() as i8;
+                        Frame::new()
+                            .inner_margin(Margin {
+                                left: pad_x,
+                                right: pad_x,
+                                top: 0,
+                                bottom: 0,
+                            })
+                            .show(ui, |ui| {
                                 ui.set_width(col_w);
+                                ui.set_max_width(col_w);
                                 ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 6.0 };
                                 let lines_empty = self.lines.is_empty();
                                 if lines_empty && !is_running {
@@ -2631,7 +2643,7 @@ impl FolkApp {
                                         );
                                     });
                                     ui.add_space(10.0);
-                                    let hero_w = ui.available_width().min(lane_w);
+                                    let hero_w = col_w;
                                     ui.set_width(hero_w);
                                     self.draft_project_heading(ui);
                                     ui.add_space(12.0);
@@ -2653,6 +2665,7 @@ impl FolkApp {
                                             || s.starts_with("> ")
                                             || s.starts_with("thinking: ")
                                             || s.starts_with("@oracle ")
+                                            || s.starts_with("@loop ")
                                     };
                                     if is_work(&self.lines[i]) {
                                         let start = i;
@@ -2670,8 +2683,11 @@ impl FolkApp {
                                                 start,
                                                 &mut self.expanded_tools,
                                                 &mut self.auto_expanded_tools,
-                                            );
+                                            )
                                         });
+                                        if block_resp.inner {
+                                            follow = false;
+                                        }
                                         if block_match {
                                             let bar = egui::Rect::from_min_size(
                                                 egui::pos2(block_resp.response.rect.min.x - 8.0, block_resp.response.rect.min.y),
@@ -2785,20 +2801,29 @@ impl FolkApp {
                                         let chars: Vec<char> = reasoning.chars().collect();
                                         let start = chars.len().saturating_sub(600);
                                         let tail: String = chars[start..].iter().collect();
-                                        let y0 = ui.cursor().min.y;
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(22.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(tail.trim())
-                                                        .font(f(T_SMALL))
-                                                        .color(theme().muted),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
-                                            );
-                                        });
-                                        let y1 = ui.cursor().min.y;
+                                        let inner_w = (col_w - 22.0).max(120.0);
+                                        let hr = Frame::new()
+                                            .inner_margin(Margin {
+                                                left: 22,
+                                                right: 0,
+                                                top: 0,
+                                                bottom: 0,
+                                            })
+                                            .show(ui, |ui| {
+                                                ui.set_width(inner_w);
+                                                ui.set_max_width(inner_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(tail.trim())
+                                                            .font(f(T_SMALL))
+                                                            .color(theme().muted),
+                                                    )
+                                                    .selectable(true)
+                                                    .wrap(),
+                                                );
+                                            });
+                                        let y0 = hr.response.rect.min.y;
+                                        let y1 = hr.response.rect.max.y;
                                         ui.painter().rect_filled(
                                             egui::Rect::from_min_size(
                                                 egui::pos2(rrect.min.x + 8.0, y0),
@@ -2891,13 +2916,12 @@ impl FolkApp {
                                             );
                                         });
                                     }
-                                    if !partial.is_empty() {
-                                        render_live_markdown(ui, &partial, col_w);
-                                    }
+                                if !partial.is_empty() {
+                                    render_live_markdown(ui, &partial, col_w);
+                                }
                                 }
                                 ui.add_space(8.0);
                             });
-                        });
                     });
 
                 if actions.retry && !is_running {

@@ -770,18 +770,20 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(dir.join("transcript.json")) else {
         return out;
     };
+    let parsed: Vec<Vec<(String, Value)>> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| match json::parse(l) {
+            Ok(Value::Obj(fields)) => Some(fields),
+            _ => None,
+        })
+        .collect();
     let turns = session_turn_summaries(dir);
     let mut turn_idx = 0usize;
     let mut oracle_calls: HashMap<String, String> = HashMap::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(Value::Obj(fields)) = json::parse(line) else {
-            continue;
-        };
-        let role = field_str(&fields, "role").unwrap_or("");
-        let content = field_str(&fields, "content").unwrap_or("");
+    for (msg_i, fields) in parsed.iter().enumerate() {
+        let role = field_str(fields, "role").unwrap_or("");
+        let content = field_str(fields, "content").unwrap_or("");
         match role {
             "user" => {
                 let msg_val = Value::Obj(fields.clone());
@@ -807,16 +809,30 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     .and_then(|(_, v)| v.as_arr())
                     .map(|a| !a.is_empty())
                     .unwrap_or(false);
-                if let Some(r) = field_str(&fields, "reasoning_content")
-                    .or_else(|| field_str(&fields, "reasoning"))
+                // If an internal loop pass ([Second look], [Static check], ...) immediately follows
+                // this assistant message (before the next real user message), it was an intermediate
+                // draft superseded by the loop — keep it collapsed inside the work group instead of
+                // showing two separate agent replies.
+                let followed_by_loop = !has_tool_calls
+                    && parsed
+                        .get(msg_i + 1)
+                        .and_then(|next| {
+                            if field_str(next, "role") != Some("user") {
+                                return None;
+                            }
+                            let txt = agent::content_text_only(&Value::Obj(next.clone()));
+                            Some(is_internal_loop_message(&txt))
+                        })
+                        .unwrap_or(false);
+                if let Some(r) = field_str(fields, "reasoning_content")
+                    .or_else(|| field_str(fields, "reasoning"))
                 {
                     if !r.trim().is_empty() {
                         out.push(format!("thinking: {}", r));
                     }
                 }
                 if !content.trim().is_empty() {
-                    if has_tool_calls {
-                        // Preamble commentary before tool calls — do not emit @turn Done or consume turn_idx.
+                    if has_tool_calls || followed_by_loop {
                         out.push(format!("thinking: {}", content.trim()));
                     } else {
                         out.push(format!("--- final ---\n{}", content));
@@ -832,7 +848,7 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     Some(i) => &content[..i],
                     None => content,
                 };
-                if let Some(kind) = field_str(&fields, "tool_call_id")
+                if let Some(kind) = field_str(fields, "tool_call_id")
                     .and_then(|cid| oracle_calls.remove(cid))
                 {
                     out.push(format!("@oracle {kind} · Oracle\n{cleaned}"));
@@ -1412,6 +1428,11 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("@loop [Second look]:")));
         assert!(!lines.iter().any(|l| l.starts_with("You: [Loop")));
         assert!(!lines.iter().any(|l| l.starts_with("You: [Static")));
+        let finals: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("--- final ---\n"))
+            .collect();
+        assert_eq!(finals, vec!["--- final ---\nfinal"]);
         assert!(!lines.iter().any(|l| l.starts_with("You: [Second")));
         assert_eq!(rewind_transcript_to_last_user(&sess).as_deref(), Some("fix bug"));
         let _ = fs::remove_dir_all(&base);

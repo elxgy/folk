@@ -342,11 +342,10 @@ pub(crate) fn render_work_group(
     idx: usize,
     expanded: &mut HashSet<usize>,
     auto_expanded: &mut HashSet<usize>,
-) {
+) -> bool {
     if group.len() == 1 {
         if let Some(rest) = group[0].strip_prefix("thinking: ") {
-            render_thought_chip(ui, rest, idx, expanded);
-            return;
+            return render_thought_chip(ui, rest, idx, expanded);
         }
     }
     ui.add_space(6.0);
@@ -354,6 +353,7 @@ pub(crate) fn render_work_group(
     let mut non_bash_tool = false;
     let mut n_thoughts = 0usize;
     let mut n_oracle = 0usize;
+    let mut n_loops = 0usize;
     let mut failed: Option<String> = None;
     for l in group {
         if let Some(cmd) = l.strip_prefix("$ ") {
@@ -366,6 +366,7 @@ pub(crate) fn render_work_group(
                 "context_prune ",
                 "ask_user ",
                 "ask_oracle ",
+                "edit_file ",
             ]
             .iter()
             .any(|p| cmd.starts_with(p))
@@ -376,6 +377,8 @@ pub(crate) fn render_work_group(
             n_thoughts += 1;
         } else if l.starts_with("@oracle ") {
             n_oracle += 1;
+        } else if l.starts_with("@loop ") {
+            n_loops += 1;
         } else if let Some(out) = l.strip_prefix("> ") {
             for line in out.lines() {
                 if let Some(code) = line.trim_start().strip_prefix("exit code: ") {
@@ -395,19 +398,19 @@ pub(crate) fn render_work_group(
         expanded.insert(idx);
     }
     let open = expanded.contains(&idx);
-    let row_w = ui.available_width();
-    let (rect, resp) = ui.allocate_at_least(Vec2::new(row_w, 26.0), Sense::click());
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             theme().hover_bg,
-            Stroke::NONE,
-            egui::StrokeKind::Inside,
         );
     }
+    let mut toggled = false;
     if resp.clicked() {
+        toggled = true;
         if open {
             expanded.remove(&idx);
         } else {
@@ -436,6 +439,9 @@ pub(crate) fn render_work_group(
     }
     if n_oracle > 0 {
         parts.push(format!("{n_oracle} oracle"));
+    }
+    if n_loops > 0 {
+        parts.push("refined".to_string());
     }
     let label = if parts.is_empty() {
         "Activity".to_string()
@@ -476,7 +482,7 @@ pub(crate) fn render_work_group(
     }
     if !open {
         ui.add_space(4.0);
-        return;
+        return toggled;
     }
     ui.add_space(4.0);
     let inner_w = (row_w - 28.0).max(120.0);
@@ -484,119 +490,185 @@ pub(crate) fn render_work_group(
     while i < group.len() {
         let l = &group[i];
         if let Some(thought) = l.strip_prefix("thinking: ") {
-            let hr = ui.horizontal(|ui| {
-                ui.add_space(30.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(collapse_ws(thought))
-                            .font(f(T_SMALL))
-                            .color(theme().faint),
-                    )
-                    .selectable(true)
-                    .wrap(),
-                );
-            });
+            let shown_thought = truncate(&collapse_ws(thought), 3000);
+            let hr = Frame::new()
+                .inner_margin(Margin {
+                    left: 28,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(shown_thought)
+                                .font(f(T_SMALL))
+                                .color(theme().muted),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + 22.0, hr.response.rect.min.y),
-                    egui::pos2(rect.min.x + 24.0, hr.response.rect.max.y),
+                    egui::pos2(rect.min.x + 16.0, hr.response.rect.min.y),
+                    egui::pos2(rect.min.x + 18.0, hr.response.rect.max.y),
                 ),
                 CornerRadius::same(1),
                 theme().guide_line,
             );
+            ui.add_space(6.0);
+            i += 1;
+        } else if let Some(loop_note) = l.strip_prefix("@loop ") {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(loop_note)
+                                .font(mono(T_MONO_CAPTION))
+                                .color(theme().faint),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
             ui.add_space(4.0);
             i += 1;
         } else if let Some(oracle_txt) = l.strip_prefix("@oracle ") {
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                ui.vertical(|ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     render_oracle_entry(ui, oracle_txt, inner_w);
                 });
-            });
             i += 1;
         } else if let Some(cmd) = l.strip_prefix("$ ") {
             let out_opt = group.get(i + 1).and_then(|s| s.strip_prefix("> "));
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                Frame::new()
-                    .fill(theme().code_bg)
-                    .stroke(Stroke::new(1.0, theme().code_border))
-                    .corner_radius(CornerRadius::same(theme().r_ctrl))
-                    .inner_margin(Margin::ZERO)
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        Frame::new()
-                            .fill(theme().code_header)
-                            .corner_radius(CornerRadius {
-                                nw: theme().r_ctrl,
-                                ne: theme().r_ctrl,
-                                sw: if out_opt.is_some() { 0 } else { theme().r_ctrl },
-                                se: if out_opt.is_some() { 0 } else { theme().r_ctrl },
-                            })
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.set_width((inner_w - 20.0).max(80.0));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("$ {cmd}"))
-                                            .font(mono(T_MONO_MICRO))
-                                            .color(theme().soft),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                            });
-                        if let Some(out) = out_opt {
-                            let lines: Vec<&str> = out
-                                .lines()
-                                .filter(|sl| !sl.trim_start().starts_with("exit code:"))
-                                .collect();
-                            let cap = 24;
-                            let mut shown =
-                                lines.iter().take(cap).copied().collect::<Vec<_>>().join("\n");
-                            if lines.len() > cap {
-                                shown.push_str(&format!("\n… {} more lines", lines.len() - cap));
-                            }
-                            if !shown.is_empty() {
-                                let (sep, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
-                                ui.painter().rect_filled(sep, CornerRadius::ZERO, theme().hair);
-                                Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    let card_w = (inner_w - 2.0).max(100.0);
+                    Frame::new()
+                        .fill(theme().code_bg)
+                        .stroke(Stroke::new(1.0, theme().code_border))
+                        .corner_radius(CornerRadius::same(theme().r_ctrl))
+                        .inner_margin(Margin::ZERO)
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            let text_w = (card_w - 20.0).max(80.0);
+                            Frame::new()
+                                .fill(theme().code_header)
+                                .corner_radius(CornerRadius {
+                                    nw: theme().r_ctrl,
+                                    ne: theme().r_ctrl,
+                                    sw: if out_opt.is_some() { 0 } else { theme().r_ctrl },
+                                    se: if out_opt.is_some() { 0 } else { theme().r_ctrl },
+                                })
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(text_w);
+                                    ui.set_max_width(text_w);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(shown)
+                                            RichText::new(format!("$ {cmd}"))
                                                 .font(mono(T_MONO_MICRO))
-                                                .color(theme().muted),
+                                                .color(theme().soft),
                                         )
                                         .selectable(true)
                                         .wrap(),
                                     );
                                 });
+                            if let Some(out) = out_opt {
+                                let lines: Vec<&str> = out
+                                    .lines()
+                                    .filter(|sl| !sl.trim_start().starts_with("exit code:"))
+                                    .collect();
+                                let cap = 24;
+                                let mut shown =
+                                    lines.iter().take(cap).copied().collect::<Vec<_>>().join("\n");
+                                if lines.len() > cap {
+                                    shown.push_str(&format!("\n… {} more lines", lines.len() - cap));
+                                }
+                                let shown = truncate(&shown, 3000);
+                                if !shown.is_empty() {
+                                    let (sep, _) =
+                                        ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+                                    ui.painter().rect_filled(sep, CornerRadius::ZERO, theme().hair);
+                                    Frame::new().inner_margin(Margin::symmetric(10, 6)).show(
+                                        ui,
+                                        |ui| {
+                                            ui.set_width(text_w);
+                                            ui.set_max_width(text_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(shown)
+                                                        .font(mono(T_MONO_MICRO))
+                                                        .color(theme().muted),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        },
+                                    );
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                });
             ui.add_space(6.0);
             i += if out_opt.is_some() { 2 } else { 1 };
         } else if let Some(out) = l.strip_prefix("> ") {
-            ui.horizontal(|ui| {
-                ui.add_space(22.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(truncate(out, 600))
-                            .font(mono(T_MONO_MICRO))
-                            .color(theme().muted),
-                    )
-                    .selectable(true)
-                    .wrap(),
-                );
-            });
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate(out, 600))
+                                .font(mono(T_MONO_MICRO))
+                                .color(theme().muted),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
             i += 1;
         } else {
             i += 1;
         }
     }
     ui.add_space(4.0);
+    toggled
 }
 
 pub(crate) fn render_thought_chip(
@@ -604,19 +676,17 @@ pub(crate) fn render_thought_chip(
     rest: &str,
     idx: usize,
     open_thoughts: &mut HashSet<usize>,
-) {
+) -> bool {
     let open = open_thoughts.contains(&idx);
     ui.add_space(4.0);
-    let row_w = ui.available_width();
-    let (rect, resp) = ui.allocate_at_least(Vec2::new(row_w, 28.0), Sense::click());
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             theme().hover_bg,
-            Stroke::NONE,
-            egui::StrokeKind::Inside,
         );
     }
     stroke_icon(
@@ -656,7 +726,9 @@ pub(crate) fn render_thought_chip(
     if resp.has_focus() {
         focus_ring(ui, rect, theme().r_ctrl);
     }
+    let mut toggled = false;
     if resp.clicked() {
+        toggled = true;
         if open {
             open_thoughts.remove(&idx);
         } else {
@@ -664,14 +736,24 @@ pub(crate) fn render_thought_chip(
         }
     }
     if open {
-        let hr = ui.horizontal(|ui| {
-            ui.add_space(22.0);
-            ui.add(
-                egui::Label::new(RichText::new(rest).font(f(T_SMALL)).color(theme().muted))
-                    .selectable(true)
-                    .wrap(),
-            );
-        });
+        let inner_w = (row_w - 22.0).max(120.0);
+        let shown = truncate(rest, 3000);
+        let hr = Frame::new()
+            .inner_margin(Margin {
+                left: 22,
+                right: 0,
+                top: 2,
+                bottom: 2,
+            })
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.add(
+                    egui::Label::new(RichText::new(shown).font(f(T_SMALL)).color(theme().muted))
+                        .selectable(true)
+                        .wrap(),
+                );
+            });
         ui.painter().rect_filled(
             egui::Rect::from_min_max(
                 egui::pos2(rect.min.x + 8.0, hr.response.rect.min.y),
@@ -682,6 +764,7 @@ pub(crate) fn render_thought_chip(
         );
     }
     ui.add_space(4.0);
+    toggled
 }
 
 fn markdown_stream(ui: &mut egui::Ui, rest: &str, col_w: f32) {
@@ -752,7 +835,7 @@ pub(crate) fn render_live_markdown(ui: &mut egui::Ui, rest: &str, col_w: f32) {
         with_alpha(theme().link, alpha),
     );
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(80));
+        .request_repaint_after(std::time::Duration::from_millis(16));
     ui.add_space(4.0);
 }
 

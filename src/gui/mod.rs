@@ -1548,6 +1548,7 @@ impl FolkApp {
                         total,
                         detail,
                     }) => {
+                        run.partial.clear();
                         run.live_subagent =
                             Some(format!("Background pass {pass}/{total} ({mode}): {detail}"));
                         let line = format!("@loop {mode} · {pass}/{total} — {detail}");
@@ -2044,6 +2045,7 @@ impl FolkApp {
                     }
                 }
             });
+        let ctx_bg = self.egui_ctx.clone();
         thread::spawn(move || {
             let _ = agent::run_agent_with_loop(
                 &cfg,
@@ -2053,6 +2055,9 @@ impl FolkApp {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .send(GuiEvent::Agent(e.clone()));
+                    if let Some(ref c) = ctx_bg {
+                        c.request_repaint();
+                    }
                 },
                 AgentHooks {
                     cancel: Some(cancel),
@@ -2066,6 +2071,9 @@ impl FolkApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .send(GuiEvent::Done);
+            if let Some(ref c) = ctx_bg {
+                c.request_repaint();
+            }
         });
     }
 
@@ -2770,6 +2778,12 @@ impl FolkApp {
         v.widgets.open.corner_radius = rc;
         ctx.all_styles_mut(|s| {
             s.visuals = v.clone();
+            let mut scroll = egui::style::ScrollStyle::floating();
+            scroll.bar_width = 6.0;
+            scroll.floating_width = 4.0;
+            scroll.bar_outer_margin = 4.0;
+            scroll.handle_min_length = 28.0;
+            s.spacing.scroll = scroll;
             s.text_styles.insert(egui::TextStyle::Small, f(T_CAPTION));
             s.text_styles.insert(egui::TextStyle::Body, f(T_MICRO));
             s.text_styles.insert(egui::TextStyle::Monospace, mono(T_MONO));
@@ -4999,9 +5013,11 @@ impl eframe::App for FolkApp {
             self.fonts_ready = true;
         }
         let had_events = self.drain_events();
-        if had_events
-            || !self.runs.is_empty()
-            || self.next_run_at.is_some()
+        if had_events {
+            ui.ctx().request_repaint();
+        } else if !self.runs.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if self.next_run_at.is_some()
             || self.probe_pending
             || self.nw_test_pending
         {
@@ -5682,6 +5698,60 @@ mod tests {
             (app.right_panel_left - 1400.0).abs() < 2.0,
             "right panel rect snapped back: left={}",
             app.right_panel_left
+        );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn expanding_large_work_group_keeps_chat_visible_and_bounded() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!(
+            "folk-workgroup-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = false;
+        app.right_panel_open = false;
+        let long_thought = "Checking architecture, files, tools, and tests. ".repeat(180);
+        let long_out = (0..40)
+            .map(|i| format!("src/module_{i}.rs: fn handle_step_{i}() -> Result<(), String>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.lines = vec![
+            "You: can u look at this project and tell me what it is?".to_string(),
+            format!("thinking: {long_thought}"),
+            "$ bash ls -la && cat Cargo.toml".to_string(),
+            format!("> exit code: 0\n{long_out}"),
+            "--- final ---\nThis is folk, a Rust coding agent for local models.".to_string(),
+        ];
+        app.expanded_tools.insert(1);
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 900.0),
+        ));
+        let mut shapes_count = 0usize;
+        let mut max_y = 0.0f32;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                app.transcript(ui);
+            });
+            shapes_count = out.shapes.len();
+            for s in &out.shapes {
+                let b = s.shape.visual_bounding_rect();
+                if b.max.y.is_finite() {
+                    max_y = max_y.max(b.max.y);
+                }
+            }
+            out.textures_delta.clear();
+        }
+        assert!(shapes_count > 5, "expanded transcript rendered no shapes");
+        assert!(
+            max_y > 100.0 && max_y < 4000.0,
+            "expanded work group exploded vertically: max_y={max_y}"
         );
         let _ = fs::remove_dir_all(&app.cfg.workdir);
     }

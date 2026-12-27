@@ -756,11 +756,47 @@ fn run_single_shot_text(
     Ok(res.message.get_str("content").unwrap_or("").trim().to_string())
 }
 
+fn recent_tool_evidence(messages: &[Value], max_chars: usize) -> String {
+    let start = messages
+        .iter()
+        .rposition(|m| {
+            m.get_str("role") == Some("user")
+                && !content_text_only(m).starts_with("[Static check]:")
+                && !content_text_only(m).starts_with("[Second look]:")
+        })
+        .unwrap_or(0);
+    let mut out = String::new();
+    for m in &messages[start..] {
+        if m.get_str("role") == Some("tool") {
+            let txt = content_text_only(m);
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let snippet: String = trimmed.chars().take(900).collect();
+            if !out.is_empty() {
+                out.push_str("\n---\n");
+            }
+            out.push_str(&snippet);
+            if out.chars().count() >= max_chars {
+                break;
+            }
+        }
+    }
+    if out.chars().count() > max_chars {
+        let kept: String = out.chars().take(max_chars).collect();
+        format!("{kept}\n… [truncated]")
+    } else {
+        out
+    }
+}
+
 fn run_critic_once(
     cfg: &Config,
     goal: &str,
     last_answer: &str,
     diff: &str,
+    tool_evidence: &str,
     verify_status: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
@@ -769,13 +805,16 @@ fn run_critic_once(
         (
             "content".into(),
             Value::str(
-                "You are a concise, skeptical code & reasoning reviewer seeing a fresh context without prior trial-and-error. If the goal is completely and accurately satisfied with no concrete bugs, missed edge cases, or unverified claims, reply with exactly: LGTM. Otherwise list only concrete, actionable defects (max 8 bullets).",
+                "You are a concise, skeptical reviewer seeing a fresh context without prior trial-and-error. The agent ran workspace tools whose excerpts may appear below; do NOT complain that full files are missing or accuse the agent of fabricating facts just because only excerpts are shown. If the user's goal is accurately and completely answered with no concrete bugs, factual contradictions against the provided evidence, or missed requirements, reply with exactly: LGTM. Otherwise list only concrete, actionable defects (max 6 bullets).",
             ),
         ),
     ]);
     let mut body = format!("User goal:\n{goal}\n\nCandidate answer:\n{last_answer}");
     if let Some(vs) = verify_status {
         body.push_str(&format!("\n\nAuto-verify check status: {vs}"));
+    }
+    if !tool_evidence.trim().is_empty() {
+        body.push_str(&format!("\n\nTool output excerpts from this turn:\n{tool_evidence}"));
     }
     if !diff.trim().is_empty() {
         body.push_str(&format!("\n\nGit diff:\n{diff}"));
@@ -819,11 +858,12 @@ fn clone_hooks_without_steer(
     }
 }
 
-fn run_pass_with_stats(
+fn run_pass_with_stats_opts(
     cfg: &Config,
     messages: Vec<Value>,
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     hooks: AgentHooks,
+    defer_final: bool,
 ) -> (Result<(), String>, usize, String) {
     let tool_calls = std::sync::atomic::AtomicUsize::new(0);
     let last_final = std::sync::Mutex::new(String::new());
@@ -836,6 +876,9 @@ fn run_pass_with_stats(
                 if let Ok(mut g) = last_final.lock() {
                     *g = text.clone();
                 }
+                if defer_final {
+                    return;
+                }
             }
             _ => {}
         }
@@ -845,6 +888,23 @@ fn run_pass_with_stats(
     let tools = tool_calls.load(Ordering::Relaxed);
     let final_txt = last_final.lock().map(|g| g.clone()).unwrap_or_default();
     (res, tools, final_txt)
+}
+
+fn run_pass_with_stats(
+    cfg: &Config,
+    messages: Vec<Value>,
+    on_event: &(dyn Fn(&AgentEvent) + Sync),
+    hooks: AgentHooks,
+) -> (Result<(), String>, usize, String) {
+    run_pass_with_stats_opts(cfg, messages, on_event, hooks, false)
+}
+
+fn emit_deferred_final(on_event: &(dyn Fn(&AgentEvent) + Sync), text: &str) {
+    if !text.trim().is_empty() {
+        on_event(&AgentEvent::Final {
+            text: text.to_string(),
+        });
+    }
 }
 
 fn interpret_verify_override(
@@ -1043,17 +1103,20 @@ fn run_verify_step(
         for (lbl, cmd, code, tail) in &failures {
             msg.push_str(&format!("\n### {lbl} (`{cmd}`, exit {code})\n{tail}\n"));
         }
-        msg.push_str("\nFix the failures above cleanly and finish.");
+        msg.push_str(
+            "\nFix the failures above cleanly, then write a single, complete, standalone final answer directly to the user without mentioning this check or referencing a prior draft.",
+        );
         let mut msgs = load_latest_messages(cfg, initial);
         msgs.push(Value::obj(vec![
             ("role".into(), Value::str("user")),
             ("content".into(), Value::str(msg)),
         ]));
-        let (res_n, _, ans_n) = run_pass_with_stats(
+        let (res_n, _, ans_n) = run_pass_with_stats_opts(
             cfg,
             msgs,
             on_event,
             clone_hooks_without_steer(cancel, confirm_oracle, confirm_bash, ask_user),
+            true,
         );
         res_n?;
         if !ans_n.trim().is_empty() {
@@ -1078,7 +1141,8 @@ fn run_auto_loop(
     let goal = last_user_goal(&initial);
     let status_before = git_dirty_fingerprint(&cfg.workdir);
 
-    let (res1, tools1, mut last_answer) = run_pass_with_stats(cfg, initial.clone(), on_event, hooks);
+    let (res1, tools1, mut last_answer) =
+        run_pass_with_stats_opts(cfg, initial.clone(), on_event, hooks, true);
     res1?;
     if is_cancelled(&cancel) {
         return Ok(());
@@ -1095,6 +1159,7 @@ fn run_auto_loop(
             .unwrap_or(false)
     };
     if changed.is_empty() && !has_override && tools1 < 3 {
+        emit_deferred_final(on_event, &last_answer);
         return Ok(());
     }
 
@@ -1136,11 +1201,14 @@ fn run_auto_loop(
     } else {
         String::new()
     };
+    let latest_msgs = load_latest_messages(cfg, &initial);
+    let evidence = recent_tool_evidence(&latest_msgs, 4000);
     let critique = match run_critic_once(
         cfg,
         &goal,
         &last_answer,
         &diff,
+        &evidence,
         verify_status,
         cancel.as_deref(),
     ) {
@@ -1154,6 +1222,7 @@ fn run_auto_loop(
                 max_passes,
                 format!("review skipped: {e}"),
             );
+            emit_deferred_final(on_event, &last_answer);
             return Ok(());
         }
     };
@@ -1165,6 +1234,7 @@ fn run_auto_loop(
             max_passes,
             "review returned empty; skipping",
         );
+        emit_deferred_final(on_event, &last_answer);
         return Ok(());
     }
     if critique.trim().to_ascii_uppercase().starts_with("LGTM") {
@@ -1175,6 +1245,7 @@ fn run_auto_loop(
             max_passes,
             "review approved (LGTM)",
         );
+        emit_deferred_final(on_event, &last_answer);
         return Ok(());
     }
     emit_loop(
@@ -1185,21 +1256,22 @@ fn run_auto_loop(
         format!("refining: {}", one_line(&critique, 72)),
     );
     let pre_refine_status = git_dirty_fingerprint(&cfg.workdir);
-    let mut msgs = load_latest_messages(cfg, &initial);
+    let mut msgs = latest_msgs;
     msgs.push(Value::obj(vec![
         ("role".into(), Value::str("user")),
         (
             "content".into(),
             Value::str(format!(
-                "[Second look]:\n{critique}\n\nFix the concrete issues above."
+                "[Second look]:\n{critique}\n\nFix any concrete issues above (verify in the workspace if needed), then write a single, complete, standalone final answer directly to the user. Do not mention this review, say 'Fair points', apologize, or reference an earlier draft."
             )),
         ),
     ]));
-    let (res_n, _, ans_n) = run_pass_with_stats(
+    let (res_n, _, ans_n) = run_pass_with_stats_opts(
         cfg,
         msgs,
         on_event,
         clone_hooks_without_steer(&cancel, &confirm_oracle, &confirm_bash, &ask_user),
+        true,
     );
     res_n?;
     if !ans_n.trim().is_empty() {
@@ -1227,6 +1299,7 @@ fn run_auto_loop(
             )?;
         }
     }
+    emit_deferred_final(on_event, &last_answer);
     Ok(())
 }
 
@@ -1386,7 +1459,7 @@ fn run_deep_loop(
             .last_mut()
             .and_then(|m| append_to_user_text(m, &note));
         if let Some(orig) = orig {
-            let (r, _, ans) = run_pass_with_stats(cfg, synth_initial, on_event, hooks);
+            let (r, _, ans) = run_pass_with_stats_opts(cfg, synth_initial, on_event, hooks, true);
             last_answer = ans;
             // Clean ephemeral block out of persisted transcript.json so future KV stays lean.
             if let Some(sd) = cfg.session_dir.as_ref() {
@@ -1400,12 +1473,12 @@ fn run_deep_loop(
             }
             r
         } else {
-            let (r, _, ans) = run_pass_with_stats(cfg, initial.clone(), on_event, hooks);
+            let (r, _, ans) = run_pass_with_stats_opts(cfg, initial.clone(), on_event, hooks, true);
             last_answer = ans;
             r
         }
     } else {
-        let (r, _, ans) = run_pass_with_stats(cfg, initial.clone(), on_event, hooks);
+        let (r, _, ans) = run_pass_with_stats_opts(cfg, initial.clone(), on_event, hooks, true);
         last_answer = ans;
         r
     };
@@ -1434,6 +1507,7 @@ fn run_deep_loop(
             )?;
         }
     }
+    emit_deferred_final(on_event, &last_answer);
     Ok(())
 }
 
