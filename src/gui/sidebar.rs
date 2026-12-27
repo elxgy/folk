@@ -2,7 +2,9 @@
 use super::persistence::{load_session_search_text, project_name, session_cwd, session_title};
 use super::theme::*;
 use super::{AddProjectOrigin, FolkApp, ProjectDraft};
-use eframe::egui::{self, Align, Align2, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +30,7 @@ fn match_excerpt(hay: &str, needle: &str) -> Option<String> {
 }
 
 impl FolkApp {
-    pub(crate) const FOOTER_H: f32 = 44.0;
+    pub(crate) const FOOTER_H: f32 = 38.0;
 
     pub(crate) fn sidebar(&mut self, ui: &mut egui::Ui) {
         let resp = egui::Panel::left("side")
@@ -36,13 +38,17 @@ impl FolkApp {
             .show_separator_line(false)
             .default_size(self.sidebar_w)
             .size_range(egui::Rangef::new(260.0, 420.0))
-            .frame(
-                Frame::new()
-                    .fill(theme().side)
-                    .inner_margin(Margin::same(12)),
-            )
+            .frame(Frame::new().fill(theme().side).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 0,
+                bottom: 8,
+            }))
             .show(ui, |ui| {
-                let pr = ui.max_rect().expand(12.0);
+                let pr = egui::Rect::from_min_max(
+                    egui::pos2(ui.max_rect().min.x - 10.0, ui.max_rect().min.y),
+                    egui::pos2(ui.max_rect().max.x + 10.0, ui.max_rect().max.y + 8.0),
+                );
                 ui.painter().line_segment(
                     [
                         egui::pos2(pr.max.x - 0.5, pr.min.y),
@@ -50,60 +56,39 @@ impl FolkApp {
                     ],
                     Stroke::new(1.0, theme().hair),
                 );
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                // Folk brand header row (aligned to sidebar 20px icon / 42px text grid)
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                // Folk brand header row: 56px height matches Panel::top("head") (10+36+10).
                 let t = theme();
                 let (bh_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
                 let mark_rect = egui::Rect::from_center_size(
-                    egui::pos2(bh_rect.min.x + 20.0, bh_rect.center().y),
+                    egui::pos2(bh_rect.min.x + 18.0, bh_rect.center().y),
                     Vec2::splat(20.0),
                 );
                 paint_folk_mark(ui.painter(), mark_rect, t);
-                let folk_w = Self::text_w(ui, "folk", fb(T_UI));
                 ui.painter().text(
-                    egui::pos2(bh_rect.min.x + 42.0, bh_rect.center().y),
+                    egui::pos2(bh_rect.min.x + 36.0, bh_rect.center().y),
                     Align2::LEFT_CENTER,
                     "folk",
-                    fb(T_UI),
+                    fb(T_SMALL),
                     t.ink,
                 );
-                let mode_name = self
-                    .themes
-                    .iter()
-                    .find(|x| x.id == self.theme_id)
-                    .map(|x| x.display_name(self.appearance))
-                    .unwrap_or("Storm Slate");
-                let mode_max = (bh_rect.width() - (42.0 + folk_w + 14.0)).max(0.0);
-                if mode_max >= 36.0 {
-                    ui.painter().text(
-                        egui::pos2(bh_rect.max.x - 4.0, bh_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        ellipsize(ui.ctx(), mode_name, f(T_CAPTION), mode_max),
-                        f(T_CAPTION),
-                        t.muted,
-                    );
-                }
-                ui.add_space(4.0);
                 self.sidebar_search_row(ui);
-                ui.add_space(2.0);
+                ui.add_space(6.0);
                 self.sidebar_conversations(ui);
                 let avail = ui.available_height();
-                if avail > Self::FOOTER_H + 8.0 {
-                    ui.add_space(avail - Self::FOOTER_H);
-                } else {
-                    ui.add_space(8.0);
+                let reserve = Self::FOOTER_H + 6.0;
+                if avail > reserve {
+                    ui.add_space(avail - reserve);
                 }
-                let foot_w = ui.available_width();
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(foot_w, Self::FOOTER_H), Sense::hover());
+                let line_y = ui.cursor().min.y + 0.5;
                 ui.painter().line_segment(
-                    [
-                        egui::pos2(rect.min.x, rect.min.y - 4.0),
-                        egui::pos2(rect.max.x, rect.min.y - 4.0),
-                    ],
+                    [egui::pos2(pr.min.x, line_y), egui::pos2(pr.max.x, line_y)],
                     Stroke::new(1.0, theme().hair),
                 );
+                ui.add_space(5.0);
+                let foot_w = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(foot_w, 34.0), Sense::hover());
                 let resp = ui
                     .interact(rect, ui.make_persistent_id("settings-footer"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -128,17 +113,17 @@ impl FolkApp {
                 let cy = rect.center().y;
                 stroke_icon(
                     ui.painter(),
-                    egui::pos2(rect.min.x + 20.0, cy),
-                    20.0,
+                    egui::pos2(rect.min.x + 18.0, cy),
+                    16.0,
                     Ico::Gear,
                     if hovered || active { theme().ink } else { theme().muted },
                 );
                 ui.painter().text(
-                    egui::pos2(rect.min.x + 42.0, cy),
+                    egui::pos2(rect.min.x + 36.0, cy),
                     Align2::LEFT_CENTER,
                     "Settings",
-                    fm(T_UI),
-                    if hovered || active { theme().ink } else { theme().soft },
+                    f(T_SMALL),
+                    if hovered || active { theme().ink } else { theme().muted },
                 );
                 if resp.has_focus() {
                     focus_ring(ui, rect, theme().r_ctrl);
@@ -159,153 +144,174 @@ impl FolkApp {
     }
 
     fn sidebar_search_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-            let total_w = ui.available_width();
-            let btn_w = 36.0;
-            let search_w = (total_w - btn_w - 4.0).max(80.0);
-            let row_h = 38.0;
-            let rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(search_w, row_h));
-            let search_id = ui.make_persistent_id("side-search");
-            let focused = ui.memory(|m| m.has_focus(search_id));
-            let hovered = ui.rect_contains_pointer(rect);
-            let fill = if focused {
-                theme().bg
-            } else {
-                theme().raised
-            };
-            let stroke_col = if focused {
-                theme().link
-            } else if hovered {
-                theme().hover_strong
-            } else {
-                theme().hair
-            };
-            Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(if focused { 1.5 } else { 1.0 }, stroke_col))
-                .corner_radius(CornerRadius::same(theme().r_ctrl))
-                .inner_margin(Margin {
-                    left: 10,
-                    right: 10,
-                    top: 0,
-                    bottom: 0,
-                })
-                .show(ui, |ui| {
-                    ui.set_width((search_w - 20.0).max(40.0));
-                    ui.set_min_height(row_h);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        let (ir, _) =
-                            ui.allocate_exact_size(Vec2::new(20.0, row_h), Sense::hover());
-                        stroke_icon(
-                            ui.painter(),
-                            ir.center(),
-                            18.0,
-                            Ico::Search,
-                            if focused { theme().soft } else { theme().muted },
-                        );
-                        ui.add_space(10.0);
-                        let clear_w = if self.find_text.is_empty() { 0.0 } else { 26.0 };
-                        let te_w = (ui.available_width() - clear_w).max(20.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.find_text)
-                                .id(search_id)
-                                .hint_text(RichText::new("Search").font(f(T_SMALL)).color(theme().faint))
-                                .font(f(T_SMALL))
-                                .frame(Frame::NONE)
-                                .desired_width(te_w),
-                        );
-                        if !self.find_text.is_empty() {
-                            let (slot, _) =
-                                ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-                            let cr = egui::Rect::from_center_size(slot.center(), Vec2::splat(26.0));
-                            let cresp = ui
-                                .interact(
-                                    cr,
-                                    ui.make_persistent_id("side-search-clear"),
-                                    Sense::click(),
-                                )
-                                .on_hover_text("Clear search")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if cresp.hovered() || cresp.has_focus() {
-                                ui.painter().rect(
-                                    cr,
-                                    CornerRadius::same(theme().r_ctrl),
-                                    theme().press_side,
-                                    Stroke::NONE,
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            stroke_icon(
-                                ui.painter(),
-                                cr.center(),
-                                15.0,
-                                Ico::X,
-                                if cresp.hovered() || cresp.has_focus() {
-                                    theme().ink
-                                } else {
-                                    theme().muted
-                                },
-                            );
-                            if cresp.has_focus() {
-                                focus_ring(ui, cr, theme().r_ctrl);
-                            }
-                            if cresp.clicked() {
-                                self.find_text.clear();
-                                resp.request_focus();
-                            }
-                        }
-                    });
-                });
-            let has_projects = !self.projects.is_empty();
-            let target_name = project_name(Some(&self.cfg.workdir.display().to_string()));
-            let (brect, bresp) = ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::click());
-            let bhover = ui.rect_contains_pointer(brect);
-            if bhover || bresp.has_focus() {
+        let total_w = ui.available_width();
+        let row_h = 34.0;
+        let btn_w = 34.0;
+        let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+        let btn_rect = egui::Rect::from_min_max(
+            egui::pos2((full_rect.max.x - btn_w).max(full_rect.min.x), full_rect.min.y),
+            full_rect.max,
+        );
+        let rect = egui::Rect::from_min_max(
+            full_rect.min,
+            egui::pos2(
+                (btn_rect.min.x - 4.0).max(full_rect.min.x + 80.0),
+                full_rect.max.y,
+            ),
+        );
+        let search_id = ui.make_persistent_id("side-search");
+        let focused = ui.memory(|m| m.has_focus(search_id));
+        let hovered = ui.rect_contains_pointer(rect);
+        let has_text = !self.find_text.is_empty();
+        let fill = if focused {
+            theme().bg
+        } else if hovered || has_text {
+            theme().hover_side
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if focused {
+            Stroke::new(1.0, theme().link)
+        } else if has_text {
+            Stroke::new(1.0, theme().hair)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme().r_ctrl),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        stroke_icon(
+            ui.painter(),
+            egui::pos2(rect.min.x + 18.0, rect.center().y),
+            15.0,
+            Ico::Search,
+            if focused || hovered { theme().soft } else { theme().muted },
+        );
+        let right_pad = if !has_text { 8.0 } else { 30.0 };
+        let te_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x + 36.0, rect.min.y),
+            egui::pos2(rect.max.x - right_pad, rect.max.y),
+        );
+        let resp = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(te_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_text)
+                            .id(search_id)
+                            .hint_text(
+                                RichText::new("Search")
+                                    .font(f(T_SMALL))
+                                    .color(theme().muted),
+                            )
+                            .font(f(T_SMALL))
+                            .text_color(theme().ink)
+                            .align(Align2::LEFT_CENTER)
+                            .min_size(Vec2::new(te_rect.width(), row_h))
+                            .desired_width(te_rect.width())
+                            .frame(Frame::NONE),
+                    )
+                },
+            )
+            .inner;
+        if has_text {
+            let cr = egui::Rect::from_center_size(
+                egui::pos2(rect.max.x - 16.0, rect.center().y),
+                Vec2::splat(24.0),
+            );
+            let cresp = ui
+                .interact(
+                    cr,
+                    ui.make_persistent_id("side-search-clear"),
+                    Sense::click(),
+                )
+                .on_hover_text("Clear search")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if cresp.hovered() || cresp.has_focus() {
                 ui.painter().rect(
-                    brect,
+                    cr,
                     CornerRadius::same(theme().r_ctrl),
-                    theme().hover_side,
+                    theme().press_side,
                     Stroke::NONE,
                     egui::StrokeKind::Inside,
                 );
             }
-            let bcol = if !has_projects {
-                theme().faint
-            } else if bhover || bresp.has_focus() {
-                theme().ink
-            } else {
-                theme().muted
-            };
-            stroke_icon(ui.painter(), brect.center(), 20.0, Ico::SquarePen, bcol);
-            if bresp.has_focus() {
-                focus_ring(ui, brect, theme().r_ctrl);
-            }
-            let tip = if has_projects {
-                format!("New thread in {} (Ctrl+N)", target_name)
-            } else {
-                "Add a project first".to_string()
-            };
-            let bresp = bresp
-                .on_hover_text(tip)
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if bresp.clicked() {
-                if has_projects {
-                    let p = self.cfg.workdir.display().to_string();
-                    let _ = self.open_new_thread(&p);
+            stroke_icon(
+                ui.painter(),
+                cr.center(),
+                13.0,
+                Ico::X,
+                if cresp.hovered() || cresp.has_focus() {
+                    theme().ink
                 } else {
-                    self.open_add_project(AddProjectOrigin::Sidebar);
-                }
+                    theme().muted
+                },
+            );
+            if cresp.has_focus() {
+                focus_ring(ui, cr, theme().r_ctrl);
             }
-        });
+            if cresp.clicked() {
+                self.find_text.clear();
+                resp.request_focus();
+            }
+        }
+        let has_projects = !self.projects.is_empty();
+        let target_name = project_name(Some(&self.cfg.workdir.display().to_string()));
+        let bresp = ui.interact(
+            btn_rect,
+            ui.make_persistent_id("side-new-thread"),
+            Sense::click(),
+        );
+        let bhover = bresp.hovered() || ui.rect_contains_pointer(btn_rect);
+        if bhover || bresp.has_focus() {
+            ui.painter().rect(
+                btn_rect,
+                CornerRadius::same(theme().r_ctrl),
+                theme().hover_side,
+                Stroke::NONE,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let bcol = if !has_projects {
+            theme().faint
+        } else if bhover || bresp.has_focus() {
+            theme().ink
+        } else {
+            theme().muted
+        };
+        stroke_icon(ui.painter(), btn_rect.center(), 19.0, Ico::SquarePen, bcol);
+        if bresp.has_focus() {
+            focus_ring(ui, btn_rect, theme().r_ctrl);
+        }
+        let tip = if has_projects {
+            format!("New thread in {} (Ctrl+N)", target_name)
+        } else {
+            "Add a project first".to_string()
+        };
+        let bresp = bresp
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if bresp.clicked() {
+            if has_projects {
+                let p = self.cfg.workdir.display().to_string();
+                let _ = self.open_new_thread(&p);
+            } else {
+                self.open_add_project(AddProjectOrigin::Sidebar);
+            }
+        }
     }
 
     fn sidebar_outline_button(ui: &mut egui::Ui, label: &str, icon: Ico) -> bool {
         let font = fm(T_SMALL);
         let text_w = Self::text_w(ui, label, font.clone());
-        let bw = text_w + 42.0 + 14.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(bw, 38.0), Sense::hover());
+        let bw = text_w + 36.0 + 14.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bw, 34.0), Sense::hover());
         let resp = ui
             .interact(
                 rect,
@@ -327,13 +333,13 @@ impl FolkApp {
         );
         stroke_icon(
             ui.painter(),
-            egui::pos2(rect.min.x + 20.0, rect.center().y),
-            18.0,
+            egui::pos2(rect.min.x + 16.0, rect.center().y),
+            15.0,
             icon,
             if hovered { theme().ink } else { theme().muted },
         );
         ui.painter().text(
-            egui::pos2(rect.min.x + 42.0, rect.center().y),
+            egui::pos2(rect.min.x + 36.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             font,
@@ -347,7 +353,7 @@ impl FolkApp {
 
     fn sidebar_add_project_row(ui: &mut egui::Ui) -> bool {
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
         let resp = ui
             .interact(
                 rect,
@@ -368,17 +374,17 @@ impl FolkApp {
         let cy = rect.center().y;
         stroke_icon(
             ui.painter(),
-            egui::pos2(rect.min.x + 20.0, cy),
-            20.0,
-            Ico::FolderPlus,
+            egui::pos2(rect.min.x + 18.0, cy),
+            14.0,
+            Ico::Plus,
             if hovered { theme().ink } else { theme().muted },
         );
         ui.painter().text(
-            egui::pos2(rect.min.x + 42.0, cy),
+            egui::pos2(rect.min.x + 36.0, cy),
             Align2::LEFT_CENTER,
             "Add project",
-            fm(T_UI),
-            if hovered { theme().ink } else { theme().soft },
+            f(T_MICRO),
+            if hovered { theme().ink } else { theme().muted },
         );
         if resp.has_focus() {
             focus_ring(ui, rect, theme().r_ctrl);
@@ -388,7 +394,7 @@ impl FolkApp {
 
     fn reveal_row(ui: &mut egui::Ui, key: &str, label: &str, icon: Ico) -> bool {
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
         let resp = ui
             .interact(
                 rect,
@@ -409,16 +415,16 @@ impl FolkApp {
         let cy = rect.center().y;
         stroke_icon(
             ui.painter(),
-            egui::pos2(rect.min.x + 20.0, cy),
-            18.0,
+            egui::pos2(rect.min.x + 18.0, cy),
+            13.0,
             icon,
             if active { theme().soft } else { theme().muted },
         );
         ui.painter().text(
-            egui::pos2(rect.min.x + 42.0, cy),
+            egui::pos2(rect.min.x + 36.0, cy),
             Align2::LEFT_CENTER,
             label,
-            f(T_SMALL),
+            f(T_CAPTION),
             if active { theme().ink } else { theme().muted },
         );
         if resp.has_focus() {
@@ -429,7 +435,7 @@ impl FolkApp {
 
     fn draft_card(&mut self, ui: &mut egui::Ui, d: &ProjectDraft) {
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 68.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::hover());
         let is_active = self.active_draft == Some(d.id);
         let name = project_name(Some(&d.project));
         let preview = d
@@ -446,9 +452,9 @@ impl FolkApp {
             )
             .on_hover_text(preview.as_str())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let cy1 = rect.min.y + 18.0;
+        let cy1 = rect.min.y + 16.0;
         let xzone =
-            egui::Rect::from_center_size(egui::pos2(rect.max.x - 18.0, cy1), Vec2::splat(28.0));
+            egui::Rect::from_center_size(egui::pos2(rect.max.x - 16.0, cy1), Vec2::splat(24.0));
         let xresp = ui
             .interact(
                 xzone,
@@ -474,27 +480,27 @@ impl FolkApp {
         );
         stroke_icon(
             ui.painter(),
-            egui::pos2(rect.min.x + 20.0, cy1),
-            16.0,
+            egui::pos2(rect.min.x + 16.0, cy1),
+            14.0,
             Ico::SquarePen,
             if is_active { theme().soft } else { theme().muted },
         );
         let tile =
-            egui::Rect::from_min_size(egui::pos2(rect.min.x + 32.0, cy1 - 10.0), Vec2::splat(20.0));
+            egui::Rect::from_min_size(egui::pos2(rect.min.x + 28.0, cy1 - 8.0), Vec2::splat(16.0));
         paint_monogram_tile(ui.painter(), tile, &name, T_CAPTION, theme().r_chip);
-        let label_max = (rect.width() - 58.0 - 34.0).max(40.0);
+        let label_max = (rect.width() - 50.0 - 30.0).max(40.0);
         ui.painter().text(
-            egui::pos2(rect.min.x + 58.0, cy1),
+            egui::pos2(rect.min.x + 50.0, cy1),
             Align2::LEFT_CENTER,
-            ellipsize(ui.ctx(), &name, fm(T_MICRO), label_max),
-            fm(T_MICRO),
+            ellipsize(ui.ctx(), &name, fm(T_CAPTION), label_max),
+            fm(T_CAPTION),
             theme().muted,
         );
         ui.painter().text(
-            egui::pos2(rect.min.x + 12.0, rect.min.y + 46.0),
+            egui::pos2(rect.min.x + 12.0, rect.min.y + 37.0),
             Align2::LEFT_CENTER,
-            ellipsize(ui.ctx(), &preview, fm(T_SMALL), (rect.width() - 24.0).max(40.0)),
-            fm(T_SMALL),
+            ellipsize(ui.ctx(), &preview, f(T_SMALL), (rect.width() - 24.0).max(40.0)),
+            f(T_SMALL),
             if is_active { theme().ink } else { theme().soft },
         );
         if row_resp.has_focus() {
@@ -513,7 +519,7 @@ impl FolkApp {
             stroke_icon(
                 ui.painter(),
                 xzone.center(),
-                15.0,
+                13.0,
                 Ico::X,
                 if xresp.hovered() || xresp.has_focus() {
                     theme().red
@@ -533,7 +539,7 @@ impl FolkApp {
     }
 
     fn sidebar_conversations(&mut self, ui: &mut egui::Ui) {
-        let list_h = (ui.available_height() - Self::FOOTER_H - 4.0).max(80.0);
+        let list_h = (ui.available_height() - Self::FOOTER_H - 6.0).max(80.0);
         self.sync_active_draft_text();
         let sessions = self.sessions.clone();
         let current_session = self.cfg.session_dir.clone();
@@ -611,7 +617,15 @@ impl FolkApp {
                         });
                     }
                     for (dir, label, sub, _) in rows {
-                        self.session_row(ui, &dir, &label, &sub, current_session.as_deref(), true);
+                        self.session_row(
+                            ui,
+                            &dir,
+                            &label,
+                            &sub,
+                            current_session.as_deref(),
+                            true,
+                            false,
+                        );
                     }
                 });
             return;
@@ -663,7 +677,10 @@ impl FolkApp {
                         }
                     });
                 }
-                for proj in &projects {
+                for (proj_idx, proj) in projects.iter().enumerate() {
+                    if proj_idx > 0 {
+                        ui.add_space(8.0);
+                    }
                     let members = by_project.remove(proj).unwrap_or_default();
                     self.project_group(
                         ui,
@@ -676,10 +693,13 @@ impl FolkApp {
                     );
                 }
                 if !no_project.is_empty() {
+                    if !projects.is_empty() {
+                        ui.add_space(8.0);
+                    }
                     self.project_group(ui, None, &no_project, current_session.as_deref(), false, false);
                 }
                 if !projects.is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     if Self::sidebar_add_project_row(ui) {
                         self.open_add_project(AddProjectOrigin::Sidebar);
                     }
@@ -700,7 +720,7 @@ impl FolkApp {
         let name = project_name(cwd);
         let expanded = self.expanded_projects.contains(&key);
         let row_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 44.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::hover());
         if scroll_here {
             ui.scroll_to_rect(rect, Some(Align::Center));
         }
@@ -712,9 +732,9 @@ impl FolkApp {
         let plus_id = ui.make_persistent_id(("proj-new", &key));
         let gear_id = ui.make_persistent_id(("proj-cfg", &key));
         let zone =
-            egui::Rect::from_center_size(egui::pos2(rect.max.x - 46.0, cy), Vec2::splat(28.0));
+            egui::Rect::from_center_size(egui::pos2(rect.max.x - 36.0, cy), Vec2::splat(24.0));
         let gear_zone =
-            egui::Rect::from_center_size(egui::pos2(rect.max.x - 74.0, cy), Vec2::splat(28.0));
+            egui::Rect::from_center_size(egui::pos2(rect.max.x - 62.0, cy), Vec2::splat(24.0));
         let presp_opt = cwd.map(|_| {
             ui.interact(zone, plus_id, Sense::click())
                 .on_hover_text(format!("New thread in {}", name))
@@ -740,38 +760,69 @@ impl FolkApp {
                 egui::StrokeKind::Inside,
             );
         }
-        let tile =
-            egui::Rect::from_min_size(egui::pos2(rect.min.x + 8.0, cy - 12.0), Vec2::splat(24.0));
-        paint_monogram_tile(ui.painter(), tile, &name, T_MONOGRAM, theme().r_ctrl);
-        let chev_cx = rect.max.x - 18.0;
+        let tile = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 18.0, cy),
+            Vec2::splat(18.0),
+        );
+        paint_monogram_tile(ui.painter(), tile, &name, T_CAPTION, theme().r_chip);
+        let chev_cx = rect.max.x - 14.0;
         let has_actions = cwd.is_some() && (hovered || plus_focus || gear_focus);
         let show_count = !expanded && !members.is_empty() && !has_actions;
+        let collapsed_dot = if show_count {
+            let mut any_input = false;
+            let mut any_run = false;
+            let mut any_unread = false;
+            for (dir, _, _) in members {
+                if let Some(run) = self.runs.get(dir) {
+                    any_run = true;
+                    if run.pending_question.is_some() || run.pending_oracle.is_some() {
+                        any_input = true;
+                    }
+                } else if current_session != Some(dir.as_path())
+                    && self.unread_sessions.contains(dir)
+                {
+                    any_unread = true;
+                }
+            }
+            if any_input {
+                Some(theme().warn)
+            } else if any_run {
+                Some(theme().link)
+            } else if any_unread {
+                Some(theme().ok)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let count_txt = members.len().to_string();
         let count_w = if show_count {
-            Self::text_w(ui, &count_txt, f(T_MICRO))
+            Self::text_w(ui, &count_txt, f(T_CAPTION))
         } else {
             0.0
         };
+        let dot_w = if collapsed_dot.is_some() { 14.0 } else { 0.0 };
         let right_pad = if has_actions {
-            94.0
+            78.0
         } else if show_count {
-            44.0 + count_w
+            36.0 + count_w + dot_w
         } else {
-            32.0
+            28.0
         };
-        let name_max = (row_w - 42.0 - right_pad).max(40.0);
-        let shown = ellipsize(ui.ctx(), &name, fm(T_UI), name_max);
+        let name_max = (row_w - 36.0 - right_pad).max(40.0);
+        let shown = ellipsize(ui.ctx(), &name, fm(T_SMALL), name_max);
         ui.painter().text(
-            egui::pos2(rect.min.x + 42.0, cy),
+            egui::pos2(rect.min.x + 36.0, cy),
             Align2::LEFT_CENTER,
             shown,
-            fm(T_UI),
+            fm(T_SMALL),
             if is_current_project { theme().ink } else { theme().soft },
         );
         stroke_icon(
             ui.painter(),
             egui::pos2(chev_cx, cy),
-            16.0,
+            13.0,
             if expanded {
                 Ico::ChevDown
             } else {
@@ -780,12 +831,19 @@ impl FolkApp {
             theme().muted,
         );
         if show_count {
+            if let Some(dcol) = collapsed_dot {
+                ui.painter().circle_filled(
+                    egui::pos2(rect.max.x - 28.0 - count_w - 8.0, cy),
+                    3.0,
+                    dcol,
+                );
+            }
             ui.painter().text(
-                egui::pos2(rect.max.x - 36.0, cy),
+                egui::pos2(rect.max.x - 28.0, cy),
                 Align2::RIGHT_CENTER,
                 &count_txt,
-                f(T_MICRO),
-                theme().muted,
+                f(T_CAPTION),
+                theme().faint,
             );
         }
         let mut gear_clicked = false;
@@ -803,7 +861,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     gear_zone.center(),
-                    14.0,
+                    13.0,
                     Ico::Gear,
                     if gresp.hovered() || gresp.has_focus() {
                         theme().ink
@@ -834,7 +892,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     zone.center(),
-                    17.0,
+                    14.5,
                     Ico::Plus,
                     if presp.hovered() || presp.has_focus() {
                         theme().ink
@@ -894,7 +952,7 @@ impl FolkApp {
         }
         for idx in &visible {
             let (dir, label, meta) = &members[*idx];
-            self.session_row(ui, dir, label, meta, current_session, false);
+            self.session_row(ui, dir, label, meta, current_session, false, true);
         }
         let hidden = n.saturating_sub(visible.len());
         if show_all && n > 6 {
@@ -916,9 +974,10 @@ impl FolkApp {
         sub_meta: &str,
         current: Option<&Path>,
         two_line: bool,
+        show_rail: bool,
     ) {
         let row_w = ui.available_width();
-        let h = if two_line { 62.0 } else { 44.0 };
+        let h = if two_line { 52.0 } else { 34.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, h), Sense::hover());
         let dir_key = dir.display().to_string();
         let pen_id = ui.make_persistent_id(("sess-ren", &dir_key));
@@ -938,6 +997,15 @@ impl FolkApp {
             .map(|r| r.pending_question.is_some() || r.pending_oracle.is_some())
             .unwrap_or(false);
         let is_unread = !is_running && !is_current && self.unread_sessions.contains(dir);
+        let dot_col = if needs_input {
+            Some(theme().warn)
+        } else if is_running {
+            Some(theme().link)
+        } else if is_unread {
+            Some(theme().ok)
+        } else {
+            None
+        };
         let fill = if is_current {
             Some(theme().sel_side)
         } else if hovered || resp.has_focus() {
@@ -945,6 +1013,33 @@ impl FolkApp {
         } else {
             None
         };
+        // Draw folder rail behind the row pill so active/hover highlights never get sliced.
+        if !two_line && show_rail {
+            let rail_x = rect.min.x + 18.0;
+            let cy = rect.center().y;
+            let rail_col = with_alpha(theme().muted, 42);
+            let y0 = rect.min.y;
+            let y1 = rect.max.y + 1.0;
+            if dot_col.is_some() {
+                if cy - 6.0 > y0 {
+                    ui.painter().line_segment(
+                        [egui::pos2(rail_x, y0), egui::pos2(rail_x, cy - 6.0)],
+                        Stroke::new(1.0, rail_col),
+                    );
+                }
+                if y1 > cy + 6.0 {
+                    ui.painter().line_segment(
+                        [egui::pos2(rail_x, cy + 6.0), egui::pos2(rail_x, y1)],
+                        Stroke::new(1.0, rail_col),
+                    );
+                }
+            } else {
+                ui.painter().line_segment(
+                    [egui::pos2(rail_x, y0), egui::pos2(rail_x, y1)],
+                    Stroke::new(1.0, rail_col),
+                );
+            }
+        }
         if let Some(fill) = fill {
             ui.painter().rect(
                 rect,
@@ -960,49 +1055,37 @@ impl FolkApp {
             theme().soft
         };
         if two_line {
-            let dot = needs_input || is_running || is_unread;
-            let tx = rect.min.x + if dot { 26.0 } else { 12.0 };
+            let tx = rect.min.x + if dot_col.is_some() { 26.0 } else { 12.0 };
             let tmax = (rect.max.x - 12.0 - tx).max(40.0);
-            if needs_input {
+            if let Some(dcol) = dot_col {
                 ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 14.0, rect.min.y + 20.0), 3.5, theme().warn);
-            } else if is_running {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 14.0, rect.min.y + 20.0), 3.5, theme().link);
-            } else if is_unread {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 14.0, rect.min.y + 20.0), 3.5, theme().ok);
+                    .circle_filled(egui::pos2(rect.min.x + 14.0, rect.min.y + 17.0), 3.0, dcol);
             }
             ui.painter().text(
-                egui::pos2(tx, rect.min.y + 20.0),
+                egui::pos2(tx, rect.min.y + 17.0),
                 Align2::LEFT_CENTER,
-                ellipsize(ui.ctx(), label, fm(T_UI), tmax),
-                fm(T_UI),
+                ellipsize(ui.ctx(), label, fm(T_SMALL), tmax),
+                fm(T_SMALL),
                 title_color,
             );
             ui.painter().text(
-                egui::pos2(tx, rect.min.y + 45.0),
+                egui::pos2(tx, rect.min.y + 37.0),
                 Align2::LEFT_CENTER,
-                ellipsize(ui.ctx(), sub_meta, f(T_MICRO), tmax),
-                f(T_MICRO),
+                ellipsize(ui.ctx(), sub_meta, f(T_CAPTION), tmax),
+                f(T_CAPTION),
                 theme().muted,
             );
         } else {
-            if needs_input {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 20.0, rect.center().y), 3.5, theme().warn);
-            } else if is_running {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 20.0, rect.center().y), 3.5, theme().link);
-            } else if is_unread {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.min.x + 20.0, rect.center().y), 3.5, theme().ok);
+            let rail_x = rect.min.x + 18.0;
+            let cy = rect.center().y;
+            if let Some(dcol) = dot_col {
+                ui.painter().circle_filled(egui::pos2(rail_x, cy), 3.0, dcol);
             }
-            let right_reserve = if show_actions { 64.0 } else { 52.0 };
-            let tmax = (row_w - 42.0 - right_reserve).max(40.0);
-            let title_font = if is_current { fm(T_UI) } else { f(T_UI) };
+            let right_reserve = if show_actions { 56.0 } else { 44.0 };
+            let tmax = (row_w - 36.0 - right_reserve).max(40.0);
+            let title_font = if is_current { fm(T_SMALL) } else { f(T_SMALL) };
             ui.painter().text(
-                egui::pos2(rect.min.x + 42.0, rect.center().y),
+                egui::pos2(rect.min.x + 36.0, cy),
                 Align2::LEFT_CENTER,
                 ellipsize(ui.ctx(), label, title_font.clone(), tmax),
                 title_font,
@@ -1010,11 +1093,11 @@ impl FolkApp {
             );
             if !show_actions {
                 ui.painter().text(
-                    egui::pos2(rect.max.x - 14.0, rect.center().y),
+                    egui::pos2(rect.max.x - 10.0, cy),
                     Align2::RIGHT_CENTER,
                     sub_meta,
-                    f(T_MICRO),
-                    theme().muted,
+                    f(T_CAPTION),
+                    theme().faint,
                 );
             }
         }
@@ -1024,9 +1107,9 @@ impl FolkApp {
         if show_actions {
             let cy = rect.center().y;
             let pen_zone =
-                egui::Rect::from_center_size(egui::pos2(rect.max.x - 44.0, cy), Vec2::splat(28.0));
+                egui::Rect::from_center_size(egui::pos2(rect.max.x - 40.0, cy), Vec2::splat(24.0));
             let del_zone =
-                egui::Rect::from_center_size(egui::pos2(rect.max.x - 16.0, cy), Vec2::splat(28.0));
+                egui::Rect::from_center_size(egui::pos2(rect.max.x - 14.0, cy), Vec2::splat(24.0));
             let presp = ui
                 .interact(pen_zone, pen_id, Sense::click())
                 .on_hover_text("Rename thread")
@@ -1051,7 +1134,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     zone.center(),
-                    16.0,
+                    13.5,
                     icon,
                     if danger && (r.hovered() || r.has_focus()) {
                         theme().red
@@ -1078,7 +1161,7 @@ impl FolkApp {
             && ui
                 .ctx()
                 .pointer_interact_pos()
-                .map(|pt| pt.x > rect.max.x - 60.0)
+                .map(|pt| pt.x > rect.max.x - 54.0)
                 .unwrap_or(false);
         if resp.clicked() && !pointer_over_actions {
             self.open_session(dir);

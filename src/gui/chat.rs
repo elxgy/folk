@@ -9,13 +9,14 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 
-pub(crate) const SLASH_COMMANDS: [(&str, &str); 12] = [
+pub(crate) const SLASH_COMMANDS: [(&str, &str); 13] = [
     ("/passes", "Set background multi-pass mode (/passes single|auto|critique|parallel)"),
     ("/refine", "Switch to Auto (static checks + second look)"),
     ("/verify", "Enable Auto with optional static check (/verify [cmd])"),
     ("/compact", "Summarize older turns (/compact [focus])"),
-    ("/effort", "Set reasoning effort (/effort none|low|high|xhigh|default)"),
+    ("/effort", "Set reasoning effort (/effort low|high|xhigh|default)"),
     ("/oracle", "Consult bigger read-only model (/oracle <question>)"),
+    ("/oracle-plan", "Plan with Oracle, then execute locally (/oracle-plan <task>)"),
     ("/branch", "Fork current thread into a new copy"),
     ("/stash", "Stash current draft or view stashed prompts"),
     ("/checkpoint", "Save git snapshot (/checkpoint [label])"),
@@ -82,7 +83,19 @@ impl FolkApp {
                 } else {
                     format!(" · {}", eff_val.trim())
                 };
-                let model_pill_txt = format!("{}{}", self.server_model, effort_tag);
+                let h_opt = self.server_health.as_ref();
+                let is_loading = h_opt.map(|h| h.loading || h.starting).unwrap_or(false);
+                let is_asleep = h_opt.map(|h| h.asleep).unwrap_or(false);
+                let model_pill_txt = if is_loading {
+                    match h_opt.and_then(|h| h.percent) {
+                        Some(pct) => format!("Loading {pct}%…"),
+                        None => "Starting…".to_string(),
+                    }
+                } else if is_asleep {
+                    format!("{} · asleep", self.server_model)
+                } else {
+                    format!("{}{}", self.server_model, effort_tag)
+                };
                 let shown_pill_est = ellipsize(ui.ctx(), &model_pill_txt, f(T_MICRO), 230.0);
                 let model_w = Self::text_w(ui, &shown_pill_est, f(T_MICRO)) + 42.0;
                 let ctx_label = if self.ctx_window > 0 && !rp_shown {
@@ -323,7 +336,9 @@ impl FolkApp {
                                 },
                                 egui::StrokeKind::Inside,
                             );
-                            let dot_col = if !self.probed_once {
+                            let dot_col = if is_loading || is_asleep {
+                                theme().warn
+                            } else if !self.probed_once {
                                 theme().faint
                             } else if self.server_ok {
                                 theme().ok
@@ -359,7 +374,11 @@ impl FolkApp {
                                 .on_hover_text(format!(
                                     "Switch model / effort / preset · {} · {} · reasoning: {}",
                                     self.cfg.base_url,
-                                    if self.probe_pending {
+                                    if is_loading {
+                                        "loading model"
+                                    } else if is_asleep {
+                                        "asleep (VRAM freed)"
+                                    } else if self.probe_pending {
                                         "probing…"
                                     } else if self.server_ok {
                                         "reachable"
@@ -603,7 +622,16 @@ impl FolkApp {
         let mut pick_model: Option<String> = None;
         let mut pick_effort: Option<String> = None;
         let mut pick_preset: Option<PresetEntry> = None;
+        let mut basalt_act: Option<&'static str> = None;
         let mut open_settings = false;
+        let is_local = folk::agent::is_local_url(&self.cfg.base_url);
+        let h_opt = self.server_health.clone();
+        let b_loading = h_opt.as_ref().map(|h| h.loading || h.starting).unwrap_or(false);
+        let b_asleep = h_opt.as_ref().map(|h| h.asleep).unwrap_or(false);
+        let b_is_basalt = h_opt.as_ref().map(|h| h.is_basalt).unwrap_or(false);
+        let b_pending = self.basalt_action_pending;
+        let b_has_bin = self.basalt_bin_present;
+        let b_server_ok = self.server_ok;
         let probed = self.probed_models.clone();
         let presets = self.presets.clone();
         let cur_model = self.cfg.model.clone();
@@ -613,7 +641,6 @@ impl FolkApp {
         let effort_items: Vec<(&str, &str)> = if self.probed_efforts.is_empty() {
             vec![
                 ("Default", ""),
-                ("None", "none"),
                 ("Low", "low"),
                 ("High", "high"),
                 ("Max", "xhigh"),
@@ -621,7 +648,6 @@ impl FolkApp {
         } else {
             let mut v = vec![("Default", "")];
             for (lbl, key) in [
-                ("None", "none"),
                 ("Low", "low"),
                 ("High", "high"),
                 ("Max", "xhigh"),
@@ -835,6 +861,59 @@ impl FolkApp {
                                     }
                                 });
                         }
+                        if is_local && (b_has_bin || b_is_basalt) {
+                            popup_div(ui);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                let status_lbl = if b_loading {
+                                    match h_opt.as_ref().and_then(|h| h.percent) {
+                                        Some(p) => format!("Basalt · Loading {p}%…"),
+                                        None => "Basalt · Starting…".to_string(),
+                                    }
+                                } else if b_asleep {
+                                    "Basalt · Asleep".to_string()
+                                } else if b_server_ok {
+                                    "Basalt · Running".to_string()
+                                } else {
+                                    "Basalt · Stopped".to_string()
+                                };
+                                ui.label(
+                                    RichText::new(status_lbl)
+                                        .font(fm(T_CAPTION))
+                                        .color(theme().muted),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                ui.add_enabled_ui(!b_pending, |ui| {
+                                    if !b_server_ok && !b_loading && b_has_bin {
+                                        if Self::s_button(ui, "mm-b-start", "Start Basalt", None, true) {
+                                            basalt_act = Some("start");
+                                        }
+                                    } else if b_asleep {
+                                        if Self::s_button(ui, "mm-b-wake", "Wake", None, true) {
+                                            basalt_act = Some("wake");
+                                        }
+                                        if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
+                                            basalt_act = Some("stop");
+                                        }
+                                    } else if b_server_ok && b_is_basalt {
+                                        if Self::s_button(ui, "mm-b-sleep", "Sleep", None, false) {
+                                            basalt_act = Some("sleep");
+                                        }
+                                        if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
+                                            basalt_act = Some("stop");
+                                        }
+                                    } else if b_loading {
+                                        if Self::s_button(ui, "mm-b-stop", "Stop", None, false) {
+                                            basalt_act = Some("stop");
+                                        }
+                                    }
+                                });
+                            });
+                        }
                         popup_div(ui);
                         let (r, resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 32.0),
@@ -883,6 +962,9 @@ impl FolkApp {
             self.model_menu_open = false;
         } else if let Some(p) = pick_preset {
             self.apply_preset_entry(&p);
+            self.model_menu_open = false;
+        } else if let Some(act) = basalt_act {
+            self.trigger_basalt_action(act);
             self.model_menu_open = false;
         } else if open_settings {
             self.model_menu_open = false;
@@ -2517,6 +2599,15 @@ impl FolkApp {
                                         let is_you = self.lines[i].starts_with("You: ");
                                         let is_find_active = tf_active_idx == Some(i);
                                         let row_resp = ui.scope(|ui| {
+                                            let ctx = ui.ctx().clone();
+                                            let sd_ref = self.cfg.session_dir.as_deref();
+                                            let wd_ref = &self.cfg.workdir;
+                                            let cache_ref = &mut self.thumb_cache;
+                                            let mut lookup = |name: &str| {
+                                                let path = super::resolve_attachment_path(sd_ref, wd_ref, name)?;
+                                                let (tid, sz) = super::load_png_texture(&ctx, cache_ref, &path, 360)?;
+                                                Some((path, tid, sz))
+                                            };
                                             render_message(
                                                 ui,
                                                 &self.lines[i],
@@ -2529,6 +2620,7 @@ impl FolkApp {
                                                 &mut self.open_thoughts,
                                                 &mut first_you,
                                                 &mut actions,
+                                                &mut lookup,
                                             );
                                         });
                                         if is_find_active && !is_you {
@@ -2730,6 +2822,9 @@ impl FolkApp {
                 }
                 if let Some(ord) = actions.branch_at_final {
                     self.branch_current_session(Some(ord));
+                }
+                if let Some(img) = actions.open_image {
+                    self.lightbox_image = Some(img);
                 }
                 if actions.open_settings {
                     self.open_settings();

@@ -36,6 +36,7 @@ pub(crate) struct ProbeDone {
     pub(crate) map_model: bool,
     pub(crate) previous: String,
     pub(crate) label: String,
+    pub(crate) health: Option<agent::ServerHealth>,
     pub(crate) result: Result<(Vec<agent::ModelInfo>, usize), String>,
 }
 
@@ -71,6 +72,7 @@ pub(crate) enum PaletteAction {
     BranchThread,
     ToggleStash,
     CompactContext,
+    PlanWithOracle,
     Checkpoint,
     OpenSettings(u8),
     OpenProjectSettings(String),
@@ -117,6 +119,12 @@ pub(crate) enum GuiEvent {
         kind: String,
         model: String,
         result: Result<String, String>,
+        elapsed_secs: u64,
+    },
+    OraclePlanReady {
+        model: String,
+        task: String,
+        result: Result<(String, usize), String>,
         elapsed_secs: u64,
     },
     Done,
@@ -205,6 +213,98 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>, cap: usize) {
             out.push(rel.display().to_string());
         }
     }
+}
+
+pub(crate) fn resolve_attachment_path(
+    session_dir: Option<&Path>,
+    workdir: &Path,
+    name: &str,
+) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let base = rel.file_name().and_then(|s| s.to_str())?;
+    let suffix = format!("-{base}");
+    if let Some(sd) = session_dir {
+        let att_dir = sd.join("attachments");
+        if let Ok(rd) = fs::read_dir(&att_dir) {
+            let mut matches: Vec<PathBuf> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_file() {
+                        return None;
+                    }
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    (fname == base || fname.ends_with(&suffix)).then_some(p)
+                })
+                .collect();
+            matches.sort();
+            if let Some(found) = matches.pop() {
+                return Some(found);
+            }
+        }
+    }
+    if rel.is_relative() {
+        let p = workdir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(crate) fn load_png_texture(
+    ctx: &egui::Context,
+    cache: &mut HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
+    path: &Path,
+    max_dim: u32,
+) -> Option<(egui::TextureId, [usize; 2])> {
+    if let Some(entry) = cache.get(path) {
+        return entry.as_ref().map(|(h, sz)| (h.id(), *sz));
+    }
+    let loaded = (|| {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return None;
+        }
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let (orig_w, orig_h) = (img.width(), img.height());
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+        let scaled = if orig_w > max_dim || orig_h > max_dim {
+            img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgba = scaled.to_rgba8();
+        let ci = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        let handle = ctx.load_texture(
+            format!("img:{}:{}", path.display(), max_dim),
+            ci,
+            egui::TextureOptions::LINEAR,
+        );
+        Some((handle, [orig_w as usize, orig_h as usize]))
+    })();
+    let ret = loaded.as_ref().map(|(h, sz)| (h.id(), *sz));
+    cache.insert(path.to_path_buf(), loaded);
+    ret
 }
 
 /// Pure settings/env/CLI precedence resolver:
@@ -453,6 +553,21 @@ pub(crate) struct FolkApp {
     pub(crate) probe_rx: Receiver<ProbeDone>,
     pub(crate) probe_pending: bool,
     pub(crate) next_auto_probe: Instant,
+    pub(crate) server_health: Option<agent::ServerHealth>,
+    pub(crate) basalt_action_pending: bool,
+    pub(crate) basalt_action_tx: Sender<Result<String, String>>,
+    pub(crate) basalt_action_rx: Receiver<Result<String, String>>,
+    pub(crate) basalt_bin_present: bool,
+    pub(crate) thumb_cache: HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
+    pub(crate) lightbox_cache: HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
+    pub(crate) lightbox_image: Option<(PathBuf, String)>,
+    pub(crate) confirm_revert: Option<(String, String)>,
+    pub(crate) session_artifacts_cache: Option<(
+        PathBuf,
+        Instant,
+        Vec<right_panel::WorktreeItem>,
+        Vec<right_panel::RaceCandidateItem>,
+    )>,
     pub(crate) list_tx: Sender<(String, bool, String)>,
     pub(crate) list_rx: Receiver<(String, bool, String)>,
     pub(crate) list_pending: HashSet<String>,
@@ -594,6 +709,8 @@ impl FolkApp {
         let (git_tx, git_rx) = std::sync::mpsc::channel();
         let (attach_tx, attach_rx) = std::sync::mpsc::channel();
         let (attach_ready_tx, attach_ready_rx) = std::sync::mpsc::channel();
+        let (basalt_action_tx, basalt_action_rx) = std::sync::mpsc::channel();
+        let basalt_bin_present = agent::find_basalt_bin().is_some();
         let sessions = load_sessions(cfg.session_dir.as_deref());
         let ctx_window = cfg.context_window;
         let server_model = cfg.model.clone();
@@ -769,6 +886,16 @@ impl FolkApp {
             probe_rx,
             probe_pending: false,
             next_auto_probe: Instant::now() + Duration::from_secs(1),
+            server_health: None,
+            basalt_action_pending: false,
+            basalt_action_tx,
+            basalt_action_rx,
+            basalt_bin_present,
+            thumb_cache: HashMap::new(),
+            lightbox_cache: HashMap::new(),
+            lightbox_image: None,
+            confirm_revert: None,
+            session_artifacts_cache: None,
             list_tx,
             list_rx,
             list_pending: HashSet::new(),
@@ -1434,6 +1561,43 @@ impl FolkApp {
                         }
                         run.live_subagent = None;
                     }
+                    GuiEvent::OraclePlanReady {
+                        model,
+                        task,
+                        result,
+                        elapsed_secs,
+                    } => {
+                        match result {
+                            Ok((reply, step_count)) => {
+                                let note = if step_count > 0 {
+                                    format!(" · {step_count} steps")
+                                } else {
+                                    String::new()
+                                };
+                                let line = format!(
+                                    "@oracle plan · {model} · {elapsed_secs}s{note}\n{reply}"
+                                );
+                                run.lines_cache.push(line.clone());
+                                if is_active {
+                                    self.lines.push(line);
+                                    self.io_cache.clear();
+                                    self.follow = true;
+                                }
+                                let exec_prompt = format!(
+                                    "Execute the Oracle plan above step by step for: {task}. Update each step with the plan tool (in_progress / completed) and verify your changes."
+                                );
+                                run.queued.push((exec_prompt, Vec::new()));
+                            }
+                            Err(e) => {
+                                let line = format!("ERROR: Oracle plan failed: {e}");
+                                run.lines_cache.push(line.clone());
+                                if is_active {
+                                    self.lines.push(line);
+                                }
+                            }
+                        }
+                        run.live_subagent = None;
+                    }
                     GuiEvent::Agent(AgentEvent::Compaction { ok: _, detail }) => {
                         let line = format!("[compacted: {detail}]");
                         run.lines_cache.push(line.clone());
@@ -1634,6 +1798,7 @@ impl FolkApp {
                 }
             }
             self.sessions = load_sessions(self.cfg.session_dir.as_deref());
+            self.session_artifacts_cache = None;
             self.next_git_refresh = Instant::now();
         }
         any
@@ -1916,7 +2081,7 @@ impl FolkApp {
         match cmd {
             "/help" => {
                 self.lines.push(
-                    "@note Commands: /passes [single|auto|critique|parallel] · /refine · /verify [cmd] · /compact [focus] · /effort none|low|high|xhigh|default · /oracle <question> · /branch · /stash · /checkpoint [label] · /undo · /clear"
+                    "@note Commands: /passes [single|auto|critique|parallel] · /refine · /verify [cmd] · /compact [focus] · /effort low|high|xhigh|default · /oracle <question> · /oracle-plan <task> · /branch · /stash · /checkpoint [label] · /undo · /clear"
                         .to_string(),
                 );
                 true
@@ -2023,6 +2188,104 @@ impl FolkApp {
                 });
                 true
             }
+            "/oracle-plan" | "/plan-oracle" => {
+                if rest.is_empty() {
+                    self.toast("Usage: /oracle-plan <task>", true);
+                    return true;
+                }
+                if self.cfg.session_dir.is_none() {
+                    if let Err(e) = self.materialize_active_draft(Some(rest)) {
+                        self.toast(&e, true);
+                        return true;
+                    }
+                }
+                let Some(sd) = self.cfg.session_dir.clone() else {
+                    return true;
+                };
+                if self.runs.contains_key(&sd) {
+                    self.toast("Wait for the current run to finish first.", true);
+                    return true;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (steer_tx, _srx) = std::sync::mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let model_label = self.cfg.oracle.model_display();
+                self.runs.insert(
+                    sd.clone(),
+                    ActiveRun {
+                        rx,
+                        steer_tx,
+                        cancel: cancel.clone(),
+                        started: Instant::now(),
+                        partial: String::new(),
+                        reasoning: String::new(),
+                        live_tool_cmd: None,
+                        live_tool_out: String::new(),
+                        live_subagent: Some(format!("Planning with oracle ({model_label})…")),
+                        turn_count: 0,
+                        tok_chars: 0,
+                        first_tok_at: None,
+                        last_tok_s: None,
+                        ctx_tokens: self.ctx_tokens,
+                        ctx_measured: self.ctx_measured,
+                        lines_cache: self.lines.clone(),
+                        queued: Vec::new(),
+                        last_prompt: rest.to_string(),
+                        pending_question: None,
+                        pending_oracle: None,
+                    },
+                );
+                let mut cfg = self.cfg.clone();
+                cfg.session_dir = Some(sd.clone());
+                let task = rest.to_string();
+                let sd_bg = sd.clone();
+                thread::spawn(move || {
+                    let t0 = Instant::now();
+                    let map = agent::build_repo_map(&cfg.workdir, None, None, 35);
+                    let req = OracleRequest {
+                        kind: "plan".to_string(),
+                        question: agent::build_oracle_plan_question(&task, &map),
+                        files: Vec::new(),
+                        include_diff: false,
+                        model_label: model_label.clone(),
+                    };
+                    let result = agent::run_oracle(&cfg, &req, Some(&cancel)).map(|reply| {
+                        let steps = agent::parse_oracle_plan_steps(&reply);
+                        let n_steps = steps.len();
+                        if !steps.is_empty() {
+                            let arr = Value::arr(
+                                steps
+                                    .into_iter()
+                                    .map(|g| {
+                                        Value::obj(vec![
+                                            ("goal".into(), Value::str(g)),
+                                            ("status".into(), Value::str("pending")),
+                                        ])
+                                    })
+                                    .collect(),
+                            );
+                            let _ = agent::save_plan(&cfg, &arr);
+                        }
+                        agent::append_oracle_exchange(
+                            &cfg,
+                            &sd_bg,
+                            "plan",
+                            &model_label,
+                            &task,
+                            &reply,
+                        );
+                        (reply, n_steps)
+                    });
+                    let _ = tx.send(GuiEvent::OraclePlanReady {
+                        model: model_label,
+                        task,
+                        result,
+                        elapsed_secs: t0.elapsed().as_secs(),
+                    });
+                    let _ = tx.send(GuiEvent::Done);
+                });
+                true
+            }
             "/clear" => {
                 let p = fs::canonicalize(&self.cfg.workdir)
                     .unwrap_or_else(|_| self.cfg.workdir.clone())
@@ -2090,8 +2353,15 @@ impl FolkApp {
                 } else {
                     rest
                 };
-                if !val.is_empty() && !matches!(val, "none" | "low" | "high" | "xhigh") {
-                    self.toast("Effort must be none, low, high, xhigh, or default", true);
+                if val.eq_ignore_ascii_case("none") {
+                    self.toast(
+                        "Thinking effort 'none' is disabled — use low, high, xhigh, or default",
+                        true,
+                    );
+                    return true;
+                }
+                if !val.is_empty() && !matches!(val, "low" | "high" | "xhigh") {
+                    self.toast("Effort must be low, high, xhigh, or default", true);
                     return true;
                 }
                 self.set_active_reasoning_effort(val.to_string());
@@ -2531,6 +2801,10 @@ impl FolkApp {
         self.lines.clear();
         self.open_thoughts.clear();
         self.expanded_tools.clear();
+        self.thumb_cache.clear();
+        self.lightbox_cache.clear();
+        self.lightbox_image = None;
+        self.session_artifacts_cache = None;
         self.ctx_tokens = 0;
         self.ctx_measured = false;
         self.ctx_breakdown = agent::ContextBreakdown::default();
@@ -2707,6 +2981,10 @@ impl FolkApp {
         self.open_thoughts.clear();
         self.follow = true;
         self.expanded_tools.clear();
+        self.thumb_cache.clear();
+        self.lightbox_cache.clear();
+        self.lightbox_image = None;
+        self.session_artifacts_cache = None;
         self.unread_sessions.remove(dir);
         self.cfg.session_dir = Some(dir.to_path_buf());
         self.load_session_draft();
@@ -3585,6 +3863,11 @@ impl FolkApp {
         let tx = self.probe_tx.clone();
         let label = label.to_string();
         thread::spawn(move || {
+            let health = agent::fetch_health_timeout(
+                &base,
+                Duration::from_millis(1200),
+                api_key.as_deref(),
+            );
             let result = agent::fetch_models_with_key(&base, api_key.as_deref()).map(|models| {
                 let m = models
                     .iter()
@@ -3610,9 +3893,126 @@ impl FolkApp {
                 map_model,
                 previous,
                 label,
+                health,
                 result,
             });
         });
+    }
+
+    pub(crate) fn trigger_basalt_action(&mut self, action: &'static str) {
+        if self.basalt_action_pending {
+            return;
+        }
+        self.basalt_action_pending = true;
+        let base = self.cfg.base_url.clone();
+        let api_key = (!self.cfg.api_key.is_empty()).then(|| self.cfg.api_key.clone());
+        let tx = self.basalt_action_tx.clone();
+        let ctx_opt = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let res = match action {
+                "start" => agent::start_local_basalt().map(|pid| format!("Starting Basalt (PID {pid})…")),
+                "stop" => agent::stop_local_basalt().map(|n| {
+                    if n > 0 {
+                        "Basalt stopping…".to_string()
+                    } else {
+                        "Basalt was not running".to_string()
+                    }
+                }),
+                other => agent::basalt_control(&base, other, api_key.as_deref())
+                    .map(|st| format!("Basalt: {st}")),
+            };
+            let _ = tx.send(res);
+            if let Some(c) = ctx_opt {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub(crate) fn open_patch_view(&mut self, title: &str, diff_text: String) {
+        self.close_all_popups();
+        let lines = diff_text.lines().count();
+        let bytes = diff_text.len();
+        self.open_file = Some(FileView {
+            path: PathBuf::from(title),
+            rel: title.to_string(),
+            text: diff_text.clone(),
+            lines,
+            bytes,
+            truncated: false,
+            error: None,
+            wrap: false,
+            is_diff: true,
+            diff_text: Some(diff_text),
+            sel_start: None,
+            sel_end: None,
+            wrapped_cache: None,
+            search_open: false,
+            search_query: String::new(),
+            search_focus: false,
+            search_idx: 0,
+            search_scroll_to: false,
+        });
+        self.show_settings = false;
+    }
+
+    pub(crate) fn revert_changed_file(&mut self, rel: &str, status: &str) {
+        let rel_trim = rel.trim();
+        let p = Path::new(rel_trim);
+        if rel_trim.is_empty() || p.is_absolute() || rel_trim.contains("..") {
+            self.toast("Refusing to revert invalid path", true);
+            return;
+        }
+        let mut snap_note = "";
+        if let Some(sd) = self.cfg.session_dir.clone() {
+            if snapshots::checkpoint(&self.cfg.workdir, &sd, &format!("before revert {rel_trim}")).is_ok() {
+                snap_note = " (checkpoint saved)";
+            }
+        }
+        let ok = if status == "?" {
+            let root = fs::canonicalize(&self.cfg.workdir).unwrap_or_else(|_| self.cfg.workdir.clone());
+            let target = root.join(p);
+            match fs::canonicalize(&target) {
+                Ok(c) if c.starts_with(&root) && c.is_file() => fs::remove_file(c).is_ok(),
+                Ok(c) if c.starts_with(&root) && c.is_dir() => fs::remove_dir_all(c).is_ok(),
+                _ => false,
+            }
+        } else {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.cfg.workdir)
+                .args(["reset", "HEAD", "--", rel_trim])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let checkout = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.cfg.workdir)
+                .args(["checkout", "HEAD", "--", rel_trim])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if checkout {
+                true
+            } else if status == "A" {
+                let target = self.cfg.workdir.join(p);
+                !target.exists() || fs::remove_file(target).is_ok()
+            } else {
+                false
+            }
+        };
+        if ok {
+            if self.open_file.as_ref().map(|fv| fv.rel == rel_trim).unwrap_or(false) {
+                self.open_file = None;
+            }
+            self.request_git_refresh(true);
+            self.toast(&format!("Reverted {rel_trim}{snap_note}"), false);
+        } else {
+            self.toast(&format!("Failed to revert {rel_trim}"), true);
+        }
     }
 
     pub(crate) fn apply_probe(&mut self, d: ProbeDone) {
@@ -3624,6 +4024,22 @@ impl FolkApp {
         } else {
             format!("{} — ", d.label)
         };
+        let is_loading_or_starting = d
+            .health
+            .as_ref()
+            .map(|h| h.loading || h.starting)
+            .unwrap_or(false);
+        self.server_health = d.health.clone();
+        if is_loading_or_starting {
+            if let Some(h) = &d.health {
+                if let Some(ref m) = h.model {
+                    self.server_model = m.clone();
+                }
+            }
+            self.server_ok = false;
+            self.next_auto_probe = now + Duration::from_millis(1500);
+            return;
+        }
         match d.result {
             Ok((models, ctx)) => {
                 self.server_ok = true;
@@ -3967,6 +4383,10 @@ impl eframe::App for FolkApp {
                 self.confirm_delete = None;
             } else if self.confirm_undo.is_some() {
                 self.confirm_undo = None;
+            } else if self.confirm_revert.is_some() {
+                self.confirm_revert = None;
+            } else if self.lightbox_image.is_some() {
+                self.lightbox_image = None;
             } else if self.new_widget {
                 self.new_widget = false;
                 self.nw_edit_id = None;
@@ -4026,7 +4446,9 @@ impl eframe::App for FolkApp {
             || self.new_widget
             || self.rename_target.is_some()
             || self.confirm_delete.is_some()
-            || self.confirm_undo.is_some();
+            || self.confirm_undo.is_some()
+            || self.confirm_revert.is_some()
+            || self.lightbox_image.is_some();
         let any_modal = modal_open || self.palette_open;
         if !modal_open
             && ui
@@ -4130,6 +4552,18 @@ impl eframe::App for FolkApp {
 
         while let Ok(d) = self.probe_rx.try_recv() {
             self.apply_probe(d);
+        }
+        while let Ok(res) = self.basalt_action_rx.try_recv() {
+            self.basalt_action_pending = false;
+            match res {
+                Ok(msg) => {
+                    self.toast(&msg, false);
+                    let base = self.cfg.base_url.clone();
+                    self.start_probe(&base, false, "");
+                }
+                Err(e) => self.toast(&format!("Basalt: {e}"), true),
+            }
+            ui.ctx().request_repaint();
         }
         while let Ok(res) = self.oracle_probe_rx.try_recv() {
             self.apply_oracle_probe(res);
@@ -4333,6 +4767,10 @@ impl eframe::App for FolkApp {
                     self.confirm_delete = None;
                 } else if self.confirm_undo.is_some() {
                     self.confirm_undo = None;
+                } else if self.confirm_revert.is_some() {
+                    self.confirm_revert = None;
+                } else if self.lightbox_image.is_some() {
+                    self.lightbox_image = None;
                 } else if self.rename_target.is_some() {
                     self.rename_target = None;
                 } else if self.new_widget {
@@ -4374,6 +4812,7 @@ impl eframe::App for FolkApp {
         self.add_project_modal(ui.ctx());
         self.palette_window(ui.ctx());
         self.thread_dialogs(ui.ctx());
+        self.image_lightbox_modal(ui.ctx());
         self.new_widget_window(ui.ctx());
         self.toast_overlay(ui.ctx());
         let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
@@ -4436,6 +4875,7 @@ mod tests {
             map_model: false,
             previous: app.cfg.model.clone(),
             label: String::new(),
+            health: None,
             result: Err("connection refused".to_string()),
         });
         assert!(!app.server_ok);
@@ -4444,6 +4884,7 @@ mod tests {
             id: "Qwen4-35B-A3B".to_string(),
             context_length: 262144,
             loaded: true,
+            asleep: false,
             reasoning_efforts: vec!["high".to_string()],
             default_effort: Some("high".to_string()),
         };
@@ -4452,6 +4893,7 @@ mod tests {
             map_model: false,
             previous: app.cfg.model.clone(),
             label: String::new(),
+            health: None,
             result: Ok((vec![model], 262144)),
         });
         assert!(app.server_ok);
@@ -4825,5 +5267,38 @@ mod tests {
         assert!(app.project_settings.get(&key_a).and_then(|p| p.verify_cmd.as_deref()).is_none());
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn resolve_attachment_path_prefers_session_attachments_and_blocks_traversal() {
+        let base = std::env::temp_dir().join(format!("folk-att-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sd = base.join("session");
+        let wd = base.join("repo");
+        fs::create_dir_all(sd.join("attachments")).unwrap();
+        fs::create_dir_all(wd.join("assets")).unwrap();
+        let sess_img = sd.join("attachments/1700-icon.png");
+        let repo_img = wd.join("assets/icon.png");
+        let other = wd.join("assets/other.png");
+        fs::write(&sess_img, b"sess").unwrap();
+        fs::write(&repo_img, b"repo").unwrap();
+        fs::write(&other, b"other").unwrap();
+
+        assert_eq!(
+            resolve_attachment_path(Some(&sd), &wd, "assets/icon.png"),
+            Some(sess_img)
+        );
+        assert_eq!(
+            resolve_attachment_path(Some(&sd), &wd, "assets/other.png"),
+            Some(other)
+        );
+        assert_eq!(
+            resolve_attachment_path(Some(&sd), &wd, "../secret.png"),
+            None
+        );
+        assert_eq!(resolve_attachment_path(Some(&sd), &wd, ""), None);
+        assert_eq!(resolve_attachment_path(None, &wd, "/etc/passwd"), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

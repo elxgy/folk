@@ -690,6 +690,8 @@ impl FolkApp {
                                 )
                                 .font(f(T_SMALL))
                                 .text_color(theme().ink)
+                                .align(Align2::LEFT_CENTER)
+                                .min_size(Vec2::new(te_rect.width(), rect.height()))
                                 .frame(Frame::NONE)
                                 .desired_width(te_rect.width()),
                         )
@@ -1176,14 +1178,13 @@ impl FolkApp {
             let effort_items: Vec<(&str, &str)> = if self.probed_efforts.is_empty() {
                 vec![
                     ("Default", ""),
-                    ("none", "none"),
                     ("low", "low"),
                     ("high", "high"),
                     ("xhigh", "xhigh"),
                 ]
             } else {
                 let mut v: Vec<(&str, &str)> = vec![("Default", "")];
-                for e in ["none", "low", "high", "xhigh"] {
+                for e in ["low", "high", "xhigh"] {
                     if self.probed_efforts.iter().any(|x| x.eq_ignore_ascii_case(e)) {
                         v.push((e, e));
                     }
@@ -1213,19 +1214,58 @@ impl FolkApp {
             }
             Self::s_divider(ui);
 
-            let desc = if self.server_ok {
+            let h_opt = self.server_health.clone();
+            let b_loading = h_opt.as_ref().map(|h| h.loading || h.starting).unwrap_or(false);
+            let b_asleep = h_opt.as_ref().map(|h| h.asleep).unwrap_or(false);
+            let b_is_basalt = h_opt.as_ref().map(|h| h.is_basalt).unwrap_or(false);
+            let is_local = folk::agent::is_local_url(&self.cfg.base_url);
+            let desc = if b_loading {
+                match h_opt.as_ref().and_then(|h| h.percent) {
+                    Some(p) => format!("Basalt loading model ({p}%)…"),
+                    None => "Basalt starting…".to_string(),
+                }
+            } else if b_asleep {
+                format!("{} · asleep (VRAM freed)", self.server_model)
+            } else if self.server_ok {
                 format!("{} · {} tok", self.server_model, fmt_k(self.ctx_window))
             } else {
                 String::new()
             };
-            let (dot_col, state_txt, state_col) = if self.probe_pending {
+            let (dot_col, state_txt, state_col) = if b_loading {
+                (theme().warn, "Loading…".to_string(), theme().warn)
+            } else if b_asleep {
+                (theme().warn, "Asleep".to_string(), theme().warn)
+            } else if self.probe_pending {
                 (theme().faint, "Probing…".to_string(), theme().muted)
             } else if self.server_ok {
                 (theme().ok, "Connected".to_string(), theme().soft)
             } else {
                 (theme().red, "Offline".to_string(), theme().red)
             };
-            let clicked = Self::s_row(ui, "Connection", &desc, 250.0, |ui| {
+            let mut basalt_settings_act: Option<&'static str> = None;
+            let b_pending = self.basalt_action_pending;
+            let b_has_bin = self.basalt_bin_present;
+            let clicked = Self::s_row(ui, "Connection", &desc, 340.0, |ui| {
+                if is_local && (b_has_bin || b_is_basalt) {
+                    ui.add_enabled_ui(!b_pending, |ui| {
+                        if !self.server_ok && !b_loading && b_has_bin {
+                            if Self::s_button(ui, "st-b-start", "Start", None, false) {
+                                basalt_settings_act = Some("start");
+                            }
+                            ui.add_space(6.0);
+                        } else if b_asleep {
+                            if Self::s_button(ui, "st-b-wake", "Wake", None, false) {
+                                basalt_settings_act = Some("wake");
+                            }
+                            ui.add_space(6.0);
+                        } else if self.server_ok && b_is_basalt {
+                            if Self::s_button(ui, "st-b-sleep", "Sleep", None, false) {
+                                basalt_settings_act = Some("sleep");
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
                 let d_click = Self::s_button(ui, "detect", "Detect", Some(Ico::Refresh), false);
                 ui.add_space(12.0);
                 let label_w = Self::text_w(ui, &state_txt, f(T_SMALL));
@@ -1244,6 +1284,9 @@ impl FolkApp {
                 );
                 d_click
             });
+            if let Some(act) = basalt_settings_act {
+                self.trigger_basalt_action(act);
+            }
             if clicked && !probing {
                 detect = true;
             }
@@ -2495,10 +2538,9 @@ impl FolkApp {
                     .reasoning_effort
                     .as_deref()
                     .unwrap_or("__inherit__");
-                let eff_items: [(&str, &str); 6] = [
+                let eff_items: [(&str, &str); 5] = [
                     ("Inherit", "__inherit__"),
                     ("Default", ""),
-                    ("none", "none"),
                     ("low", "low"),
                     ("high", "high"),
                     ("xhigh", "xhigh"),
@@ -3266,12 +3308,14 @@ impl FolkApp {
                             28.0
                         };
                         let te_rect = egui::Rect::from_min_max(
-                            egui::pos2(srect.min.x + 30.0, srect.min.y + 6.0),
-                            egui::pos2(srect.max.x - clear_pad, srect.max.y - 6.0),
+                            egui::pos2(srect.min.x + 30.0, srect.min.y),
+                            egui::pos2(srect.max.x - clear_pad, srect.max.y),
                         );
                         let te_resp = ui
                             .scope_builder(
-                                egui::UiBuilder::new().max_rect(te_rect),
+                                egui::UiBuilder::new()
+                                    .max_rect(te_rect)
+                                    .layout(Layout::left_to_right(Align::Center)),
                                 |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.oracle_model_filter)
@@ -3285,6 +3329,8 @@ impl FolkApp {
                                             )
                                             .font(f(T_SMALL))
                                             .text_color(theme().ink)
+                                            .align(Align2::LEFT_CENTER)
+                                            .min_size(Vec2::new(te_rect.width(), srect.height()))
                                             .frame(Frame::NONE)
                                             .desired_width(te_rect.width()),
                                     )

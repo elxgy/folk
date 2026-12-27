@@ -593,7 +593,20 @@ impl FolkApp {
                     .map(|lbl| measure_text_w(ui, lbl, fm(T_MICRO)) + 26.0)
                     .unwrap_or(0.0);
                 let toggle_w = if has_diff { 96.0 } else { 0.0 };
-                let right_extra = cite_w + toggle_w + if cite_w > 0.0 || toggle_w > 0.0 { 16.0 } else { 0.0 };
+                let revert_w = if is_diff && error.is_none() && !rel.starts_with("patch:") && !rel.starts_with("wt-") {
+                    62.0
+                } else {
+                    0.0
+                };
+                let mut request_revert = false;
+                let right_extra = cite_w
+                    + toggle_w
+                    + revert_w
+                    + if cite_w > 0.0 || toggle_w > 0.0 || revert_w > 0.0 {
+                        20.0
+                    } else {
+                        0.0
+                    };
                 let title_max = (hrect.width() - 180.0 - meta_w - 24.0 - right_extra).max(80.0);
                 // Real path breadcrumbs collapsing leading dirs to `…` when narrow.
                 let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
@@ -771,6 +784,45 @@ impl FolkApp {
                     }
                     rx = seg_r.min.x - 10.0;
                 }
+                if revert_w > 0.0 {
+                    let rr = egui::Rect::from_min_size(
+                        egui::pos2(rx - revert_w, hy - 14.0),
+                        Vec2::new(revert_w, 28.0),
+                    );
+                    let rresp = ui
+                        .interact(rr, ui.make_persistent_id("fv-revert"), Sense::click())
+                        .on_hover_text("Revert changes to this file (saves checkpoint)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().rect(
+                        rr,
+                        CornerRadius::same(theme().r_ctrl),
+                        if rresp.hovered() || rresp.has_focus() {
+                            theme().hover_side
+                        } else {
+                            theme().raised
+                        },
+                        Stroke::new(
+                            1.0,
+                            if rresp.hovered() {
+                                theme().red
+                            } else {
+                                theme().hair
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rr.center(),
+                        Align2::CENTER_CENTER,
+                        "Revert",
+                        f(T_CAPTION),
+                        if rresp.hovered() { theme().red } else { theme().soft },
+                    );
+                    if rresp.clicked() {
+                        request_revert = true;
+                    }
+                    rx = rr.min.x - 10.0;
+                }
                 if show_meta {
                     ui.painter().text(
                         egui::pos2(rx, hy),
@@ -856,6 +908,15 @@ impl FolkApp {
                 }
                 if btn(ui, "close", close_zone, Ico::X, false, true, "Close file (Esc)") {
                     close = true;
+                }
+                if request_revert {
+                    let status = self
+                        .git_status
+                        .as_ref()
+                        .and_then(|g| g.changed.iter().find(|c| c.rel == rel))
+                        .map(|c| c.status.clone())
+                        .unwrap_or_else(|| "M".to_string());
+                    self.confirm_revert = Some((rel.clone(), status));
                 }
 
                 if let Some(err) = error {

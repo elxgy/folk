@@ -20,8 +20,30 @@ fn is_source_ext(ext: &str) -> bool {
     )
 }
 
+fn is_doc_ext(ext: &str) -> bool {
+    matches!(ext, "md" | "markdown")
+}
+
 fn extract_symbols(ext: &str, text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
+    if is_doc_ext(ext) {
+        let mut in_fence = false;
+        for (idx, line) in text.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            if t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") {
+                let heading: String = t.trim().chars().take(88).collect();
+                out.push((idx + 1, heading));
+            }
+        }
+        return out;
+    }
     for (idx, line) in text.lines().enumerate() {
         let t = line.trim();
         if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") {
@@ -103,11 +125,12 @@ fn extract_symbols(ext: &str, text: &str) -> Vec<(usize, String)> {
 fn walk_sources(
     root: &Path,
     dir: &Path,
-    files: &mut Vec<(String, Vec<(usize, String)>)>,
+    code_files: &mut Vec<(String, Vec<(usize, String)>)>,
+    doc_files: &mut Vec<(String, Vec<(usize, String)>)>,
     query_lc: Option<&str>,
     cap: usize,
 ) {
-    if files.len() >= cap {
+    if code_files.len() >= cap && doc_files.len() >= cap {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -116,7 +139,7 @@ fn walk_sources(
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
     for e in entries {
-        if files.len() >= cap {
+        if code_files.len() >= cap && doc_files.len() >= cap {
             return;
         }
         let name = e.file_name().to_string_lossy().to_string();
@@ -131,14 +154,19 @@ fn walk_sources(
         }
         let p = e.path();
         if ft.is_dir() {
-            walk_sources(root, &p, files, query_lc, cap);
+            walk_sources(root, &p, code_files, doc_files, query_lc, cap);
         } else {
             let ext = p
                 .extension()
                 .and_then(|x| x.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if !is_source_ext(&ext) {
+            let is_code = is_source_ext(&ext);
+            let is_doc = is_doc_ext(&ext);
+            if !is_code && !is_doc {
+                continue;
+            }
+            if (is_code && code_files.len() >= cap) || (is_doc && doc_files.len() >= cap) {
                 continue;
             }
             let Ok(rel) = p.strip_prefix(root) else {
@@ -166,7 +194,11 @@ fn walk_sources(
             } else {
                 syms.truncate(20);
             }
-            files.push((rel_s, syms));
+            if is_code {
+                code_files.push((rel_s, syms));
+            } else {
+                doc_files.push((rel_s, syms));
+            }
         }
     }
 }
@@ -204,21 +236,38 @@ pub fn build_repo_map(
             .and_then(|x| x.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if let (Ok(rel), Ok(text)) = (start.strip_prefix(&root), fs::read_to_string(&start)) {
-            let mut syms = extract_symbols(&ext, &text);
-            if let Some(ref q) = q_owned {
-                syms.retain(|(_, s)| s.to_lowercase().contains(q.as_str()));
-                syms.truncate(40);
-            } else {
-                syms.truncate(20);
+        if is_source_ext(&ext) || is_doc_ext(&ext) {
+            if let (Ok(rel), Ok(text)) = (start.strip_prefix(&root), fs::read_to_string(&start)) {
+                let mut syms = extract_symbols(&ext, &text);
+                if let Some(ref q) = q_owned {
+                    syms.retain(|(_, s)| s.to_lowercase().contains(q.as_str()));
+                    syms.truncate(40);
+                } else {
+                    syms.truncate(20);
+                }
+                entries.push((rel.display().to_string(), syms));
             }
-            entries.push((rel.display().to_string(), syms));
         }
     } else {
-        walk_sources(&root, &start, &mut entries, q_owned.as_deref(), cap);
+        let mut code_files = Vec::new();
+        let mut doc_files = Vec::new();
+        walk_sources(
+            &root,
+            &start,
+            &mut code_files,
+            &mut doc_files,
+            q_owned.as_deref(),
+            cap,
+        );
+        let include_docs = q_owned.is_some() || code_files.len() < 5;
+        entries = code_files;
+        if include_docs {
+            entries.extend(doc_files);
+        }
+        entries.truncate(cap);
     }
     if entries.is_empty() {
-        return "No matching source files found.".to_string();
+        return "No matching source or markdown files found.".to_string();
     }
     let mut out = String::new();
     for (rel, syms) in entries {
@@ -300,6 +349,36 @@ mod tests {
         let out = build_repo_map(&dir, None, None, 40);
         assert!(out.contains("sub/ok.rs"));
         assert!(!out.contains("loop/"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_map_indexes_markdown_headings_in_docs_and_queries() {
+        let dir = std::env::temp_dir().join(format!("folk-repomap-md-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("DEC-0008.md"),
+            "# DEC-0008: Bleed Scope\n## Decision\n```bash\n# ignored shell comment\n```\n### Limits\n",
+        )
+        .unwrap();
+
+        let docs_only = build_repo_map(&dir, None, None, 40);
+        assert!(docs_only.contains("DEC-0008.md"));
+        assert!(docs_only.contains("L1: # DEC-0008: Bleed Scope"));
+        assert!(docs_only.contains("L2: ## Decision"));
+        assert!(docs_only.contains("L6: ### Limits"));
+        assert!(!docs_only.contains("ignored shell comment"));
+
+        for i in 0..5 {
+            fs::write(dir.join(format!("m{i}.rs")), "pub fn f() {}\n").unwrap();
+        }
+        let code_heavy = build_repo_map(&dir, None, None, 40);
+        assert!(!code_heavy.contains("DEC-0008.md"), "docs omitted on unfiltered code repo");
+        let queried = build_repo_map(&dir, None, Some("Bleed"), 40);
+        assert!(queried.contains("DEC-0008.md") && queried.contains("Bleed Scope"));
+        let targeted = build_repo_map(&dir, Some("DEC-0008.md"), None, 40);
+        assert!(targeted.contains("L2: ## Decision"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

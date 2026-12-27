@@ -528,6 +528,12 @@ impl FolkApp {
                 PaletteAction::CompactContext,
             ),
             (
+                "Plan with Oracle…".into(),
+                "/oracle-plan".into(),
+                Ico::ArrowUpRight,
+                PaletteAction::PlanWithOracle,
+            ),
+            (
                 "Save checkpoint".into(),
                 "/checkpoint".into(),
                 Ico::Check,
@@ -923,6 +929,11 @@ impl FolkApp {
                 PaletteAction::CompactContext => {
                     self.run_slash_command("/compact");
                 }
+                PaletteAction::PlanWithOracle => {
+                    self.input = "/oracle-plan ".to_string();
+                    self.sync_active_draft_text();
+                    self.want_focus = true;
+                }
                 PaletteAction::Checkpoint => {
                     self.run_slash_command("/checkpoint");
                 }
@@ -1222,6 +1233,145 @@ impl FolkApp {
             } else if cancel {
                 self.confirm_undo = None;
             }
+        }
+
+        // Per-file revert confirmation (saves a safety checkpoint first)
+        if let Some((rel, status)) = self.confirm_revert.clone() {
+            let mut revert = false;
+            let mut cancel = false;
+            let w = 440.0f32.min(ctx.viewport_rect().width() - 48.0);
+            let win = egui::Window::new("revert-file")
+                .title_bar(false)
+                .resizable(false)
+                .collapsible(false)
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(w, 0.0))
+                .frame(
+                    Frame::new()
+                        .fill(theme().raised)
+                        .stroke(Stroke::new(1.0, theme().input_border))
+                        .corner_radius(CornerRadius::same(theme().r_modal))
+                        .inner_margin(Margin::same(22))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 18],
+                            blur: 42,
+                            spread: 0,
+                            color: theme().shadow,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(w - 44.0);
+                    if Self::modal_header(ui, "Revert file changes?", "rev-close") {
+                        cancel = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Discard changes in {rel}? A safety snapshot will be saved first when in a git session."
+                            ))
+                            .font(f(T_SMALL))
+                            .color(theme().muted),
+                        )
+                        .wrap(),
+                    );
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                        revert = true;
+                    }
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if Self::s_button_destructive(ui, "rev-ok", "Revert") {
+                            revert = true;
+                        }
+                        if Self::s_button(ui, "rev-cancel", "Cancel", None, false) {
+                            cancel = true;
+                        }
+                    });
+                });
+            if let Some(wresp) = win {
+                paint_top_sheen(
+                    &ctx.layer_painter(wresp.response.layer_id),
+                    wresp.response.rect,
+                    theme().r_modal,
+                );
+            }
+            if revert {
+                self.revert_changed_file(&rel, &status);
+                self.confirm_revert = None;
+            } else if cancel {
+                self.confirm_revert = None;
+            }
+        }
+    }
+
+    pub(crate) fn image_lightbox_modal(&mut self, ctx: &egui::Context) {
+        let Some((path, title)) = self.lightbox_image.clone() else {
+            return;
+        };
+        let tex_info = super::load_png_texture(ctx, &mut self.lightbox_cache, &path, 1600);
+        let screen = ctx.viewport_rect();
+        let max_w = (screen.width() * 0.85 - 44.0).max(200.0);
+        let max_h = (screen.height() * 0.82 - 72.0).max(160.0);
+        let mut close = false;
+        let win = egui::Window::new("image-lightbox")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::new()
+                    .fill(theme().raised)
+                    .stroke(Stroke::new(1.0, theme().input_border))
+                    .corner_radius(CornerRadius::same(theme().r_modal))
+                    .inner_margin(Margin::same(16))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 42,
+                        spread: 0,
+                        color: theme().shadow,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let hdr = if let Some((_, [w, h])) = tex_info {
+                    format!("{title}  ({w}×{h})")
+                } else {
+                    title.clone()
+                };
+                if Self::modal_header(ui, &hdr, "lightbox-close") {
+                    close = true;
+                }
+                ui.add_space(10.0);
+                if let Some((tid, [iw, ih])) = tex_info {
+                    let aspect = if ih > 0 { iw as f32 / ih as f32 } else { 1.0 };
+                    let (dw, dh) = if aspect >= max_w / max_h {
+                        (max_w.min(iw as f32), (max_w.min(iw as f32) / aspect).max(40.0))
+                    } else {
+                        ((max_h.min(ih as f32) * aspect).max(40.0), max_h.min(ih as f32))
+                    };
+                    let (ir, _) = ui.allocate_exact_size(Vec2::new(dw, dh), Sense::hover());
+                    egui::Image::from_texture((tid, Vec2::new(dw, dh)))
+                        .corner_radius(CornerRadius::same(theme().r_ctrl))
+                        .paint_at(ui, ir);
+                } else {
+                    ui.label(
+                        RichText::new("Preview unavailable for this image format.")
+                            .font(f(T_SMALL))
+                            .color(theme().muted),
+                    );
+                }
+            });
+        if let Some(wresp) = win {
+            paint_top_sheen(
+                &ctx.layer_painter(wresp.response.layer_id),
+                wresp.response.rect,
+                theme().r_modal,
+            );
+        }
+        if close {
+            self.lightbox_image = None;
         }
     }
 

@@ -56,7 +56,7 @@ pub(crate) struct ChatResult {
     pub(crate) timings: TurnTimings,
 }
 
-pub(crate) fn is_local_url(base_url: &str) -> bool {
+pub fn is_local_url(base_url: &str) -> bool {
     let rest = base_url
         .trim()
         .strip_prefix("http://")

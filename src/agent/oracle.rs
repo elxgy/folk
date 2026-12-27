@@ -913,6 +913,87 @@ fn run_opencode_oracle(
     }
 }
 
+/// Build a structured read-only planning prompt for OpenCode Oracle before
+/// handing implementation off to the local model.
+pub fn build_oracle_plan_question(task: &str, repo_map: &str) -> String {
+    let mut out = format!(
+        "Create a crisp, minimal 3-7 step implementation plan for the task below. \
+         Cite exact file paths and a static verification command. End with a \
+         `## Steps` section containing numbered checklist lines (`1. ...`).\n\n\
+         Task:\n{}",
+        task.trim()
+    );
+    let map_trim = repo_map.trim();
+    if !map_trim.is_empty() && !map_trim.starts_with("No matching ") {
+        let excerpt: String = map_trim.chars().take(3000).collect();
+        out.push_str("\n\nWorkspace outline (repo_map):\n```\n");
+        out.push_str(&excerpt);
+        out.push_str("\n```");
+    }
+    out
+}
+
+/// Extract concise checklist step goals from an Oracle plan reply.
+pub fn parse_oracle_plan_steps(reply: &str) -> Vec<String> {
+    let lines: Vec<&str> = reply.lines().collect();
+    let mut slice: &[&str] = &lines;
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "## steps" | "### steps" | "## plan" | "### plan") {
+            let start = idx + 1;
+            let end = lines[start..]
+                .iter()
+                .position(|l| l.trim().starts_with('#'))
+                .map(|off| start + off)
+                .unwrap_or(lines.len());
+            slice = &lines[start..end];
+            break;
+        }
+    }
+    let clean_item = |raw: &str| -> String {
+        let stripped = raw
+            .replace("**", "")
+            .replace('`', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        stripped.chars().take(120).collect()
+    };
+    let mut out: Vec<String> = Vec::new();
+    for raw in slice {
+        let t = raw.trim();
+        let body = if let Some(rest) = t
+            .strip_prefix("- [ ] ")
+            .or_else(|| t.strip_prefix("- [x] "))
+            .or_else(|| t.strip_prefix("- [X] "))
+            .or_else(|| t.strip_prefix("* [ ] "))
+        {
+            Some(rest)
+        } else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            Some(rest)
+        } else {
+            let digits_end = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+            if digits_end > 0 {
+                let tail = &t[digits_end..];
+                tail.strip_prefix(". ")
+                    .or_else(|| tail.strip_prefix(") "))
+            } else {
+                None
+            }
+        };
+        if let Some(b) = body {
+            let cleaned = clean_item(b);
+            if !cleaned.is_empty() && !out.iter().any(|x| x == &cleaned) {
+                out.push(cleaned);
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn run_oracle(
     cfg: &Config,
     req: &OracleRequest,
@@ -1252,5 +1333,30 @@ exit 1
         assert_eq!(cat_fb.models[0].slug, "basalt/inkling2");
         assert_eq!(cat_fb.models[1].slug, "opencode-go/kimi-k3");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oracle_plan_builder_and_step_parser_extract_clean_steps() {
+        let q = build_oracle_plan_question("Add dark mode", "src/theme.rs\n  L1: pub struct Theme");
+        assert!(q.contains("Add dark mode"));
+        assert!(q.contains("## Steps"));
+        assert!(q.contains("src/theme.rs"));
+
+        let reply = "Overview paragraph\n\n## Steps\n1. **Update** `src/theme.rs` tokens\n2. Add toggle in `src/settings.rs`\n- [ ] Verify with `cargo test`\n\n## Risks\n- Keep contrast readable\n";
+        let steps = parse_oracle_plan_steps(reply);
+        assert_eq!(
+            steps,
+            vec![
+                "Update src/theme.rs tokens",
+                "Add toggle in src/settings.rs",
+                "Verify with cargo test",
+            ]
+        );
+
+        let fallback = "- First check foo.rs\n- First check foo.rs\n* Run tests\n";
+        assert_eq!(
+            parse_oracle_plan_steps(fallback),
+            vec!["First check foo.rs", "Run tests"]
+        );
     }
 }

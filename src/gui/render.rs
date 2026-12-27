@@ -23,6 +23,7 @@ pub(crate) struct MessageActions {
     pub(crate) regenerate: bool,
     pub(crate) quote: Option<String>,
     pub(crate) branch_at_final: Option<usize>,
+    pub(crate) open_image: Option<(std::path::PathBuf, String)>,
 }
 
 pub(crate) fn render_message(
@@ -37,11 +38,12 @@ pub(crate) fn render_message(
     open_thoughts: &mut HashSet<usize>,
     first_you: &mut bool,
     actions: &mut MessageActions,
+    thumb_lookup: &mut dyn FnMut(&str) -> Option<(std::path::PathBuf, egui::TextureId, [usize; 2])>,
 ) {
     if let Some(rest) = line.strip_prefix("You: ") {
         let first = *first_you;
         *first_you = false;
-        render_you(ui, rest, first, col_w, is_find_active);
+        render_you(ui, rest, first, col_w, is_find_active, thumb_lookup, actions);
         return;
     }
     if let Some(rest) = line.strip_prefix("@steer ") {
@@ -136,6 +138,8 @@ pub(crate) fn render_you(
     first: bool,
     col_w: f32,
     is_find_active: bool,
+    thumb_lookup: &mut dyn FnMut(&str) -> Option<(std::path::PathBuf, egui::TextureId, [usize; 2])>,
+    actions: &mut MessageActions,
 ) {
     // Parse optional leading `[IMG foo.png] [FILE bar.rs]` attachment header tags.
     let (badges, body_text): (Vec<(String, String)>, &str) = {
@@ -240,6 +244,57 @@ pub(crate) fn render_you(
                                     });
                             }
                         });
+                        // Render compact inline PNG thumbnails below badges (click opens lightbox).
+                        let thumbs: Vec<(String, std::path::PathBuf, egui::TextureId, [usize; 2])> = badges
+                            .iter()
+                            .filter(|(k, _)| k == "IMG")
+                            .filter_map(|(_, name)| {
+                                thumb_lookup(name).map(|(p, tid, sz)| (name.clone(), p, tid, sz))
+                            })
+                            .collect();
+                        if !thumbs.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                for (name, path, tid, [tw, th]) in thumbs {
+                                    let aspect = if th > 0 { tw as f32 / th as f32 } else { 1.0 };
+                                    let max_w = 180.0_f32.min(max_w);
+                                    let max_h = 120.0_f32;
+                                    let (dw, dh) = if aspect >= max_w / max_h {
+                                        (max_w, (max_w / aspect).max(24.0))
+                                    } else {
+                                        ((max_h * aspect).max(24.0), max_h)
+                                    };
+                                    let (tr, tresp) = ui.allocate_exact_size(
+                                        Vec2::new(dw, dh),
+                                        Sense::click(),
+                                    );
+                                    let tresp = tresp
+                                        .on_hover_text(format!("View {name}"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    egui::Image::from_texture((tid, Vec2::new(dw, dh)))
+                                        .corner_radius(CornerRadius::same(theme().r_ctrl))
+                                        .paint_at(ui, tr);
+                                    ui.painter().rect(
+                                        tr,
+                                        CornerRadius::same(theme().r_ctrl),
+                                        Color32::TRANSPARENT,
+                                        Stroke::new(
+                                            1.0,
+                                            if tresp.hovered() {
+                                                theme().hover_strong
+                                            } else {
+                                                theme().hair
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if tresp.clicked() {
+                                        actions.open_image = Some((path, name));
+                                    }
+                                }
+                            });
+                        }
                         if !body_text.is_empty() {
                             ui.add_space(6.0);
                         }

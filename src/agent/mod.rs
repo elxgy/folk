@@ -18,7 +18,7 @@ pub use attachments::{
     prepare_file_attachment, save_image_bytes, Attachment, AttachmentKind,
 };
 pub use bash::{run_bash_streaming, run_bash_with_code};
-pub use chat::TurnTimings;
+pub use chat::{is_local_url, TurnTimings};
 pub use loops::{
     command_exists, detect_project_check_label, detect_verify_cmd, detect_verify_spec,
     detect_verify_specs, effective_verify_summary, format_check_labels, run_agent_with_loop,
@@ -29,13 +29,14 @@ pub use project::{
     parse_verify_cmd_value, short_verify_label, ProjectConfig, PROJECT_CONFIG_FILE,
 };
 pub use models::{
-    detect_model, fetch_models, fetch_models_timeout, fetch_models_with_key, parse_models,
-    ModelInfo,
+    basalt_control, detect_model, fetch_health_timeout, fetch_models, fetch_models_timeout,
+    fetch_models_with_key, find_basalt_bin, parse_health, parse_models, start_local_basalt,
+    stop_local_basalt, ModelInfo, ServerHealth,
 };
 pub use oracle::{
-    append_oracle_exchange, format_oracle_model_variant, probe_opencode, run_oracle,
-    split_oracle_model_variant, OpenCodeAgentInfo, OpenCodeCatalog, OpenCodeModelInfo,
-    OracleConfig, OracleRequest,
+    append_oracle_exchange, build_oracle_plan_question, format_oracle_model_variant,
+    parse_oracle_plan_steps, probe_opencode, run_oracle, split_oracle_model_variant,
+    OpenCodeAgentInfo, OpenCodeCatalog, OpenCodeModelInfo, OracleConfig, OracleRequest,
 };
 pub use plan::{load_plan, load_roles, plan_path, plan_summary_line, save_plan};
 pub use prompt::{
@@ -365,7 +366,11 @@ fn run_subagent(
     // Per-role reasoning effort: explicit override wins; otherwise downgrade
     // read-only scout/researcher loops from high/xhigh to low for throughput.
     if let Some(eff) = effort_override.map(str::trim).filter(|s| !s.is_empty()) {
-        sub.reasoning_effort = eff.to_string();
+        sub.reasoning_effort = if eff.eq_ignore_ascii_case("none") {
+            "low".to_string()
+        } else {
+            eff.to_string()
+        };
     } else if matches!(role, "scout" | "researcher")
         && matches!(sub.reasoning_effort.as_str(), "high" | "xhigh")
     {
@@ -584,6 +589,92 @@ pub fn run_agent_with_cancel(
     )
 }
 
+/// Returns `true` only for clearly read-only shell inspection commands so
+/// high-effort sessions can adaptively downshift to `"low"` (never `"none"`)
+/// during routine reconnaissance turns.
+fn is_readonly_inspection_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        ">",
+        "sed -i",
+        "rm ",
+        "mv ",
+        "cp ",
+        "mkdir ",
+        "touch ",
+        "chmod ",
+        "chown ",
+        "tee ",
+        "python",
+        "cargo ",
+        "npm ",
+        "go ",
+        "git commit",
+        "git checkout",
+        "git reset",
+        "git apply",
+        "git add",
+        "git restore",
+    ] {
+        if low.contains(forbidden) {
+            return false;
+        }
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(head) = parts.next() else {
+        return false;
+    };
+    if head == "git" {
+        return matches!(
+            parts.next(),
+            Some("status" | "diff" | "log" | "show" | "rev-parse" | "ls-files")
+        );
+    }
+    matches!(
+        head,
+        "ls" | "cat"
+            | "head"
+            | "tail"
+            | "sed"
+            | "grep"
+            | "rg"
+            | "find"
+            | "wc"
+            | "stat"
+            | "file"
+            | "sha256sum"
+            | "pdftotext"
+            | "pwd"
+            | "which"
+            | "tree"
+    )
+}
+
+/// Adaptive per-turn thinking effort with a hard floor of `"low"` (never `"none"`).
+pub(crate) fn effective_turn_effort(
+    base_effort: &str,
+    turn: usize,
+    prev_readonly: bool,
+    prev_had_error: bool,
+) -> String {
+    let eff = base_effort.trim();
+    if eff.eq_ignore_ascii_case("none") {
+        return "low".to_string();
+    }
+    if turn >= 2
+        && prev_readonly
+        && !prev_had_error
+        && matches!(eff, "high" | "xhigh")
+    {
+        return "low".to_string();
+    }
+    eff.to_string()
+}
+
 pub fn run_agent_with_hooks(
     cfg: &Config,
     initial: Vec<Value>,
@@ -627,6 +718,8 @@ pub fn run_agent_with_hooks(
     let mut pending_edit_note: Option<String> = None;
     let mut oracle_calls = 0usize;
     let mut recent_calls: Vec<(String, String, bool)> = Vec::new();
+    let mut prev_turn_readonly = false;
+    let mut prev_turn_had_error = false;
 
     for turn in 1..=cfg.max_turns {
         if stopped(&cancel) {
@@ -661,31 +754,49 @@ pub fn run_agent_with_hooks(
             tool_schema_tokens,
         );
         if cfg.compact && est_ctx > threshold {
-            match compact(cfg, &client, &mut messages, window, cancel.as_deref()) {
-                Ok(detail) => {
-                    last_prompt_tokens = 0;
-                    msgs_at_last_usage = 0;
-                    on_event(&AgentEvent::Compaction { ok: true, detail });
-                }
-                Err(e) if e == CANCELLED_ERR => {
-                    let _ = write_transcript(cfg, &messages);
-                    return Ok(());
-                }
-                Err(e) => {
-                    on_event(&AgentEvent::Compaction {
-                        ok: false,
-                        detail: format!("compaction failed: {}; dropping oldest turns", e),
-                    });
-                    while effective_context_tokens(
-                        &messages,
-                        last_prompt_tokens,
-                        msgs_at_last_usage,
-                        tool_schema_tokens,
-                    ) > threshold
-                        && drop_oldest_turn_group(&mut messages)
-                    {
+            let (auto_n, auto_chars) =
+                crate::agent::tools::auto_prune_stale_tool_outputs(&mut messages, 2, 2400);
+            if auto_n > 0 {
+                last_prompt_tokens = 0;
+                msgs_at_last_usage = 0;
+                on_event(&AgentEvent::Compaction {
+                    ok: true,
+                    detail: format!(
+                        "auto-pruned {auto_n} stale tool output{} (~{} tok saved)",
+                        if auto_n == 1 { "" } else { "s" },
+                        auto_chars / 4
+                    ),
+                });
+            }
+            let est_after_prune =
+                effective_context_tokens(&messages, last_prompt_tokens, msgs_at_last_usage, tool_schema_tokens);
+            if est_after_prune > threshold {
+                match compact(cfg, &client, &mut messages, window, cancel.as_deref()) {
+                    Ok(detail) => {
                         last_prompt_tokens = 0;
                         msgs_at_last_usage = 0;
+                        on_event(&AgentEvent::Compaction { ok: true, detail });
+                    }
+                    Err(e) if e == CANCELLED_ERR => {
+                        let _ = write_transcript(cfg, &messages);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        on_event(&AgentEvent::Compaction {
+                            ok: false,
+                            detail: format!("compaction failed: {}; dropping oldest turns", e),
+                        });
+                        while effective_context_tokens(
+                            &messages,
+                            last_prompt_tokens,
+                            msgs_at_last_usage,
+                            tool_schema_tokens,
+                        ) > threshold
+                            && drop_oldest_turn_group(&mut messages)
+                        {
+                            last_prompt_tokens = 0;
+                            msgs_at_last_usage = 0;
+                        }
                     }
                 }
             }
@@ -694,11 +805,18 @@ pub fn run_agent_with_hooks(
         // Keep messages[0] byte-identical across turns so local KV prefix caches
         // stay warm; live plan status rides in the per-turn [harness: ...] trailer.
         let sent_len = messages.len();
+        let mut turn_cfg = cfg.clone();
+        turn_cfg.reasoning_effort = effective_turn_effort(
+            &cfg.reasoning_effort,
+            turn,
+            prev_turn_readonly,
+            prev_turn_had_error,
+        );
         let on_delta = |t: &str| on_event(&AgentEvent::Delta { text: t.to_string() });
         let on_reasoning = |t: &str| on_event(&AgentEvent::Reasoning { text: t.to_string() });
         let res = match chat_with_tools(
             &client,
-            cfg,
+            &turn_cfg,
             &messages,
             true,
             include_oracle,
@@ -749,8 +867,8 @@ pub fn run_agent_with_hooks(
                         detail: "model spent turn thinking; requesting final answer…".into(),
                     });
                     let mut finalize_cfg = cfg.clone();
-                    finalize_cfg.reasoning_effort = "none".to_string();
-                    finalize_cfg.max_tokens = cfg.max_tokens.clamp(1024, 4096);
+                    finalize_cfg.reasoning_effort = "low".to_string();
+                    finalize_cfg.max_tokens = cfg.max_tokens.clamp(2048, 6144);
                     let nudge = if reasoning_trace.is_empty() {
                         "Your previous turn hit the token limit before writing a visible reply. Write the concise final answer directly."
                             .to_string()
@@ -848,6 +966,8 @@ pub fn run_agent_with_hooks(
         let mut last_tool_msg_idx: Option<usize> = None;
         let mut did_bash = false;
         let mut loop_warning: Option<String> = None;
+        let mut turn_all_readonly = !calls.is_empty();
+        let mut turn_had_error = false;
         let workdir_str = cfg.workdir.to_string_lossy().to_string();
 
         for (call_idx, call) in calls.iter().enumerate() {
@@ -1407,6 +1527,12 @@ pub fn run_agent_with_hooks(
                 spill_path.as_deref(),
                 Some(&on_chunk),
             );
+            if !is_readonly_inspection_cmd(&command) {
+                turn_all_readonly = false;
+            }
+            if is_err {
+                turn_had_error = true;
+            }
             on_event(&AgentEvent::ToolResult {
                 n: turn,
                 output: output.clone(),
@@ -1419,6 +1545,20 @@ pub fn run_agent_with_hooks(
             recent_calls.push((name.to_string(), norm_sig, is_err));
             last_tool_msg_idx = Some(messages.len() - 1);
         }
+
+        // Track whether this turn was purely read-only so the next turn can
+        // downshift high/xhigh effort to low (never none) during reconnaissance.
+        for c in &calls {
+            let cname = c
+                .get("function")
+                .and_then(|f| f.get_str("name"))
+                .unwrap_or("");
+            if !matches!(cname, "bash" | "repo_map" | "plan") {
+                turn_all_readonly = false;
+            }
+        }
+        prev_turn_readonly = turn_all_readonly;
+        prev_turn_had_error = turn_had_error;
 
         // Doom-loop guard: detect 3 consecutive identical failures or 4 identical calls in last 5.
         if recent_calls.len() > 16 {
@@ -1493,7 +1633,9 @@ pub fn run_agent_with_hooks(
         };
         let elapsed = started.elapsed().as_secs();
         let (prunable_n, prunable_tok) = prunable_stats(&messages, messages.len());
-        let prune_part = if prunable_n > 0 && prunable_tok >= 1500 {
+        let prune_part = if prunable_n > 0 && prunable_tok >= 4000 {
+            format!(" | {prunable_n} prunable (~{prunable_tok} tok; call context_prune)")
+        } else if prunable_n > 0 && prunable_tok >= 1500 {
             format!(" | {prunable_n} prunable (~{prunable_tok} tok)")
         } else {
             String::new()
@@ -2183,7 +2325,25 @@ mod tests {
         assert_eq!(finals.lock().unwrap().as_slice(), &["The answer is 42."]);
         let reqs = requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        assert!(reqs[1].contains(r#""reasoning_effort":"none""#));
+        assert!(reqs[1].contains(r#""reasoning_effort":"low""#));
         assert!(reqs[1].contains("Step 1: answer is 42."));
+    }
+
+    #[test]
+    fn adaptive_effort_uses_low_floor_and_never_none() {
+        assert_eq!(effective_turn_effort("high", 1, false, false), "high");
+        assert_eq!(effective_turn_effort("high", 2, true, false), "low");
+        assert_eq!(effective_turn_effort("xhigh", 3, true, false), "low");
+        assert_eq!(effective_turn_effort("high", 2, true, true), "high");
+        assert_eq!(effective_turn_effort("high", 2, false, false), "high");
+        assert_eq!(effective_turn_effort("none", 1, false, false), "low");
+        assert_eq!(effective_turn_effort("", 2, true, false), "");
+
+        assert!(is_readonly_inspection_cmd("ls -la"));
+        assert!(is_readonly_inspection_cmd("git status --short"));
+        assert!(is_readonly_inspection_cmd("sed -n '1,20p' src/lib.rs"));
+        assert!(!is_readonly_inspection_cmd("sed -i 's/a/b/' src/lib.rs"));
+        assert!(!is_readonly_inspection_cmd("echo x > a.txt"));
+        assert!(!is_readonly_inspection_cmd("cargo test"));
     }
 }

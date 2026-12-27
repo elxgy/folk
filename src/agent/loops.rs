@@ -738,7 +738,7 @@ fn run_single_shot_text(
     sub_cfg.reasoning_effort = if cfg.reasoning_effort.trim().is_empty() {
         String::new()
     } else {
-        "none".to_string()
+        "low".to_string()
     };
     sub_cfg.max_tokens = cfg.max_tokens.clamp(1024, max_tokens.max(2048));
     sub_cfg.depth = 1;
@@ -1523,6 +1523,8 @@ fn run_race_loop(
         format!("running {n} parallel worktree attempts…"),
     );
 
+    let verify_lock = std::sync::Mutex::new(());
+    let verify_lock_ref = &verify_lock;
     let results: Vec<(usize, String, String, Option<i32>, usize, usize, f64)> =
         std::thread::scope(|s| {
             let mut handles = Vec::new();
@@ -1695,6 +1697,9 @@ fn run_race_loop(
                             role: cand_role.clone(),
                             detail: "verifying…".to_string(),
                         });
+                        // Serialize static checks across parallel worktrees so multiple
+                        // builds don't thrash CPU/RAM page cache or Basalt's mmap experts.
+                        let _verify_guard = verify_lock_ref.lock().unwrap_or_else(|e| e.into_inner());
                         let mut first_fail: Option<i32> = None;
                         for spec in check_specs {
                             let mut ccfg = wcfg.clone();
@@ -1811,6 +1816,35 @@ fn run_race_loop(
         })
         .unwrap_or_default();
     let mut apply_err: Option<PathBuf> = None;
+    if let Some(ref sd) = cfg.session_dir {
+        let cand_dir = sd.join("race-candidates");
+        let _ = fs::remove_dir_all(&cand_dir);
+        if fs::create_dir_all(&cand_dir).is_ok() {
+            let mut entries = Vec::new();
+            for (idx, ans, diff, code, _, _, _) in &results {
+                let patch_file = if !diff.trim().is_empty() {
+                    let pf = format!("candidate-{idx}.patch");
+                    let _ = fs::write(cand_dir.join(&pf), diff);
+                    Some(pf)
+                } else {
+                    None
+                };
+                let mut obj = vec![
+                    ("idx".into(), Value::Num(*idx as f64)),
+                    ("winner".into(), Value::Bool(*idx == *winner_idx)),
+                    ("summary".into(), Value::str(one_line(ans, 240))),
+                ];
+                if let Some(c) = code {
+                    obj.push(("check_code".into(), Value::Num(*c as f64)));
+                }
+                if let Some(pf) = patch_file {
+                    obj.push(("patch_file".into(), Value::str(pf)));
+                }
+                entries.push(Value::obj(obj));
+            }
+            let _ = fs::write(cand_dir.join("candidates.json"), Value::Arr(entries).to_json());
+        }
+    }
     if !win_diff.trim().is_empty() {
         let patch_path = base_dir.join(format!("race-candidate-{winner_idx}.patch"));
         let _ = fs::create_dir_all(&base_dir);

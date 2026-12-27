@@ -253,6 +253,21 @@ impl Client {
         self.post_cancelable(path, body, None)
     }
 
+    pub fn post_timeout(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
+        self.request(
+            "POST",
+            path,
+            Some(body.to_json().into_bytes()),
+            Some(timeout),
+            None,
+        )
+    }
+
     pub fn post_cancelable(
         &self,
         path: &str,

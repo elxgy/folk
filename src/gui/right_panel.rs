@@ -27,6 +27,113 @@ pub(crate) struct GitStatusSnapshot {
     pub(crate) changed: Vec<ChangedFile>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WorktreeItem {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) changed_files: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RaceCandidateItem {
+    pub(crate) idx: usize,
+    pub(crate) winner: bool,
+    pub(crate) check_code: Option<i32>,
+    pub(crate) summary: String,
+    pub(crate) patch_path: Option<PathBuf>,
+}
+
+fn scan_session_worktrees(session_dir: &Path) -> Vec<WorktreeItem> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(session_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("wt-") {
+            continue;
+        }
+        let count = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&p)
+            .args(["status", "--porcelain=v1"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0);
+        out.push(WorktreeItem {
+            name,
+            path: p,
+            changed_files: count,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn scan_race_candidates(session_dir: &Path) -> Vec<RaceCandidateItem> {
+    let cand_dir = session_dir.join("race-candidates");
+    let Ok(raw) = fs::read_to_string(cand_dir.join("candidates.json")) else {
+        return Vec::new();
+    };
+    let Ok(Value::Arr(arr)) = json::parse(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let idx = item.get_num("idx").unwrap_or(0.0) as usize;
+        let winner = matches!(item.get("winner"), Some(Value::Bool(true)));
+        let check_code = item.get_num("check_code").map(|n| n as i32);
+        let summary = item.get_str("summary").unwrap_or("").to_string();
+        let patch_path = item
+            .get_str("patch_file")
+            .map(|pf| cand_dir.join(pf))
+            .filter(|p| p.is_file());
+        out.push(RaceCandidateItem {
+            idx,
+            winner,
+            check_code,
+            summary,
+            patch_path,
+        });
+    }
+    out.sort_by_key(|c| c.idx);
+    out
+}
+
+fn read_worktree_diff(wt_path: &Path) -> String {
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["add", "-N", "."])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["diff", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
 /// Fetch branch name, porcelain status, and diffstat off the UI thread.
 pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
     let run = |args: &[&str]| -> Option<String> {
@@ -1181,6 +1288,7 @@ impl FolkApp {
             self.dir_cache.clear();
             self.io_cache.clear();
             self.file_index_at = None;
+            self.session_artifacts_cache = None;
             self.request_git_refresh(true);
         }
         let open_rel = self.open_file.as_ref().map(|fv| (fv.rel.clone(), fv.is_diff));
@@ -1192,13 +1300,41 @@ impl FolkApp {
                 .filter(|g| g.workdir == self.cfg.workdir)
                 .map(|g| g.changed.clone())
                 .unwrap_or_default();
+            let sd_opt = self.cfg.session_dir.clone();
+            let (wt_items, race_items) = match &sd_opt {
+                Some(sd) => {
+                    let stale = match &self.session_artifacts_cache {
+                        Some((cached_sd, at, _, _)) => {
+                            cached_sd != sd || at.elapsed() >= std::time::Duration::from_secs(2)
+                        }
+                        None => true,
+                    };
+                    if stale {
+                        let wt = scan_session_worktrees(sd);
+                        let rc = scan_race_candidates(sd);
+                        self.session_artifacts_cache =
+                            Some((sd.clone(), std::time::Instant::now(), wt, rc));
+                    }
+                    self.session_artifacts_cache
+                        .as_ref()
+                        .map(|(_, _, wt, rc)| (wt.clone(), rc.clone()))
+                        .unwrap_or_default()
+                }
+                None => (Vec::new(), Vec::new()),
+            };
             let mut open_diff: Option<String> = None;
+            let mut req_revert: Option<(String, String)> = None;
+            let mut open_wt_diff: Option<(String, PathBuf)> = None;
+            let mut apply_wt: Option<(String, PathBuf)> = None;
+            let mut discard_wt: Option<(String, PathBuf)> = None;
+            let mut open_cand_patch: Option<(usize, PathBuf)> = None;
+            let mut apply_cand: Option<(usize, PathBuf)> = None;
             ui.allocate_ui_with_layout(
                 Vec2::new(w, body_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(w);
-                    if items.is_empty() {
+                    if items.is_empty() && wt_items.is_empty() && race_items.is_empty() {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Working tree clean.")
@@ -1218,11 +1354,35 @@ impl FolkApp {
                                     .as_ref()
                                     .map(|(r, d)| *d && r == &cf.rel)
                                     .unwrap_or(false);
-                                let (r, resp) = ui.allocate_exact_size(
+                                let (r, _) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 32.0),
-                                    Sense::click(),
+                                    Sense::hover(),
                                 );
-                                let active = resp.hovered() || resp.has_focus();
+                                let rev_zone = egui::Rect::from_center_size(
+                                    egui::pos2(r.max.x - 14.0, r.center().y),
+                                    Vec2::splat(24.0),
+                                );
+                                let row_zone = egui::Rect::from_min_max(
+                                    r.min,
+                                    egui::pos2(rev_zone.min.x - 2.0, r.max.y),
+                                );
+                                let resp = ui
+                                    .interact(
+                                        row_zone,
+                                        ui.make_persistent_id(("rp-chg", &cf.rel)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text(format!("View diff: {}", cf.rel))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let rev_resp = ui
+                                    .interact(
+                                        rev_zone,
+                                        ui.make_persistent_id(("rp-chg-rev", &cf.rel)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_text("Revert file (saves checkpoint)")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let active = resp.hovered() || resp.has_focus() || rev_resp.hovered();
                                 if is_open || active {
                                     ui.painter().rect(
                                         r,
@@ -1264,7 +1424,8 @@ impl FolkApp {
                                     (false, true) => rem_w + 10.0,
                                     (false, false) => 0.0,
                                 };
-                                let path_max = (r.width() - 28.0 - sw).max(40.0);
+                                let rev_reserve = if active { 28.0 } else { 8.0 };
+                                let path_max = (r.width() - 28.0 - sw - rev_reserve).max(40.0);
                                 ui.painter().text(
                                     egui::pos2(r.min.x + 24.0, r.center().y),
                                     Align2::LEFT_CENTER,
@@ -1272,7 +1433,7 @@ impl FolkApp {
                                     f(T_MICRO),
                                     if is_open || active { theme().ink } else { theme().soft },
                                 );
-                                let mut rx = r.max.x - 6.0;
+                                let mut rx = r.max.x - rev_reserve;
                                 if let Some(rt) = rem_s {
                                     ui.painter().text(
                                         egui::pos2(rx, r.center().y),
@@ -1292,15 +1453,171 @@ impl FolkApp {
                                         theme().ok,
                                     );
                                 }
+                                if active {
+                                    stroke_icon(
+                                        ui.painter(),
+                                        rev_zone.center(),
+                                        13.0,
+                                        Ico::Reply,
+                                        if rev_resp.hovered() { theme().red } else { theme().muted },
+                                    );
+                                }
                                 if resp.has_focus() {
                                     focus_ring(ui, r, theme().r_ctrl);
                                 }
-                                if resp
-                                    .on_hover_text(format!("View diff: {}", cf.rel))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
+                                if rev_resp.clicked() {
+                                    req_revert = Some((cf.rel.clone(), cf.status.clone()));
+                                } else if resp.clicked() {
                                     open_diff = Some(cf.rel.clone());
+                                }
+                            }
+                            if !wt_items.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(format!("Worktrees ({})", wt_items.len()))
+                                        .font(fm(T_CAPTION))
+                                        .color(theme().muted),
+                                );
+                                ui.add_space(4.0);
+                                for wt in &wt_items {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 30.0),
+                                        Sense::hover(),
+                                    );
+                                    let del_r = egui::Rect::from_center_size(
+                                        egui::pos2(r.max.x - 14.0, r.center().y),
+                                        Vec2::splat(22.0),
+                                    );
+                                    let app_r = egui::Rect::from_min_max(
+                                        egui::pos2(del_r.min.x - 46.0, r.min.y + 4.0),
+                                        egui::pos2(del_r.min.x - 4.0, r.max.y - 4.0),
+                                    );
+                                    let lbl_r = egui::Rect::from_min_max(
+                                        r.min,
+                                        egui::pos2(app_r.min.x - 4.0, r.max.y),
+                                    );
+                                    let lresp = ui
+                                        .interact(lbl_r, ui.make_persistent_id(("wt-open", &wt.name)), Sense::click())
+                                        .on_hover_text("View worktree diff")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let aresp = ui
+                                        .interact(app_r, ui.make_persistent_id(("wt-apply", &wt.name)), Sense::click())
+                                        .on_hover_text("Apply worktree diff (saves checkpoint)")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let dresp = ui
+                                        .interact(del_r, ui.make_persistent_id(("wt-del", &wt.name)), Sense::click())
+                                        .on_hover_text("Discard worktree")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if lresp.hovered() || aresp.hovered() || dresp.hovered() {
+                                        ui.painter().rect_filled(r, CornerRadius::same(theme().r_ctrl), theme().hover_side);
+                                    }
+                                    stroke_icon(ui.painter(), egui::pos2(r.min.x + 10.0, r.center().y), 12.0, Ico::GitFork, theme().muted);
+                                    let txt = format!("{} ({} file{})", wt.name, wt.changed_files, if wt.changed_files == 1 { "" } else { "s" });
+                                    ui.painter().text(
+                                        egui::pos2(r.min.x + 24.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        ellipsize(ui.ctx(), &txt, f(T_MICRO), (lbl_r.width() - 26.0).max(40.0)),
+                                        f(T_MICRO),
+                                        theme().soft,
+                                    );
+                                    ui.painter().rect(
+                                        app_r,
+                                        CornerRadius::same(theme().r_chip),
+                                        if aresp.hovered() { theme().sel_side } else { theme().bg },
+                                        Stroke::new(1.0, theme().hair),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", f(T_CAPTION), theme().ink);
+                                    stroke_icon(
+                                        ui.painter(),
+                                        del_r.center(),
+                                        12.0,
+                                        Ico::Trash,
+                                        if dresp.hovered() { theme().red } else { theme().muted },
+                                    );
+                                    if lresp.clicked() {
+                                        open_wt_diff = Some((wt.name.clone(), wt.path.clone()));
+                                    } else if aresp.clicked() {
+                                        apply_wt = Some((wt.name.clone(), wt.path.clone()));
+                                    } else if dresp.clicked() {
+                                        discard_wt = Some((wt.name.clone(), wt.path.clone()));
+                                    }
+                                }
+                            }
+                            if !race_items.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(format!("Race candidates ({})", race_items.len()))
+                                        .font(fm(T_CAPTION))
+                                        .color(theme().muted),
+                                );
+                                ui.add_space(4.0);
+                                for rc in &race_items {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 30.0),
+                                        Sense::hover(),
+                                    );
+                                    let show_apply = !rc.winner && rc.patch_path.is_some();
+                                    let app_r = egui::Rect::from_min_max(
+                                        egui::pos2(r.max.x - 46.0, r.min.y + 4.0),
+                                        egui::pos2(r.max.x - 4.0, r.max.y - 4.0),
+                                    );
+                                    let lbl_max_x = if show_apply { app_r.min.x - 4.0 } else { r.max.x - 4.0 };
+                                    let lbl_r = egui::Rect::from_min_max(r.min, egui::pos2(lbl_max_x, r.max.y));
+                                    let lresp = ui
+                                        .interact(lbl_r, ui.make_persistent_id(("rc-open", rc.idx)), Sense::click())
+                                        .on_hover_text(&rc.summary)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if lresp.hovered() {
+                                        ui.painter().rect_filled(r, CornerRadius::same(theme().r_ctrl), theme().hover_side);
+                                    }
+                                    let tag = if rc.winner {
+                                        "Winner"
+                                    } else if rc.check_code == Some(0) {
+                                        "Pass"
+                                    } else if rc.check_code.is_some() {
+                                        "Fail"
+                                    } else {
+                                        "Alt"
+                                    };
+                                    let tag_col = if rc.winner || rc.check_code == Some(0) {
+                                        theme().ok
+                                    } else if rc.check_code.is_some() {
+                                        theme().red
+                                    } else {
+                                        theme().muted
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(r.min.x + 8.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("#{} · {tag}", rc.idx),
+                                        mono(T_MONO_CAPTION),
+                                        tag_col,
+                                    );
+                                    if show_apply {
+                                        let aresp = ui
+                                            .interact(app_r, ui.make_persistent_id(("rc-apply", rc.idx)), Sense::click())
+                                            .on_hover_text("Apply this candidate patch")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        ui.painter().rect(
+                                            app_r,
+                                            CornerRadius::same(theme().r_chip),
+                                            if aresp.hovered() { theme().sel_side } else { theme().bg },
+                                            Stroke::new(1.0, theme().hair),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", f(T_CAPTION), theme().ink);
+                                        if aresp.clicked() {
+                                            if let Some(ref pf) = rc.patch_path {
+                                                apply_cand = Some((rc.idx, pf.clone()));
+                                            }
+                                        }
+                                    }
+                                    if lresp.clicked() {
+                                        if let Some(ref pf) = rc.patch_path {
+                                            open_cand_patch = Some((rc.idx, pf.clone()));
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -1308,6 +1625,110 @@ impl FolkApp {
             );
             if let Some(rel) = open_diff {
                 self.open_diff_view(&rel);
+            } else if let Some((rel, status)) = req_revert {
+                self.confirm_revert = Some((rel, status));
+            } else if let Some((name, path)) = open_wt_diff {
+                let d = read_worktree_diff(&path);
+                if d.trim().is_empty() {
+                    self.toast(&format!("{name} has no diff"), false);
+                } else {
+                    self.open_patch_view(&name, d);
+                }
+            } else if let Some((name, path)) = apply_wt {
+                let d = read_worktree_diff(&path);
+                if d.trim().is_empty() {
+                    self.toast(&format!("{name} has no diff to apply"), true);
+                } else {
+                    if let Some(sd) = self.cfg.session_dir.clone() {
+                        let _ = folk::snapshots::checkpoint(&self.cfg.workdir, &sd, &format!("before apply {name}"));
+                    }
+                    let patch_tmp = std::env::temp_dir()
+                        .join(format!("folk-apply-wt-{}.patch", std::process::id()));
+                    if fs::write(&patch_tmp, &d).is_ok() {
+                        let ok = std::process::Command::new("git")
+                            .arg("-C")
+                            .arg(&self.cfg.workdir)
+                            .args(["apply", "--3way"])
+                            .arg(&patch_tmp)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        let _ = fs::remove_file(&patch_tmp);
+                        if ok {
+                            let _ = std::process::Command::new("git")
+                                .arg("-C")
+                                .arg(&self.cfg.workdir)
+                                .args(["worktree", "remove", "--force"])
+                                .arg(&path)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                            let _ = std::process::Command::new("git")
+                                .arg("-C")
+                                .arg(&self.cfg.workdir)
+                                .args(["worktree", "prune"])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                            self.session_artifacts_cache = None;
+                            self.request_git_refresh(true);
+                            self.toast(&format!("Applied {name} (checkpoint saved)"), false);
+                        } else {
+                            self.toast(&format!("Could not apply {name} cleanly"), true);
+                        }
+                    }
+                }
+            } else if let Some((name, path)) = discard_wt {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&self.cfg.workdir)
+                    .args(["worktree", "remove", "--force"])
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&self.cfg.workdir)
+                    .args(["worktree", "prune"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                self.session_artifacts_cache = None;
+                self.toast(&format!("Discarded {name}"), false);
+            } else if let Some((idx, pf)) = open_cand_patch {
+                if let Ok(d) = fs::read_to_string(&pf) {
+                    self.open_patch_view(&format!("patch: candidate #{idx}"), d);
+                }
+            } else if let Some((idx, pf)) = apply_cand {
+                if let Some(sd) = self.cfg.session_dir.clone() {
+                    let _ = folk::snapshots::checkpoint(&self.cfg.workdir, &sd, &format!("before apply candidate #{idx}"));
+                }
+                let ok = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&self.cfg.workdir)
+                    .args(["apply", "--3way"])
+                    .arg(&pf)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    self.session_artifacts_cache = None;
+                    self.request_git_refresh(true);
+                    self.toast(&format!("Applied candidate #{idx} (checkpoint saved)"), false);
+                } else {
+                    self.toast(&format!("Could not apply candidate #{idx} cleanly"), true);
+                }
             }
             return;
         }

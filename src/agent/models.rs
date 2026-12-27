@@ -15,9 +15,178 @@ pub struct ModelInfo {
     pub context_length: usize,
     /// True when the server says this model is loaded (Basalt status.value).
     pub loaded: bool,
+    /// True when the server reports this model asleep in RAM (Basalt).
+    pub asleep: bool,
     /// Reasoning efforts the server accepts (Qwen4: none/low/high/xhigh).
     pub reasoning_efforts: Vec<String>,
     pub default_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerHealth {
+    pub is_basalt: bool,
+    pub starting: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub asleep: bool,
+    pub percent: Option<u8>,
+    pub model: Option<String>,
+    pub max_context: usize,
+}
+
+/// Strip a trailing `/v1` or `/v1/` suffix so root-level Basalt endpoints
+/// (`/health`, `/sleep`, `/wake`) resolve cleanly.
+pub(crate) fn root_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if let Some(root) = trimmed.strip_suffix("/v1") {
+        root.trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn parse_health(v: &Value) -> ServerHealth {
+    let service = v.get_str("service").unwrap_or("");
+    let status = v.get_str("status").unwrap_or("");
+    let is_basalt = service.eq_ignore_ascii_case("basalt");
+    let starting = status.eq_ignore_ascii_case("starting");
+    let loaded = matches!(v.get("loaded"), Some(Value::Bool(true)));
+    let loading = matches!(v.get("loading"), Some(Value::Bool(true)));
+    let asleep = matches!(v.get("asleep"), Some(Value::Bool(true)));
+    let percent = v
+        .get_num("percent")
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n.clamp(0.0, 100.0).round() as u8);
+    let model = v
+        .get_str("model")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let max_context = positive_usize(v, "max_context").unwrap_or(0);
+    ServerHealth {
+        is_basalt,
+        starting,
+        loaded,
+        loading,
+        asleep,
+        percent,
+        model,
+        max_context,
+    }
+}
+
+pub fn fetch_health_timeout(
+    base_url: &str,
+    timeout: Duration,
+    api_key: Option<&str>,
+) -> Option<ServerHealth> {
+    let root = root_base_url(base_url);
+    let client =
+        parse_base_url(&root).ok()?.with_api_key(api_key.map(|s| s.trim().to_string()));
+    let (status, bytes) = client.get_timeout("/health", timeout).ok()?;
+    if status != 200 && status != 503 {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let v = crate::json::parse(text).ok()?;
+    Some(parse_health(&v))
+}
+
+pub fn basalt_control(
+    base_url: &str,
+    action: &str,
+    api_key: Option<&str>,
+) -> Result<String, String> {
+    let path = match action {
+        "sleep" => "/sleep",
+        "wake" => "/wake",
+        "unload" => "/v1/unload",
+        "load" => "/v1/load",
+        other => return Err(format!("unsupported basalt action: {other}")),
+    };
+    let root = root_base_url(base_url);
+    let client = parse_base_url(&root)?.with_api_key(api_key.map(|s| s.trim().to_string()));
+    let (status, bytes) =
+        client.post_timeout(path, &Value::obj(vec![]), Duration::from_secs(10))?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    if status == 200 {
+        if let Ok(v) = crate::json::parse(&text) {
+            if let Some(st) = v.get_str("status").filter(|s| !s.is_empty()) {
+                return Ok(st.to_string());
+            }
+        }
+        return Ok(action.to_string());
+    }
+    let msg = crate::json::parse(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get_str("message"))
+                .or_else(|| v.get_str("status"))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if text.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {text}")
+            }
+        });
+    Err(msg)
+}
+
+pub fn find_basalt_bin() -> Option<std::path::PathBuf> {
+    if let Some(p) = crate::agent::env_var("BASALT_BIN") {
+        let pb = std::path::PathBuf::from(p.trim());
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let pb = std::path::PathBuf::from(home).join(".local/bin/basalt");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if crate::agent::command_exists("basalt") {
+        return Some(std::path::PathBuf::from("basalt"));
+    }
+    None
+}
+
+pub fn start_local_basalt() -> Result<u32, String> {
+    use std::os::unix::process::CommandExt;
+    let bin = find_basalt_bin()
+        .ok_or_else(|| "basalt launcher not found (~/.local/bin/basalt or PATH)".to_string())?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/basalt-folk.log")
+        .map_err(|e| format!("cannot open /tmp/basalt-folk.log: {e}"))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("cannot clone log fd: {e}"))?;
+    let child = std::process::Command::new(&bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err))
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
+    Ok(child.id())
+}
+
+pub fn stop_local_basalt() -> Result<usize, String> {
+    let out = std::process::Command::new("pkill")
+        .args(["-TERM", "-f", "[b]asalt.*(--serve|serve --config)"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to stop basalt: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(1),
+        Some(1) => Ok(0),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
 }
 
 fn positive_usize(v: &Value, key: &str) -> Option<usize> {
@@ -50,6 +219,7 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
                 .get("status")
                 .map(|s| s.get_str("value") == Some("loaded") || s.as_str() == Some("loaded"))
                 .unwrap_or(false);
+            let asleep = matches!(m.get("asleep"), Some(Value::Bool(true)));
             let reasoning = m.get("reasoning");
             let reasoning_efforts = reasoning
                 .and_then(|r| r.get("supported_efforts"))
@@ -67,6 +237,7 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
                 id,
                 context_length,
                 loaded,
+                asleep,
                 reasoning_efforts,
                 default_effort,
             })
@@ -179,5 +350,32 @@ mod tests {
         assert!(parse_models(&crate::json::parse("{}").unwrap()).is_empty());
         assert!(parse_models(&crate::json::parse(r#"{"data":[]}"#).unwrap()).is_empty());
         assert!(parse_models(&crate::json::parse("[]").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn root_base_url_and_parse_health_handle_basalt_states() {
+        assert_eq!(root_base_url("http://127.0.0.1:8082/v1"), "http://127.0.0.1:8082");
+        assert_eq!(root_base_url("http://127.0.0.1:8082/v1/"), "http://127.0.0.1:8082");
+        assert_eq!(root_base_url("http://127.0.0.1:8082/"), "http://127.0.0.1:8082");
+
+        let loading = crate::json::parse(
+            r#"{"status":"ok","service":"basalt","loaded":false,"loading":true,"percent":47,"model":"Qwen4-35B-A3B","max_context":0}"#,
+        )
+        .unwrap();
+        let h = parse_health(&loading);
+        assert!(h.is_basalt && h.loading && !h.loaded && !h.starting);
+        assert_eq!(h.percent, Some(47));
+        assert_eq!(h.model.as_deref(), Some("Qwen4-35B-A3B"));
+
+        let starting =
+            crate::json::parse(r#"{"status":"starting","service":"basalt"}"#).unwrap();
+        assert!(parse_health(&starting).starting);
+
+        let asleep = crate::json::parse(
+            r#"{"status":"ok","service":"basalt","loaded":true,"loading":false,"asleep":true,"max_context":262144}"#,
+        )
+        .unwrap();
+        let ha = parse_health(&asleep);
+        assert!(ha.loaded && ha.asleep && ha.max_context == 262144);
     }
 }

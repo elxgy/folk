@@ -355,6 +355,77 @@ pub(crate) fn prunable_stats(messages: &[Value], eligible_end: usize) -> (usize,
     (count, chars / 4)
 }
 
+/// Auto-prune bulky stale `role == "tool"` messages strictly before the last
+/// `keep_recent_turns` turns while keeping head/tail excerpts and spill hints.
+pub(crate) fn auto_prune_stale_tool_outputs(
+    messages: &mut [Value],
+    keep_recent_turns: usize,
+    min_chars: usize,
+) -> (usize, usize) {
+    let mut seen_turns = 0usize;
+    let mut cutoff = 0usize;
+    for (idx, m) in messages.iter().enumerate().rev() {
+        let role = m.get_str("role").unwrap_or("");
+        let is_tool_turn = role == "assistant"
+            && m.get("tool_calls")
+                .and_then(|c| c.as_arr())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+        if is_tool_turn || role == "user" {
+            seen_turns += 1;
+            if seen_turns >= keep_recent_turns {
+                cutoff = idx;
+                break;
+            }
+        }
+    }
+    let mut pruned = 0usize;
+    let mut saved_chars = 0usize;
+    for m in messages.iter_mut().take(cutoff) {
+        if m.get_str("role") != Some("tool") {
+            continue;
+        }
+        let orig = m.get_str("content").unwrap_or("").to_string();
+        if orig.starts_with(PRUNED_PREFIX) {
+            continue;
+        }
+        let total_chars = orig.chars().count();
+        if total_chars < min_chars {
+            continue;
+        }
+        let head: String = orig.chars().take(320).collect();
+        let tail: String = orig
+            .chars()
+            .rev()
+            .take(240)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let omitted = total_chars.saturating_sub(320 + 240);
+        let mut replacement = format!(
+            "{PRUNED_PREFIX}\n{head}\n... [auto-pruned {omitted} chars] ...\n{tail}"
+        );
+        if let Some(hint) = extract_spill_hint(&orig) {
+            if !replacement.contains(&hint) {
+                replacement.push('\n');
+                replacement.push_str(&hint);
+            }
+        }
+        let new_chars = replacement.chars().count();
+        if new_chars < total_chars {
+            if let Value::Obj(ref mut pairs) = m {
+                if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
+                    *val = Value::str(replacement);
+                    pruned += 1;
+                    saved_chars += total_chars - new_chars;
+                }
+            }
+        }
+    }
+    (pruned, saved_chars)
+}
+
 /// Inspect or replace bulky earlier `role == "tool"` messages strictly before
 /// `eligible_end` so the model can actively manage context without hand-editing JSONL.
 pub(crate) fn handle_context_prune(
@@ -942,5 +1013,65 @@ mod tests {
         assert!(tool > sys && tool > chat);
         assert_eq!(ContextBreakdown::default().scaled_to(400), (0, 400, 0));
         assert_eq!(bd.scaled_to(0), (0, 0, 0));
+    }
+
+    #[test]
+    fn auto_prune_stale_tool_outputs_keeps_recent_and_spill_hints() {
+        let old_big = format!(
+            "HEAD_START {} TAIL_END\n(full output saved to /tmp/spill.txt)",
+            "z".repeat(3000)
+        );
+        let recent_big = format!("RECENT_KEEP {}", "r".repeat(3000));
+        let mut msgs = vec![
+            Value::obj(vec![
+                ("role".into(), Value::str("system")),
+                ("content".into(), Value::str("sys")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("user")),
+                ("content".into(), Value::str("start")),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("assistant")),
+                ("content".into(), Value::str("")),
+                ("tool_calls".into(), Value::arr(vec![Value::str("t1")])),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("t1")),
+                ("content".into(), Value::str(old_big)),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("assistant")),
+                ("content".into(), Value::str("")),
+                ("tool_calls".into(), Value::arr(vec![Value::str("t2")])),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("t2")),
+                ("content".into(), Value::str(recent_big.clone())),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("assistant")),
+                ("content".into(), Value::str("")),
+                ("tool_calls".into(), Value::arr(vec![Value::str("t3")])),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("t3")),
+                ("content".into(), Value::str("small")),
+            ]),
+        ];
+        let (n, saved) = auto_prune_stale_tool_outputs(&mut msgs, 2, 2400);
+        assert_eq!(n, 1);
+        assert!(saved > 2000);
+        let pruned_txt = msgs[3].get_str("content").unwrap();
+        assert!(pruned_txt.starts_with(PRUNED_PREFIX));
+        assert!(pruned_txt.contains("HEAD_START"));
+        assert!(pruned_txt.contains("TAIL_END"));
+        assert!(pruned_txt.contains("/tmp/spill.txt"));
+        assert_eq!(msgs[5].get_str("content"), Some(recent_big.as_str()));
+        // Idempotent second call.
+        assert_eq!(auto_prune_stale_tool_outputs(&mut msgs, 2, 2400), (0, 0));
     }
 }
