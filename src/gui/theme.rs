@@ -1007,10 +1007,10 @@ pub(crate) const T_MONOGRAM: f32 = 14.0;
 pub(crate) const T_MICRO: f32 = 15.0;
 pub(crate) const T_SMALL: f32 = 16.0;
 pub(crate) const T_UI: f32 = 18.0;
-pub(crate) const T_PROSE: f32 = 20.0;
-pub(crate) const T_MONO: f32 = 16.0;
-pub(crate) const T_MONO_MICRO: f32 = 15.0;
-pub(crate) const T_MONO_INLINE: f32 = 17.0;
+pub(crate) const T_PROSE: f32 = 17.0;
+pub(crate) const T_MONO: f32 = 15.0;
+pub(crate) const T_MONO_MICRO: f32 = 14.0;
+pub(crate) const T_MONO_INLINE: f32 = 15.0;
 pub(crate) const T_TITLE: f32 = 22.0;
 
 const SANS: &str = "/usr/share/fonts/noto/NotoSans-Regular.ttf";

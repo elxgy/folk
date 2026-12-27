@@ -555,6 +555,7 @@ pub(crate) struct FolkApp {
     pub(crate) demo_question: Option<(UserQuestionRequest, Vec<bool>, String)>,
     pub(crate) demo_oracle_confirm: Option<OracleRequest>,
     pub(crate) demo_bash_confirm: Option<agent::DestructiveCommand>,
+    pub(crate) demo_minimap_hover: Option<usize>,
     pub(crate) commit_modal_open: bool,
     pub(crate) commit_message: String,
     pub(crate) commit_unsigned: bool,
@@ -800,6 +801,7 @@ impl FolkApp {
             || demo_env("ASK_USER").is_some()
             || demo_env("ORACLE_CONFIRM").is_some()
             || demo_env("BASH_CONFIRM").is_some()
+            || demo_env("MINIMAP_HOVER").is_some()
             || demo_env("COMMIT").is_some()
             || demo_env("TOAST").is_some()
             || demo_env("CONFIRM_DELETE").is_some()
@@ -901,6 +903,7 @@ impl FolkApp {
             demo_question: None,
             demo_oracle_confirm: None,
             demo_bash_confirm: None,
+            demo_minimap_hover: demo_env("MINIMAP_HOVER").and_then(|v| v.parse::<usize>().ok()),
             commit_modal_open: false,
             commit_message: String::new(),
             commit_unsigned: true,
@@ -5753,6 +5756,209 @@ mod tests {
             max_y > 100.0 && max_y < 4000.0,
             "expanded work group exploded vertically: max_y={max_y}"
         );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn timeline_minimap_derives_turns_fisheye_and_pointer_mapping() {
+        let lines = vec![
+            "You: [IMG shot.png]\nCheck the **header** layout".to_string(),
+            "$ bash ls".to_string(),
+            "--- final ---\n## Summary\n- Fixed [chat.rs](file:///tmp/chat.rs) and `theme.rs`.\n```rust\nlet x = 1;\n```".to_string(),
+            "You: resizing the right sidebar isnt working".to_string(),
+            "You: third turn".to_string(),
+            "--- final ---\nDone.".to_string(),
+        ];
+        let turns = chat::derive_minimap_turns(&lines);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].line_idx, 0);
+        assert_eq!(turns[0].user_text, "Check the **header** layout");
+        assert_eq!(
+            turns[0].assistant_text.as_deref(),
+            Some("Summary Fixed chat.rs and theme.rs.")
+        );
+        assert_eq!(turns[1].line_idx, 3);
+        assert_eq!(turns[1].assistant_text, None);
+        assert_eq!(turns[2].line_idx, 4);
+        assert_eq!(turns[2].assistant_text.as_deref(), Some("Done."));
+
+        assert_eq!(chat::minimap_fisheye_width(Some(0)), 24.0);
+        assert_eq!(chat::minimap_fisheye_width(Some(1)), 16.0);
+        assert_eq!(chat::minimap_fisheye_width(Some(2)), 10.0);
+        assert_eq!(chat::minimap_fisheye_width(Some(3)), 8.0);
+        assert_eq!(chat::minimap_fisheye_width(None), 8.0);
+
+        assert_eq!(chat::minimap_mark_count(10, 200.0), 10);
+        assert_eq!(chat::minimap_mark_count(100, 100.0), 21);
+        assert_eq!(chat::minimap_mark_index(0, 100, 21), 0);
+        assert_eq!(chat::minimap_mark_index(99, 100, 21), 20);
+        assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 100.0), Some(0));
+        assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 120.0), Some(2));
+        assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 140.0), Some(4));
+        assert!(theme::T_PROSE < 18.0 && theme::T_PROSE >= 16.0);
+    }
+
+    #[test]
+    fn timeline_minimap_click_jumps_to_user_turn() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!(
+            "folk-minimap-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = false;
+        app.right_panel_open = false;
+        app.lines = (0..8)
+            .flat_map(|i| {
+                vec![
+                    format!("You: user prompt number {i}"),
+                    format!("--- final ---\nAssistant response for turn {i}."),
+                ]
+            })
+            .collect();
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        // Warm up layout so the minimap area registers its rect.
+        for _ in 0..2 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.transcript(ui);
+            });
+            out.textures_delta.clear();
+        }
+        // CentralPanel margins (top 16, bottom 24) center the 56px rail at y=396 -> y0=368..424.
+        let click_pos = egui::pos2(20.0, 368.0);
+        for (pressed, moved) in [(false, true), (true, false), (false, false)] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            if moved {
+                raw.events.push(egui::Event::PointerMoved(click_pos));
+            } else {
+                raw.events.push(egui::Event::PointerMoved(click_pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.transcript(ui);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.scroll_to_line_idx, Some(0));
+        assert!(!app.follow);
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn composer_and_transcript_share_exact_center_on_wide_screens() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!(
+            "folk-center-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = true;
+        app.sidebar_w = 272.0;
+        app.right_panel_open = true;
+        app.right_panel_w = Some(360.0);
+        app.chat_max_w = 820.0;
+        app.lines = vec![
+            "You: check horizontal alignment".to_string(),
+            "--- final ---\nParagraph aligned to the left edge of the chat lane.".to_string(),
+        ];
+
+        for screen_w in [1920.0_f32, 2560.0_f32] {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(screen_w, 1080.0),
+            ));
+            let mut composer_rect: Option<egui::Rect> = None;
+            let mut chat_text_min_x = f32::INFINITY;
+            let mut user_bubble_max_x = f32::NEG_INFINITY;
+            let center_left = app.sidebar_w;
+            let center_right = screen_w - 360.0;
+            let expected_center = (center_left + center_right) * 0.5;
+            let expected_left = expected_center - app.chat_max_w * 0.5;
+            let expected_right = expected_center + app.chat_max_w * 0.5;
+
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(raw.clone(), |ui| {
+                    app.sidebar(ui);
+                    app.right_panel(ui, 320.0, 600.0, 360.0);
+                    app.header(ui, true);
+                    app.dock(ui);
+                    app.transcript(ui);
+                });
+                composer_rect = None;
+                chat_text_min_x = f32::INFINITY;
+                user_bubble_max_x = f32::NEG_INFINITY;
+                for s in &out.shapes {
+                    let b = s.shape.visual_bounding_rect();
+                    if b.min.x >= center_left && b.max.x <= center_right {
+                        if let egui::Shape::Rect(ref r) = s.shape {
+                            if b.min.y > 900.0
+                                && b.width() > 600.0
+                                && r.corner_radius != egui::CornerRadius::ZERO
+                            {
+                                composer_rect = Some(match composer_rect {
+                                    Some(prev) if prev.width() >= b.width() => prev,
+                                    _ => b,
+                                });
+                            }
+                        }
+                        if b.min.y > 60.0 && b.max.y < 880.0 {
+                            if matches!(s.shape, egui::Shape::Text(_)) && b.min.x > center_left + 80.0 {
+                                chat_text_min_x = chat_text_min_x.min(b.min.x);
+                            }
+                            if let egui::Shape::Rect(ref r) = s.shape {
+                                if r.corner_radius != egui::CornerRadius::ZERO
+                                    && b.width() > 140.0
+                                    && b.height() > 24.0
+                                    && b.height() < 90.0
+                                {
+                                    user_bubble_max_x = user_bubble_max_x.max(b.max.x);
+                                }
+                            }
+                        }
+                    }
+                }
+                out.textures_delta.clear();
+            }
+            let cr = composer_rect.expect("composer card not found");
+            assert!(
+                (cr.center().x - expected_center).abs() <= 2.0,
+                "screen_w={screen_w}: composer center {} != expected {}",
+                cr.center().x,
+                expected_center
+            );
+            assert!(
+                (cr.min.x - expected_left).abs() <= 2.0,
+                "screen_w={screen_w}: composer left {} != expected {}",
+                cr.min.x,
+                expected_left
+            );
+            assert!(
+                (chat_text_min_x - expected_left).abs() <= 2.0,
+                "screen_w={screen_w}: chat text left {} != expected {}",
+                chat_text_min_x,
+                expected_left
+            );
+            assert!(
+                (user_bubble_max_x - expected_right).abs() <= 2.0,
+                "screen_w={screen_w}: user bubble right {} != expected {}",
+                user_bubble_max_x,
+                expected_right
+            );
+        }
         let _ = fs::remove_dir_all(&app.cfg.workdir);
     }
 }

@@ -209,7 +209,7 @@ pub(crate) fn render_you(
             .fill(theme().message)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(theme().r_modal))
-            .inner_margin(Margin::symmetric(16, 11))
+            .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
                 ui.with_layout(egui::Layout::top_down(Align::LEFT), |ui| {
@@ -1322,7 +1322,7 @@ fn table_cell(raw: &str) -> (String, u8) {
 fn table_cell_font(header: bool, flags: u8) -> egui::FontId {
     let bold = flags & 1 != 0;
     let italic = flags & 2 != 0;
-    let size = T_UI;
+    let size = T_SMALL;
     if header || bold {
         if italic { fbi(size) } else { fb(size) }
     } else if italic {
@@ -1372,12 +1372,12 @@ pub(crate) fn render_blocks(
         let hashes = t.chars().take_while(|&c| c == '#').count();
         if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
             let size = match hashes {
-                1 => 28.0,
-                2 => 25.0,
-                3 => 22.0,
-                4 => 20.0,
-                5 => 19.0,
-                _ => 18.0,
+                1 => 23.0,
+                2 => 20.5,
+                3 => 18.5,
+                4 => 17.5,
+                5 => 16.5,
+                _ => 16.0,
             } * heading_scale;
             let color = if hashes >= 5 { theme().muted } else { theme().ink };
             let font = if hashes <= 2 { fb(size) } else { fm(size) };
@@ -1677,7 +1677,7 @@ fn render_table(ui: &mut egui::Ui, rows: &[Vec<String>], aligns: &[u8], col_w: f
     }
     let x0 = ui.cursor().min.x;
     let table_y0 = ui.cursor().min.y;
-    let base_h = ui.ctx().fonts_mut(|fv| fv.row_height(&f(T_UI)));
+    let base_h = ui.ctx().fonts_mut(|fv| fv.row_height(&f(T_SMALL)));
     let n_rows = parsed.len();
     for (ri, row) in parsed.iter().enumerate() {
         let header = ri == 0;

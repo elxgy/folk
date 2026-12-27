@@ -43,6 +43,237 @@ pub(crate) fn replace_mention_token(input: &str, rel_path: &str) -> String {
     }
 }
 
+pub(crate) const MINIMAP_MIN_ITEMS: usize = 2;
+const MINIMAP_ITEM_SPACING: f32 = 8.0;
+const MINIMAP_MIN_MARK_SPACING: f32 = 5.0;
+const MINIMAP_PERSISTENT_GUTTER: f32 = 46.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MinimapTurn {
+    pub(crate) line_idx: usize,
+    pub(crate) user_text: String,
+    pub(crate) assistant_text: Option<String>,
+}
+
+fn strip_markdown_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close_br) = s[i + 1..].find(']') {
+                let after_br = i + 1 + close_br + 1;
+                if bytes.get(after_br) == Some(&b'(') {
+                    if let Some(close_par) = s[after_br + 1..].find(')') {
+                        let label = &s[i + 1..i + 1 + close_br];
+                        out.push_str(label);
+                        i = after_br + 1 + close_par + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn clean_minimap_markdown(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() || line == "---" || line == "***" || line == "___" {
+            continue;
+        }
+        // Strip markdown heading / blockquote / list prefixes
+        let hashes = line.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+            line = line[hashes + 1..].trim();
+        }
+        while let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim();
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim();
+        } else {
+            let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && digits <= 3 {
+                if let Some(rest) = line[digits..].strip_prefix(". ") {
+                    line = rest.trim();
+                }
+            }
+        }
+        let no_links = strip_markdown_links(line);
+        let cleaned = no_links
+            .replace("**", "")
+            .replace("__", "")
+            .replace("~~", "")
+            .replace('`', "");
+        let collapsed = collapse_ws(&cleaned);
+        if !collapsed.is_empty() {
+            parts.push(collapsed);
+        }
+    }
+    collapse_ws(&parts.join(" "))
+}
+
+pub(crate) fn derive_minimap_turns(lines: &[String]) -> Vec<MinimapTurn> {
+    let mut turns = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(rest) = lines[i].strip_prefix("You: ") {
+            let body = if let Some((first_line, tail)) = rest.split_once('\n') {
+                if first_line.starts_with('[')
+                    && first_line.ends_with(']')
+                    && (first_line.contains("[IMG ")
+                        || first_line.contains("[FILE ")
+                        || first_line.contains("[PDF ")
+                        || first_line.contains("[DOC "))
+                    && !tail.trim().is_empty()
+                {
+                    tail
+                } else {
+                    rest
+                }
+            } else {
+                rest
+            };
+            let user_text = {
+                let c = collapse_ws(body);
+                if c.is_empty() {
+                    "User message".to_string()
+                } else {
+                    c
+                }
+            };
+            let mut assistant_text: Option<String> = None;
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].starts_with("You: ") {
+                if let Some(final_body) = lines[j].strip_prefix("--- final ---\n") {
+                    let cleaned = clean_minimap_markdown(final_body);
+                    if !cleaned.is_empty() {
+                        assistant_text = Some(cleaned);
+                    }
+                }
+                j += 1;
+            }
+            turns.push(MinimapTurn {
+                line_idx: i,
+                user_text,
+                assistant_text,
+            });
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    turns
+}
+
+pub(crate) fn minimap_mark_count(item_count: usize, rail_height: f32) -> usize {
+    if item_count == 0 {
+        return 0;
+    }
+    if rail_height <= 0.0 {
+        return item_count;
+    }
+    let capacity = (rail_height / MINIMAP_MIN_MARK_SPACING).floor() as usize + 1;
+    item_count.min(capacity.max(2))
+}
+
+pub(crate) fn minimap_mark_index(item_index: usize, item_count: usize, mark_count: usize) -> usize {
+    if mark_count >= item_count || item_count <= 1 || mark_count <= 1 {
+        return item_index.min(mark_count.saturating_sub(1));
+    }
+    ((item_index as f32 / (item_count - 1) as f32) * (mark_count - 1) as f32).round() as usize
+}
+
+pub(crate) fn minimap_index_from_pointer(
+    item_count: usize,
+    rail_top: f32,
+    rail_height: f32,
+    pointer_y: f32,
+) -> Option<usize> {
+    if item_count == 0 || rail_height <= 0.0 {
+        return None;
+    }
+    if item_count == 1 {
+        return Some(0);
+    }
+    let progress = ((pointer_y - rail_top) / rail_height).clamp(0.0, 1.0);
+    Some((progress * (item_count - 1) as f32).round() as usize)
+}
+
+pub(crate) fn minimap_fisheye_width(distance: Option<usize>) -> f32 {
+    match distance {
+        Some(0) => 24.0,
+        Some(1) => 16.0,
+        Some(2) => 10.0,
+        _ => 8.0,
+    }
+}
+
+fn centered_lane<R>(
+    ui: &mut egui::Ui,
+    lane_w: f32,
+    add_contents: impl FnOnce(&mut egui::Ui, f32, f32) -> R,
+) -> egui::InnerResponse<R> {
+    let avail_w = ui.available_width();
+    let col_w = avail_w.min(lane_w).max(160.0);
+    let off = ((avail_w - col_w) * 0.5).max(0.0).round();
+    let start = ui.cursor().min;
+    let col_rect = egui::Rect::from_min_max(
+        egui::pos2(start.x + off, start.y),
+        egui::pos2(start.x + off + col_w, ui.max_rect().max.y.max(start.y + 1.0)),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(col_rect)
+            .layout(Layout::top_down(Align::LEFT)),
+        |ui| {
+            ui.set_width(col_w);
+            ui.set_max_width(col_w);
+            add_contents(ui, col_w, off)
+        },
+    )
+}
+
+fn layout_clamped_preview(
+    ctx: &egui::Context,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_w: f32,
+    max_lines: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let full = ctx.fonts_mut(|fv| fv.layout(text.to_string(), font.clone(), color, max_w));
+    if full.rows.len() <= max_lines || max_lines == 0 {
+        return full;
+    }
+    let mut kept_lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut consumed_chars = 0usize;
+    for row in full.rows.iter().take(max_lines - 1) {
+        let s = row.text().to_string();
+        consumed_chars += s.chars().count();
+        kept_lines.push(s.trim_end().to_string());
+    }
+    let rest: String = text.chars().skip(consumed_chars).collect();
+    let last_line = ellipsize(ctx, rest.trim_start(), font.clone(), max_w);
+    kept_lines.push(last_line);
+    ctx.fonts_mut(|fv| fv.layout(kept_lines.join("\n"), font, color, max_w + 4.0))
+}
+
 impl FolkApp {
     pub(crate) fn header(&mut self, ui: &mut egui::Ui, rp_shown: bool) {
         egui::Panel::top("head")
@@ -1006,18 +1237,11 @@ impl FolkApp {
                 bottom: if self.density_compact { 12 } else { 18 },
             }))
             .show(ui, |ui| {
-                let avail = ui.available_width();
-                let col = avail.min(lane_w);
-                let off = ((avail - col) / 2.0).max(0.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(off);
-                    ui.vertical(|ui| {
-                        ui.set_width(col);
-                        self.interactive_banners(ui, col);
-                        self.stash_strip(ui);
-                        self.queued_chips(ui);
-                        self.composer_card(ui);
-                    });
+                centered_lane(ui, lane_w, |ui, col, _| {
+                    self.interactive_banners(ui, col);
+                    self.stash_strip(ui);
+                    self.queued_chips(ui);
+                    self.composer_card(ui);
                 });
             });
     }
@@ -2446,10 +2670,7 @@ impl FolkApp {
                     let mut step_delta: isize = 0;
                     let mut close_tf = false;
                     let mut q_changed = false;
-                    let tf_bar_w = ui.available_width().min(lane_w);
-                    let tf_off = ((ui.available_width() - tf_bar_w) / 2.0).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(tf_off);
+                    centered_lane(ui, lane_w, |ui, tf_bar_w, _| {
                         let tcard = Frame::new()
                             .fill(theme().raised)
                             .stroke(Stroke::new(1.0, theme().hair))
@@ -2587,20 +2808,15 @@ impl FolkApp {
                         }
                     }
                 }
-                let scroll_target_idx = if tf_scroll_now {
-                    tf_active_idx
+                let (scroll_target_idx, scroll_target_top) = if tf_scroll_now {
+                    (tf_active_idx, false)
                 } else {
-                    self.scroll_to_line_idx.take()
+                    (self.scroll_to_line_idx.take(), true)
                 };
                 if scroll_target_idx.is_some() {
                     follow = false;
                 }
-                let turn_marks: Vec<(usize, String)> = self
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, l)| l.strip_prefix("You: ").map(|s| (idx, truncate(&collapse_ws(s), 64))))
-                    .collect();
+                let minimap_turns = derive_minimap_turns(&self.lines);
 
                 let out = egui::ScrollArea::vertical()
                     .id_salt("chat-transcript-scroll")
@@ -2611,19 +2827,20 @@ impl FolkApp {
                     .stick_to_bottom(follow)
                     .show(ui, |ui| {
                         let vh = ui.max_rect().height();
-                        let avail_w = ui.available_width();
-                        let col_w = avail_w.min(lane_w).max(160.0);
-                        let pad_x = ((avail_w - col_w) * 0.5).max(0.0).round() as i8;
-                        Frame::new()
-                            .inner_margin(Margin {
-                                left: pad_x,
-                                right: pad_x,
-                                top: 0,
-                                bottom: 0,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(col_w);
-                                ui.set_max_width(col_w);
+                        let mut turn_ranges: Vec<Option<(f32, f32)>> = vec![None; minimap_turns.len()];
+                        let mut cur_turn_slot: Option<usize> = None;
+                        let mut next_turn_slot = 0usize;
+                        let mut extend_turn = |slot: Option<usize>, r: egui::Rect| {
+                            if let Some(ti) = slot {
+                                if let Some(entry) = turn_ranges.get_mut(ti) {
+                                    *entry = Some(match *entry {
+                                        Some((y0, y1)) => (y0.min(r.min.y), y1.max(r.max.y)),
+                                        None => (r.min.y, r.max.y),
+                                    });
+                                }
+                            }
+                        };
+                        let lane_resp = centered_lane(ui, lane_w, |ui, col_w, off| {
                                 ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 6.0 };
                                 let lines_empty = self.lines.is_empty();
                                 if lines_empty && !is_running {
@@ -2685,6 +2902,7 @@ impl FolkApp {
                                                 &mut self.auto_expanded_tools,
                                             )
                                         });
+                                        extend_turn(cur_turn_slot, block_resp.response.rect);
                                         if block_resp.inner {
                                             follow = false;
                                         }
@@ -2700,8 +2918,11 @@ impl FolkApp {
                                         }
                                     } else if let Some(rest) = self.lines[i].strip_prefix("ERROR: ") {
                                         let can_retry = self.last_prompt.is_some() && !is_running;
-                                        let (retry, open_settings) =
-                                            render_error(ui, rest, col_w, can_retry);
+                                        let err_resp = ui.scope(|ui| {
+                                            render_error(ui, rest, col_w, can_retry)
+                                        });
+                                        let (retry, open_settings) = err_resp.inner;
+                                        extend_turn(cur_turn_slot, err_resp.response.rect);
                                         actions.retry |= retry;
                                         actions.open_settings |= open_settings;
                                         i += 1;
@@ -2714,6 +2935,21 @@ impl FolkApp {
                                             None
                                         };
                                         let is_you = self.lines[i].starts_with("You: ");
+                                        if is_you {
+                                            while next_turn_slot < minimap_turns.len()
+                                                && minimap_turns[next_turn_slot].line_idx < i
+                                            {
+                                                next_turn_slot += 1;
+                                            }
+                                            if minimap_turns
+                                                .get(next_turn_slot)
+                                                .map(|t| t.line_idx == i)
+                                                .unwrap_or(false)
+                                            {
+                                                cur_turn_slot = Some(next_turn_slot);
+                                                next_turn_slot += 1;
+                                            }
+                                        }
                                         let is_find_active = tf_active_idx == Some(i);
                                         let row_resp = ui.scope(|ui| {
                                             let ctx = ui.ctx().clone();
@@ -2740,6 +2976,7 @@ impl FolkApp {
                                                 &mut lookup,
                                             );
                                         });
+                                        extend_turn(cur_turn_slot, row_resp.response.rect);
                                         if is_find_active && !is_you {
                                             let bar = egui::Rect::from_min_size(
                                                 egui::pos2(row_resp.response.rect.min.x - 8.0, row_resp.response.rect.min.y + 4.0),
@@ -2748,7 +2985,18 @@ impl FolkApp {
                                             ui.painter().rect_filled(bar, CornerRadius::same(2), theme().find_active);
                                         }
                                         if scroll_target_idx == Some(i) {
-                                            ui.scroll_to_rect(row_resp.response.rect, Some(Align::Center));
+                                            if scroll_target_top && is_you {
+                                                let target = egui::Rect::from_min_max(
+                                                    egui::pos2(
+                                                        row_resp.response.rect.min.x,
+                                                        row_resp.response.rect.min.y - 16.0,
+                                                    ),
+                                                    row_resp.response.rect.max,
+                                                );
+                                                ui.scroll_to_rect(target, Some(Align::TOP));
+                                            } else {
+                                                ui.scroll_to_rect(row_resp.response.rect, Some(Align::Center));
+                                            }
                                         }
                                         i += 1;
                                     }
@@ -2921,9 +3169,13 @@ impl FolkApp {
                                 }
                                 }
                                 ui.add_space(8.0);
+                                32.0 + off
                             });
+                        let left_gutter_px = lane_resp.inner;
+                        (turn_ranges, left_gutter_px)
                     });
 
+                let (turn_ranges, left_gutter_px) = out.inner;
                 if actions.retry && !is_running {
                     self.retry_last_prompt();
                 }
@@ -2956,51 +3208,381 @@ impl FolkApp {
                     self.settings_tab = 0;
                 }
 
-                // Subtle right-edge turn minimap (shown only for 3+ user turns with room)
-                if turn_marks.len() >= 3 && t_rect.width() >= lane_w + 48.0 {
-                    let rail_h = (out.inner_rect.height() - 48.0).clamp(80.0, 420.0);
-                    let rail_x = t_rect.max.x - 16.0;
-                    let rail_y0 = out.inner_rect.center().y - rail_h / 2.0;
-                    let n = turn_marks.len();
-                    for (ti, (line_idx, preview)) in turn_marks.iter().enumerate() {
-                        let frac = if n <= 1 {
-                            0.5
-                        } else {
-                            ti as f32 / (n - 1) as f32
-                        };
-                        let cy = rail_y0 + frac * rail_h;
-                        let hit = egui::Rect::from_center_size(
-                            egui::pos2(rail_x, cy),
-                            Vec2::new(18.0, 14.0),
-                        );
-                        let mresp = ui
-                            .interact(hit, ui.make_persistent_id(("minimap-tick", ti)), Sense::click())
-                            .on_hover_text(format!("Turn {}: {}", ti + 1, preview))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let tick_w = if mresp.hovered() || mresp.has_focus() { 12.0 } else { 7.0 };
-                        let tick_col = if mresp.hovered() || mresp.has_focus() {
-                            theme().ink
-                        } else {
-                            theme().tick
-                        };
-                        ui.painter().rect_filled(
-                            egui::Rect::from_center_size(egui::pos2(rail_x, cy), Vec2::new(tick_w, 2.5)),
-                            CornerRadius::same(1),
-                            tick_col,
-                        );
-                        if mresp.has_focus() {
-                            focus_ring(ui, hit, theme().r_chip);
-                        }
-                        if mresp.clicked() {
-                            self.scroll_to_line_idx = Some(*line_idx);
-                            self.follow = false;
-                        }
-                    }
-                }
-
                 let at_bottom = out.state.unclamped_offset().y + out.inner_rect.height()
                     >= out.content_size.y - 4.0;
                 let overflow = out.content_size.y > out.inner_rect.height() + 4.0;
+
+                // T3-style left-edge fisheye timeline minimap with floating glass preview
+                let overlay_blocking = self.show_settings
+                    || self.palette_open
+                    || self.add_project_open
+                    || self.commit_modal_open
+                    || self.model_menu_open
+                    || self.loop_menu_open
+                    || self.project_picker_open
+                    || self.oracle_model_picker_open
+                    || self.confirm_delete.is_some()
+                    || self.confirm_undo.is_some()
+                    || self.confirm_revert.is_some()
+                    || self.lightbox_image.is_some();
+                if minimap_turns.len() >= MINIMAP_MIN_ITEMS {
+                    let vp = out.inner_rect;
+                    let in_view: Vec<bool> = turn_ranges
+                        .iter()
+                        .map(|r| {
+                            r.map(|(y0, y1)| y1 > vp.min.y + 8.0 && y0 < vp.max.y - 8.0)
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    let current_idx = turn_ranges
+                        .iter()
+                        .position(|r| r.map(|(_, y1)| y1 > vp.min.y + 24.0).unwrap_or(false))
+                        .or_else(|| minimap_turns.len().checked_sub(1));
+                    let prev_turn = current_idx
+                        .and_then(|c| c.checked_sub(1))
+                        .and_then(|p| minimap_turns.get(p));
+                    let next_turn = if at_bottom {
+                        None
+                    } else {
+                        current_idx.and_then(|c| minimap_turns.get(c + 1))
+                    };
+                    let n = minimap_turns.len();
+                    let has_persistent_gutter = left_gutter_px >= MINIMAP_PERSISTENT_GUTTER;
+                    let panel_left = t_rect.min.x - 32.0;
+                    let rail_left = if has_persistent_gutter {
+                        panel_left + 16.0
+                    } else {
+                        panel_left + 10.0
+                    };
+                    let max_rail_h = (vp.height() - 140.0).max(64.0);
+                    let natural_h = ((n - 1) as f32 * MINIMAP_ITEM_SPACING).max(1.0);
+                    let rail_h = natural_h.min(max_rail_h);
+                    let rail_y0 = vp.center().y - rail_h * 0.5;
+                    let mark_count = minimap_mark_count(n, rail_h);
+                    let mut mark_in_view = vec![false; mark_count];
+                    for (ti, &iv) in in_view.iter().enumerate() {
+                        if iv {
+                            let mi = minimap_mark_index(ti, n, mark_count);
+                            if let Some(slot) = mark_in_view.get_mut(mi) {
+                                *slot = true;
+                            }
+                        }
+                    }
+
+                    let area_x = (rail_left - 8.0).max(panel_left + 4.0);
+                    let area_y = rail_y0 - 30.0;
+                    let area_w = 40.0;
+                    let area_h = rail_h + 60.0;
+                    let mut jump_line: Option<usize> = None;
+                    let mut active_idx: Option<usize> = None;
+
+                    egui::Area::new(egui::Id::unique("chat-timeline-minimap"))
+                        .order(egui::Order::Middle)
+                        .fixed_pos(egui::pos2(area_x, area_y))
+                        .show(ui.ctx(), |ui| {
+                            let (bounds, _) =
+                                ui.allocate_exact_size(Vec2::new(area_w, area_h), Sense::hover());
+                            let rail_hit = egui::Rect::from_min_max(
+                                egui::pos2(bounds.min.x, rail_y0 - 4.0),
+                                egui::pos2(
+                                    (rail_left + 30.0).min(bounds.max.x),
+                                    rail_y0 + rail_h + 4.0,
+                                ),
+                            );
+                            let prev_rect = egui::Rect::from_center_size(
+                                egui::pos2(rail_left + 4.0, rail_y0 - 16.0),
+                                Vec2::splat(22.0),
+                            );
+                            let next_rect = egui::Rect::from_center_size(
+                                egui::pos2(rail_left + 4.0, rail_y0 + rail_h + 16.0),
+                                Vec2::splat(22.0),
+                            );
+
+                            let mut any_hover = false;
+                            let mut prev_hovered = false;
+                            let mut next_hovered = false;
+                            if !overlay_blocking {
+                                let rail_resp = ui
+                                    .interact(
+                                        rail_hit,
+                                        ui.make_persistent_id("minimap-rail-hit"),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if rail_resp.hovered() {
+                                    any_hover = true;
+                                    if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                                        active_idx =
+                                            minimap_index_from_pointer(n, rail_y0, rail_h, pos.y);
+                                    }
+                                }
+                                if rail_resp.clicked() {
+                                    let click_idx = rail_resp
+                                        .interact_pointer_pos()
+                                        .and_then(|p| {
+                                            minimap_index_from_pointer(n, rail_y0, rail_h, p.y)
+                                        })
+                                        .or(active_idx)
+                                        .or(current_idx);
+                                    if let Some(ci) = click_idx {
+                                        if let Some(turn) = minimap_turns.get(ci) {
+                                            jump_line = Some(turn.line_idx);
+                                        }
+                                    }
+                                }
+                                let prev_resp = ui.interact(
+                                    prev_rect,
+                                    ui.make_persistent_id("minimap-prev-turn"),
+                                    Sense::click(),
+                                );
+                                let prev_resp = if prev_turn.is_some() {
+                                    prev_resp
+                                        .on_hover_text("Previous turn")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                } else {
+                                    prev_resp
+                                };
+                                if prev_resp.hovered() {
+                                    any_hover = true;
+                                    prev_hovered = true;
+                                }
+                                if prev_resp.clicked() {
+                                    if let Some(t) = prev_turn {
+                                        jump_line = Some(t.line_idx);
+                                    }
+                                }
+                                let next_resp = ui.interact(
+                                    next_rect,
+                                    ui.make_persistent_id("minimap-next-turn"),
+                                    Sense::click(),
+                                );
+                                let next_resp = if next_turn.is_some() {
+                                    next_resp
+                                        .on_hover_text("Next turn")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                } else {
+                                    next_resp
+                                };
+                                if next_resp.hovered() {
+                                    any_hover = true;
+                                    next_hovered = true;
+                                }
+                                if next_resp.clicked() {
+                                    if let Some(t) = next_turn {
+                                        jump_line = Some(t.line_idx);
+                                    }
+                                }
+                            }
+                            if active_idx.is_none() && !overlay_blocking {
+                                if let Some(di) = self.demo_minimap_hover {
+                                    if di < n {
+                                        active_idx = Some(di);
+                                        any_hover = true;
+                                    }
+                                }
+                            }
+
+                            let vis = if has_persistent_gutter {
+                                1.0
+                            } else {
+                                ui.ctx().animate_value_with_time(
+                                    ui.make_persistent_id("minimap-vis"),
+                                    if any_hover { 1.0 } else { 0.0 },
+                                    0.15,
+                                )
+                            };
+                            if vis > 0.01 {
+                                let active_mark = active_idx
+                                    .map(|ai| minimap_mark_index(ai, n, mark_count));
+                                // Paint prev/next subtle chevrons on hover
+                                let prev_vis = ui.ctx().animate_value_with_time(
+                                    ui.make_persistent_id("minimap-prev-vis"),
+                                    if prev_hovered && prev_turn.is_some() {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    },
+                                    0.15,
+                                );
+                                if prev_vis > 0.02 {
+                                    ui.painter().rect_filled(
+                                        prev_rect,
+                                        CornerRadius::same(theme().r_chip),
+                                        with_alpha(theme().hover_side, (220.0 * prev_vis) as u8),
+                                    );
+                                    stroke_icon(
+                                        ui.painter(),
+                                        prev_rect.center(),
+                                        15.0,
+                                        Ico::ChevUp,
+                                        with_alpha(theme().ink, (230.0 * prev_vis) as u8),
+                                    );
+                                }
+                                let next_vis = ui.ctx().animate_value_with_time(
+                                    ui.make_persistent_id("minimap-next-vis"),
+                                    if next_hovered && next_turn.is_some() {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    },
+                                    0.15,
+                                );
+                                if next_vis > 0.02 {
+                                    ui.painter().rect_filled(
+                                        next_rect,
+                                        CornerRadius::same(theme().r_chip),
+                                        with_alpha(theme().hover_side, (220.0 * next_vis) as u8),
+                                    );
+                                    stroke_icon(
+                                        ui.painter(),
+                                        next_rect.center(),
+                                        15.0,
+                                        Ico::ChevDown,
+                                        with_alpha(theme().ink, (230.0 * next_vis) as u8),
+                                    );
+                                }
+
+                                // Paint left-aligned fisheye horizontal bars
+                                for mi in 0..mark_count {
+                                    let frac = if mark_count <= 1 {
+                                        0.5
+                                    } else {
+                                        mi as f32 / (mark_count - 1) as f32
+                                    };
+                                    let cy = rail_y0 + frac * rail_h;
+                                    let dist = active_mark.map(|am| am.abs_diff(mi));
+                                    let target_w = minimap_fisheye_width(dist);
+                                    let anim_w = ui.ctx().animate_value_with_time(
+                                        ui.make_persistent_id(("minimap-w", mi)),
+                                        target_w,
+                                        0.15,
+                                    );
+                                    let iv_t = ui.ctx().animate_value_with_time(
+                                        ui.make_persistent_id(("minimap-iv", mi)),
+                                        if mark_in_view[mi] { 1.0 } else { 0.0 },
+                                        0.15,
+                                    );
+                                    let bar = egui::Rect::from_min_size(
+                                        egui::pos2(rail_left, cy - 1.0),
+                                        Vec2::new(anim_w, 2.0),
+                                    );
+                                    let base_alpha = if dist == Some(0) {
+                                        if theme().is_light { 165.0 } else { 155.0 }
+                                    } else if theme().is_light {
+                                        80.0
+                                    } else {
+                                        68.0
+                                    };
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        CornerRadius::same(1),
+                                        with_alpha(theme().muted, (base_alpha * vis) as u8),
+                                    );
+                                    if iv_t > 0.01 {
+                                        let iv_alpha = if theme().is_light { 160.0 } else { 155.0 };
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(1),
+                                            with_alpha(theme().ink, (iv_alpha * iv_t * vis) as u8),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+
+                    if let Some(ai) = active_idx {
+                        if let Some(item) = minimap_turns.get(ai) {
+                            let card_w = 320.0_f32.min((t_rect.width() - 48.0).max(180.0));
+                            let pad_x_card = 14.0;
+                            let pad_y_card = 12.0;
+                            let inner_w = (card_w - pad_x_card * 2.0).max(120.0);
+                            let user_font = fm(T_SMALL - 1.0);
+                            let user_shown = ellipsize(ui.ctx(), &item.user_text, user_font.clone(), inner_w);
+                            let user_galley = ui.ctx().fonts_mut(|fv| {
+                                fv.layout_no_wrap(user_shown, user_font, theme().ink)
+                            });
+                            let assistant_galley = item.assistant_text.as_deref().map(|a| {
+                                layout_clamped_preview(
+                                    ui.ctx(),
+                                    a,
+                                    f(T_MICRO - 1.0),
+                                    theme().muted,
+                                    inner_w,
+                                    3,
+                                )
+                            });
+                            let body_h = user_galley.size().y
+                                + assistant_galley
+                                    .as_ref()
+                                    .map(|g| 4.0 + g.size().y)
+                                    .unwrap_or(0.0);
+                            let card_h = body_h + pad_y_card * 2.0;
+                            let frac = if n <= 1 {
+                                0.5
+                            } else {
+                                ai as f32 / (n - 1) as f32
+                            };
+                            let active_cy = rail_y0 + frac * rail_h;
+                            let card_x = rail_left + 32.0;
+                            let card_y = (active_cy - card_h * 0.5).clamp(
+                                vp.min.y + 8.0,
+                                (vp.max.y - card_h - 8.0).max(vp.min.y + 8.0),
+                            );
+                            let radius = 14u8;
+                            let glass_fill = with_alpha(
+                                theme().raised,
+                                if theme().is_light { 246 } else { 236 },
+                            );
+                            let glass_stroke = Stroke::new(
+                                1.0,
+                                with_alpha(theme().ink, if theme().is_light { 24 } else { 32 }),
+                            );
+                            egui::Area::new(egui::Id::unique("chat-minimap-preview"))
+                                .order(egui::Order::Middle)
+                                .interactable(false)
+                                .fixed_pos(egui::pos2(card_x, card_y))
+                                .show(ui.ctx(), |ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, card_h),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().add(
+                                        egui::epaint::Shadow {
+                                            offset: [0, 12],
+                                            blur: 32,
+                                            spread: 0,
+                                            color: theme().shadow,
+                                        }
+                                        .as_shape(rect, CornerRadius::same(radius)),
+                                    );
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(radius),
+                                        glass_fill,
+                                        glass_stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let ux = rect.min.x + pad_x_card;
+                                    let uy = rect.min.y + pad_y_card;
+                                    let uh = user_galley.size().y;
+                                    ui.painter().galley(egui::pos2(ux, uy), user_galley, theme().ink);
+                                    if let Some(ag) = assistant_galley {
+                                        ui.painter().galley(
+                                            egui::pos2(ux, uy + uh + 4.0),
+                                            ag,
+                                            theme().muted,
+                                        );
+                                    }
+                                });
+                        }
+                    }
+
+                    if let Some(line_idx) = jump_line {
+                        self.scroll_to_line_idx = Some(line_idx);
+                        follow = false;
+                    }
+                }
+
                 self.follow = follow;
                 if !follow && overflow && !at_bottom {
                     let rect = out.inner_rect;
