@@ -775,12 +775,12 @@ impl FolkApp {
         let (theme_id, active_theme) = resolve_theme(&themes, &raw_theme_id, raw_appearance);
         set_active_theme(active_theme);
         let sidebar_open = gui_settings.sidebar_open;
-        let sidebar_w = gui_settings.sidebar_w.clamp(260.0, 420.0);
+        let sidebar_w = gui_settings.sidebar_w.clamp(240.0, 420.0);
         let right_panel_open = demo_env("RIGHT")
             .map(|v| v != "0")
             .unwrap_or(gui_settings.right_panel_open);
-        let right_panel_w = if gui_settings.right_panel_w >= 300.0 {
-            Some(gui_settings.right_panel_w.clamp(320.0, 600.0))
+        let right_panel_w = if gui_settings.right_panel_w >= 260.0 {
+            Some(gui_settings.right_panel_w.clamp(260.0, 600.0))
         } else {
             None
         };
@@ -5588,5 +5588,90 @@ mod tests {
         assert_eq!(resolve_attachment_path(None, &wd, "/etc/passwd"), None);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn right_panel_resize_persists_after_drag_release() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Config::default();
+        cfg.base_url = "http://127.0.0.1:1/v1".to_string();
+        cfg.workdir = std::env::temp_dir().join("folk-rp-resize-test");
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = true;
+        app.sidebar_w = 300.0;
+        app.right_panel_open = true;
+        app.right_panel_w = Some(384.0);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let run_frame = |app: &mut FolkApp, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let (shown, lo, hi, want) = app.rp_layout(1920.0);
+                assert!(shown);
+                app.sidebar(ui);
+                app.right_panel(ui, lo, hi, want);
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 0: establish panel at 384px (left edge at 1536.0)
+        run_frame(&mut app, vec![]);
+        assert!((app.right_panel_left - 1536.0).abs() < 2.0);
+
+        // Press on right panel's left border and drag wider to x = 1400 (width = 520px)
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(1536.0, 400.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(1536.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(1400.0, 400.0))],
+        );
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(1400.0, 400.0))],
+        );
+        // Release mouse button
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(1400.0, 400.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // 3 post-release frames with mouse moved away — width MUST NOT snap back!
+        for _ in 0..3 {
+            run_frame(
+                &mut app,
+                vec![egui::Event::PointerMoved(egui::pos2(900.0, 400.0))],
+            );
+        }
+        assert!(
+            (app.right_panel_w.unwrap_or(0.0) - 520.0).abs() < 2.0,
+            "right panel snapped back after release: right_panel_w={:?}, left={}",
+            app.right_panel_w,
+            app.right_panel_left
+        );
+        assert!(
+            (app.right_panel_left - 1400.0).abs() < 2.0,
+            "right panel rect snapped back: left={}",
+            app.right_panel_left
+        );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
     }
 }

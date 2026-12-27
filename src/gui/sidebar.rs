@@ -33,11 +33,30 @@ impl FolkApp {
     pub(crate) const FOOTER_H: f32 = 38.0;
 
     pub(crate) fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let viewport = ui.ctx().viewport_rect();
+        let resize_id = ui.make_persistent_id("left-sidebar-resize");
+        let mut width = self.sidebar_w.clamp(240.0, 420.0);
+        if let Some(prev) = ui.read_response(resize_id) {
+            if prev.double_clicked() {
+                width = 320.0;
+                self.sidebar_w = width;
+                self.side_dirty = true;
+            } else if prev.dragged() || prev.drag_stopped() {
+                if let Some(pos) = prev
+                    .interact_pointer_pos()
+                    .or_else(|| ui.ctx().pointer_latest_pos())
+                {
+                    let next = (pos.x - viewport.min.x).clamp(240.0, 420.0);
+                    width = next;
+                    self.sidebar_w = next;
+                    self.side_dirty = true;
+                }
+            }
+        }
         let resp = egui::Panel::left("side")
-            .resizable(true)
+            .resizable(false)
             .show_separator_line(false)
-            .default_size(self.sidebar_w)
-            .size_range(egui::Rangef::new(260.0, 420.0))
+            .exact_size(width)
             .frame(Frame::new().fill(theme().side).inner_margin(Margin {
                 left: 10,
                 right: 10,
@@ -48,13 +67,6 @@ impl FolkApp {
                 let pr = egui::Rect::from_min_max(
                     egui::pos2(ui.max_rect().min.x - 10.0, ui.max_rect().min.y),
                     egui::pos2(ui.max_rect().max.x + 10.0, ui.max_rect().max.y + 8.0),
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(pr.max.x - 0.5, pr.min.y),
-                        egui::pos2(pr.max.x - 0.5, pr.max.y),
-                    ],
-                    Stroke::new(1.0, theme().hair),
                 );
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 // Folk brand header row: 56px height matches Panel::top("head") (10+36+10).
@@ -114,7 +126,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     egui::pos2(rect.min.x + 18.0, cy),
-                    16.0,
+                    18.0,
                     Ico::Gear,
                     if hovered || active { theme().ink } else { theme().muted },
                 );
@@ -136,11 +148,49 @@ impl FolkApp {
                     }
                 }
             });
-        let w = resp.response.rect.width();
-        if ui.ctx().input(|i| i.pointer.primary_down()) && (w - self.sidebar_w).abs() > 0.5 {
-            self.sidebar_w = w.clamp(260.0, 420.0);
-            self.side_dirty = true;
+        let panel_rect = resp.response.rect;
+        let grab_rect = egui::Rect::from_min_max(
+            egui::pos2(panel_rect.max.x - 4.0, panel_rect.min.y),
+            egui::pos2(panel_rect.max.x + 4.0, panel_rect.max.y),
+        );
+        let hresp = ui.interact(grab_rect, resize_id, Sense::click_and_drag());
+        if hresp.hovered() || hresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
+        if hresp.double_clicked() {
+            self.sidebar_w = 320.0;
+            self.side_dirty = true;
+            ui.ctx().request_repaint();
+        } else if hresp.dragged() || hresp.drag_stopped() {
+            if let Some(pos) = hresp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_latest_pos())
+            {
+                let next = (pos.x - viewport.min.x).clamp(240.0, 420.0);
+                if (next - width).abs() > 0.25 {
+                    self.sidebar_w = next;
+                    self.side_dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        let border_x = panel_rect.max.x - 0.5;
+        let (stroke_w, stroke_col) = if hresp.dragged() {
+            (2.0, with_alpha(theme().link, 190))
+        } else if hresp.hovered() {
+            (2.0, theme().hover_strong)
+        } else {
+            (1.0, theme().hair)
+        };
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Middle, resize_id))
+            .line_segment(
+                [
+                    egui::pos2(border_x, panel_rect.min.y),
+                    egui::pos2(border_x, panel_rect.max.y),
+                ],
+                Stroke::new(stroke_w, stroke_col),
+            );
     }
 
     fn sidebar_search_row(&mut self, ui: &mut egui::Ui) {
@@ -187,7 +237,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             egui::pos2(rect.min.x + 18.0, rect.center().y),
-            15.0,
+            17.0,
             Ico::Search,
             if focused || hovered { theme().soft } else { theme().muted },
         );
@@ -245,7 +295,7 @@ impl FolkApp {
             stroke_icon(
                 ui.painter(),
                 cr.center(),
-                13.0,
+                14.0,
                 Ico::X,
                 if cresp.hovered() || cresp.has_focus() {
                     theme().ink
@@ -375,7 +425,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             egui::pos2(rect.min.x + 18.0, cy),
-            14.0,
+            17.0,
             Ico::Plus,
             if hovered { theme().ink } else { theme().muted },
         );
@@ -416,7 +466,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             egui::pos2(rect.min.x + 18.0, cy),
-            13.0,
+            15.0,
             icon,
             if active { theme().soft } else { theme().muted },
         );
@@ -471,17 +521,15 @@ impl FolkApp {
         } else {
             theme().draft_tint
         };
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             fill,
-            Stroke::new(1.0, theme().hair),
-            egui::StrokeKind::Inside,
         );
         stroke_icon(
             ui.painter(),
             egui::pos2(rect.min.x + 16.0, cy1),
-            14.0,
+            15.0,
             Ico::SquarePen,
             if is_active { theme().soft } else { theme().muted },
         );
@@ -825,7 +873,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             egui::pos2(chev_cx, cy),
-            13.0,
+            15.0,
             if expanded {
                 Ico::ChevDown
             } else {
@@ -864,7 +912,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     gear_zone.center(),
-                    13.0,
+                    15.0,
                     Ico::Gear,
                     if gresp.hovered() || gresp.has_focus() {
                         theme().ink
@@ -895,7 +943,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     zone.center(),
-                    14.5,
+                    16.0,
                     Ico::Plus,
                     if presp.hovered() || presp.has_focus() {
                         theme().ink
@@ -1141,7 +1189,7 @@ impl FolkApp {
                 stroke_icon(
                     ui.painter(),
                     zone.center(),
-                    13.5,
+                    15.0,
                     icon,
                     if danger && (r.hovered() || r.has_focus()) {
                         theme().red

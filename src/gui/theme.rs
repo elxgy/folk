@@ -94,6 +94,7 @@ pub(crate) struct Theme {
     pub(crate) find_row_bg: Color32,
     pub(crate) sel_line_bg: Color32,
     // Chrome & overlays
+    #[allow(dead_code)]
     pub(crate) top_sheen: Color32,
     pub(crate) track: Color32,
     pub(crate) tick: Color32,
@@ -203,71 +204,71 @@ fn rgba_hex(hex: u32, a: u8) -> Color32 {
 
 pub(crate) fn theme_storm_slate_dark() -> Theme {
     Theme {
-        side: rgb(0x0a0d13),
-        bg: rgb(0x0f131a),
-        raised: rgb(0x151c26),
-        message: rgb(0x19222e),
-        surface_ctrl: rgb(0x131922),
-        code_bg: rgb(0x121821),
-        code_header: rgb(0x18202c),
-        code_border: rgb(0x243040),
-        err_bg: rgb(0x241418),
-        err_border: rgba_hex(0xd47474, 110),
-        ink: rgb(0xe8ecef),
-        soft: rgb(0xcbd3dc),
-        muted: rgb(0x8593a3),
-        faint: rgb(0x5c6a7a),
-        hair: rgb(0x1e2733),
-        input_border: rgb(0x2a3647),
-        hover_side: rgb(0x161e29),
-        sel_side: rgb(0x1e2836),
-        press_side: rgb(0x253142),
-        hover_strong: rgb(0x303e52),
-        hover_bg: rgb(0x141b25),
-        select: rgb(0x22354a),
-        guide_line: rgba_hex(0x4f6075, 110),
-        draft_tint: rgb(0x1b201b),
-        hover_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-        chip_subtle: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-        link: rgb(0x4e738f),
-        send_hover: rgb(0x3f6079),
-        primary_fg: rgb(0xf7fafc),
-        link_prose: rgb(0x7aa8cc),
-        badge_accent: rgb(0xc5ccae),
-        ok: rgb(0x77a896),
-        warn: rgb(0xd4ba7a),
-        red: rgb(0xd47474),
+        side: rgb(0x131b24),
+        bg: rgb(0x17202b),
+        raised: rgb(0x1f2a37),
+        message: rgb(0x243140),
+        surface_ctrl: rgb(0x1c2633),
+        code_bg: rgb(0x141c26),
+        code_header: rgb(0x1d2734),
+        code_border: rgb(0x2c3a4c),
+        err_bg: rgb(0x2b181d),
+        err_border: rgba_hex(0xe07878, 120),
+        ink: rgb(0xedf2f7),
+        soft: rgb(0xd0dae5),
+        muted: rgb(0x95a5b8),
+        faint: rgb(0x728499),
+        hair: rgb(0x283546),
+        input_border: rgb(0x344559),
+        hover_side: rgb(0x202c3a),
+        sel_side: rgb(0x29394c),
+        press_side: rgb(0x314358),
+        hover_strong: rgb(0x3e526b),
+        hover_bg: rgb(0x1d2836),
+        select: rgb(0x2b445e),
+        guide_line: rgba_hex(0x5a6f87, 130),
+        draft_tint: rgb(0x1c2630),
+        hover_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        chip_subtle: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+        link: rgb(0x5cc5db),
+        send_hover: rgb(0x72d1e5),
+        primary_fg: rgb(0x0c1720),
+        link_prose: rgb(0x74d0e4),
+        badge_accent: rgb(0xc5d4b8),
+        ok: rgb(0x78c2a4),
+        warn: rgb(0xe3c578),
+        red: rgb(0xe67c7c),
         destructive: rgb(0xb93838),
-        destructive_hover: rgb(0xc94040),
+        destructive_hover: rgb(0xc73f3f),
         destructive_fg: rgb(0xf7fafc),
-        diff_mod: rgb(0x6d94b3),
-        diff_add_bg: rgb(0x132624),
-        diff_add_gutter: rgb(0x183430),
-        diff_del_bg: rgb(0x28171c),
-        diff_del_gutter: rgb(0x341d23),
-        diff_hunk_bg: rgb(0x141f2d),
-        find_bg: rgba_hex(0xd4ba7a, 86),
-        find_active: rgb(0xd4ba7a),
-        find_row_bg: rgba_hex(0xd4ba7a, 34),
-        sel_line_bg: rgba_hex(0x4f738e, 38),
+        diff_mod: rgb(0x76b2d6),
+        diff_add_bg: rgb(0x162d2a),
+        diff_add_gutter: rgb(0x1c3c37),
+        diff_del_bg: rgb(0x2e1a20),
+        diff_del_gutter: rgb(0x3d2129),
+        diff_hunk_bg: rgb(0x1a2838),
+        find_bg: rgba_hex(0xe3c578, 92),
+        find_active: rgb(0xe3c578),
+        find_row_bg: rgba_hex(0xe3c578, 38),
+        sel_line_bg: rgba_hex(0x5cc5db, 40),
         top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        track: rgb(0x1b2431),
-        tick: rgb(0xcbd3dc),
+        track: rgb(0x263344),
+        tick: rgb(0xd0dae5),
         scrim: Color32::from_black_alpha(150),
-        shadow: Color32::from_black_alpha(145),
-        syn_k: rgb(0xb9a4d4),
-        syn_s: rgb(0x8bc0aa),
-        syn_n: rgb(0xd4ba7a),
-        syn_f: rgb(0x8eb4d6),
-        mark_bg: rgb(0xd2d9cd),
-        mark_border: rgb(0xeef1ea),
-        mark_fg: rgb(0x0d121a),
-        mark_accent: rgb(0x3c5e78),
+        shadow: Color32::from_black_alpha(155),
+        syn_k: rgb(0xc4aee0),
+        syn_s: rgb(0x8dd0b4),
+        syn_n: rgb(0xe3c578),
+        syn_f: rgb(0x8ec0e6),
+        mark_bg: rgb(0xd8e2ec),
+        mark_border: rgb(0xf0f4f8),
+        mark_fg: rgb(0x0d1520),
+        mark_accent: rgb(0x3f7b92),
         is_light: false,
-        r_chip: 4,
-        r_ctrl: 6,
-        r_card: 8,
-        r_modal: 10,
+        r_chip: 6,
+        r_ctrl: 8,
+        r_card: 12,
+        r_modal: 16,
     }
 }
 
@@ -320,7 +321,7 @@ pub(crate) fn theme_storm_slate_light() -> Theme {
         find_active: rgb(0xb87614),
         find_row_bg: rgba_hex(0xc48b20, 32),
         sel_line_bg: rgba_hex(0x385a73, 30),
-        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
         track: rgb(0xc3d0dc),
         tick: rgb(0x141c26),
         scrim: Color32::from_black_alpha(64),
@@ -334,10 +335,10 @@ pub(crate) fn theme_storm_slate_light() -> Theme {
         mark_fg: rgb(0xe8ecef),
         mark_accent: rgb(0xc5ccae),
         is_light: true,
-        r_chip: 4,
-        r_ctrl: 6,
-        r_card: 8,
-        r_modal: 10,
+        r_chip: 6,
+        r_ctrl: 8,
+        r_card: 12,
+        r_modal: 16,
     }
 }
 
@@ -574,7 +575,7 @@ pub(crate) fn theme_obsidian_dark() -> Theme {
         find_active: rgb(0xeea52b),
         find_row_bg: rgba_hex(0xeea52b, 34),
         sel_line_bg: rgba_hex(0x346bf1, 32),
-        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
         track: rgb(0x2a2a30),
         tick: rgb(0xc8c8ce),
         scrim: Color32::from_black_alpha(150),
@@ -588,7 +589,7 @@ pub(crate) fn theme_obsidian_dark() -> Theme {
         mark_fg: rgb(0x0a0a0b),
         mark_accent: rgb(0x346bf1),
         is_light: false,
-        r_chip: 4,
+        r_chip: 6,
         r_ctrl: 8,
         r_card: 12,
         r_modal: 16,
@@ -632,7 +633,7 @@ pub(crate) fn theme_obsidian_light() -> Theme {
     t.mark_border = rgb(0x2d2d34);
     t.mark_fg = rgb(0xf5f5f5);
     t.mark_accent = rgb(0x346bf1);
-    t.r_chip = 4;
+    t.r_chip = 6;
     t.r_ctrl = 8;
     t.r_card = 12;
     t.r_modal = 16;
@@ -1055,20 +1056,6 @@ pub(crate) enum Ico {
     Terminal,
 }
 
-pub(crate) fn paint_top_sheen(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
-    let inset = (radius as f32).max(2.0).min(rect.width() * 0.4);
-    let y = rect.min.y + 1.5;
-    if rect.max.x - inset > rect.min.x + inset {
-        painter.line_segment(
-            [
-                egui::pos2(rect.min.x + inset, y),
-                egui::pos2(rect.max.x - inset, y),
-            ],
-            egui::Stroke::new(1.0, theme().top_sheen),
-        );
-    }
-}
-
 pub(crate) fn paint_monogram_tile(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1100,6 +1087,64 @@ pub(crate) fn measure_text_w(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
     })
 }
 
+pub(crate) fn paint_checkbox(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    checked: bool,
+    hovered: bool,
+) {
+    let t = theme();
+    let r = egui::Rect::from_center_size(center, egui::Vec2::splat(16.0));
+    let cr = CornerRadius::same(4);
+    if checked {
+        painter.rect_filled(r, cr, t.link);
+        stroke_icon(painter, r.center(), 12.0, Ico::Check, t.primary_fg);
+    } else {
+        painter.rect(
+            r,
+            cr,
+            if hovered { t.hover_side } else { t.bg },
+            egui::Stroke::new(1.2, if hovered { t.hover_strong } else { t.input_border }),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+pub(crate) fn paint_segmented_track(painter: &egui::Painter, rect: egui::Rect) {
+    let t = theme();
+    let fill = if t.is_light {
+        t.hover_side
+    } else {
+        t.pill_fill(16)
+    };
+    painter.rect_filled(rect, CornerRadius::same(t.r_ctrl), fill);
+}
+
+pub(crate) fn paint_segmented_pill(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    selected: bool,
+    hovered: bool,
+) {
+    let t = theme();
+    let cr = CornerRadius::same(t.r_chip);
+    if selected {
+        if t.is_light {
+            painter.rect(
+                rect,
+                cr,
+                t.raised,
+                egui::Stroke::new(1.0, t.hair),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(rect, cr, t.sel_side);
+        }
+    } else if hovered {
+        painter.rect_filled(rect, cr, t.hover_tint);
+    }
+}
+
 pub(crate) fn stroke_icon(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -1107,7 +1152,7 @@ pub(crate) fn stroke_icon(
     kind: Ico,
     color: Color32,
 ) {
-    let stroke = egui::epaint::Stroke::new((size * 0.072).clamp(1.05, 1.55), color);
+    let stroke = egui::epaint::Stroke::new((size * 0.083).clamp(1.25, 1.75), color);
     let k = size / 24.0;
     let rad = |v: f32| -> CornerRadius { CornerRadius::same(((v * k).round() as u8).max(1)) };
     let pt = |x: f32, y: f32| egui::pos2(center.x + (x - 12.0) * k, center.y + (y - 12.0) * k);

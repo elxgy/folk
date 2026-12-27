@@ -334,7 +334,7 @@ pub(crate) fn load_settings() -> GuiSettings {
                     }
                     "sidebar_w" => {
                         if let Value::Num(n) = v {
-                            s.sidebar_w = (n as f32).clamp(260.0, 420.0);
+                            s.sidebar_w = (n as f32).clamp(240.0, 420.0);
                         }
                     }
                     "right_panel_open" => {
@@ -345,8 +345,8 @@ pub(crate) fn load_settings() -> GuiSettings {
                     "right_panel_w" => {
                         if let Value::Num(n) = v {
                             let w = n as f32;
-                            s.right_panel_w = if w >= 300.0 {
-                                w.clamp(320.0, 600.0)
+                            s.right_panel_w = if w >= 260.0 {
+                                w.clamp(260.0, 600.0)
                             } else {
                                 0.0
                             };

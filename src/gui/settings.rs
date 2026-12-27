@@ -203,8 +203,8 @@ impl FolkApp {
         let col = if active || *open { theme().ink } else { theme().muted };
         stroke_icon(
             ui.painter(),
-            egui::pos2(r.min.x + 7.0, r.center().y),
-            13.0,
+            egui::pos2(r.min.x + 8.0, r.center().y),
+            15.0,
             if *open { Ico::ChevDown } else { Ico::ChevRight },
             col,
         );
@@ -270,6 +270,7 @@ impl FolkApp {
             .hint_text(RichText::new(hint).font(f(T_SMALL)).color(theme().faint))
             .font(f(T_SMALL))
             .text_color(theme().ink)
+            .align(Align2::LEFT_CENTER)
             .desired_width(w.max(80.0))
             .password(password)
             .frame(
@@ -336,12 +337,9 @@ impl FolkApp {
             stroke,
             egui::StrokeKind::Inside,
         );
-        if enabled {
-            paint_top_sheen(ui.painter(), rect, theme().r_ctrl);
-        }
         let x0 = rect.center().x - (tw + icon_w) / 2.0;
         if let Some(ico) = icon {
-            stroke_icon(ui.painter(), egui::pos2(x0 + 7.0, rect.center().y), 15.0, ico, fg);
+            stroke_icon(ui.painter(), egui::pos2(x0 + 7.0, rect.center().y), 16.0, ico, fg);
         }
         ui.painter().text(
             egui::pos2(x0 + icon_w, rect.center().y),
@@ -392,9 +390,6 @@ impl FolkApp {
             stroke,
             egui::StrokeKind::Inside,
         );
-        if enabled {
-            paint_top_sheen(ui.painter(), rect, theme().r_ctrl);
-        }
         ui.painter()
             .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
         if enabled && resp.has_focus() {
@@ -481,18 +476,16 @@ impl FolkApp {
     }
 
     fn s_current_chip(ui: &mut egui::Ui, label: &str) {
-        let font = f(T_MICRO);
+        let font = fm(T_CAPTION);
         let tw = Self::text_w(ui, label, font.clone());
         let (r, _) = ui.allocate_exact_size(Vec2::new(tw + 14.0, 24.0), Sense::hover());
-        ui.painter().rect(
+        ui.painter().rect_filled(
             r,
             CornerRadius::same(theme().r_chip),
-            theme().press_side,
-            Stroke::new(1.0, theme().hair),
-            egui::StrokeKind::Inside,
+            theme().chip_subtle,
         );
         ui.painter()
-            .text(r.center(), Align2::CENTER_CENTER, label, font, theme().muted);
+            .text(r.center(), Align2::CENTER_CENTER, label, font, theme().soft);
     }
 
     pub(crate) fn s_chip_flow<T: PartialEq + Copy>(
@@ -525,6 +518,63 @@ impl FolkApp {
     ) -> Option<T> {
         let mut picked = None;
         let font = f(T_MICRO);
+        let pad = 2.0f32;
+        let seg_widths: Vec<f32> = items
+            .iter()
+            .map(|(label, _)| Self::text_w(ui, label, fm(T_MICRO)) + 20.0)
+            .collect();
+        let total_seg_w: f32 = seg_widths.iter().sum::<f32>() + pad * 2.0;
+        // Render mutually-exclusive option rows as a seamless T3 segmented control when they fit on one line.
+        if items.len() >= 2 && total_seg_w <= max_w.max(80.0) {
+            let row_w = max_w.max(total_seg_w);
+            let (outer, _) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::hover());
+            let track_x = if right {
+                outer.max.x - total_seg_w
+            } else {
+                outer.min.x
+            };
+            let track_r = egui::Rect::from_min_size(
+                egui::pos2(track_x, outer.min.y),
+                Vec2::new(total_seg_w, 32.0),
+            );
+            paint_segmented_track(ui.painter(), track_r);
+            let mut x = track_r.min.x + pad;
+            for (idx, ((label, val), seg_w)) in items.iter().zip(seg_widths.iter()).enumerate() {
+                let seg_r = egui::Rect::from_min_size(
+                    egui::pos2(x, track_r.min.y + pad),
+                    Vec2::new(*seg_w, track_r.height() - pad * 2.0),
+                );
+                x += *seg_w;
+                let selected = current == Some(*val);
+                let resp = ui
+                    .interact(
+                        seg_r,
+                        ui.make_persistent_id(("s-seg", salt, idx)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let active = resp.hovered() || resp.has_focus();
+                paint_segmented_pill(ui.painter(), seg_r, selected, active);
+                ui.painter().text(
+                    seg_r.center(),
+                    Align2::CENTER_CENTER,
+                    *label,
+                    if selected { fm(T_MICRO) } else { font.clone() },
+                    if selected || active {
+                        theme().ink
+                    } else {
+                        theme().muted
+                    },
+                );
+                if resp.has_focus() {
+                    focus_ring(ui, seg_r, theme().r_chip);
+                }
+                if resp.clicked() {
+                    picked = Some(*val);
+                }
+            }
+            return picked;
+        }
         let layout = if right {
             Layout::right_to_left(Align::Center).with_main_wrap(true)
         } else {
@@ -535,24 +585,16 @@ impl FolkApp {
             let tw = Self::text_w(ui, label, font.clone());
             let (r, resp) = ui.allocate_exact_size(Vec2::new(tw + 20.0, 30.0), Sense::click());
             let active = resp.hovered() || resp.has_focus();
-            let (fill, stroke, fg) = if selected {
-                (theme().sel_side, Stroke::new(1.0, theme().hover_strong), theme().ink)
+            let (fill, fg) = if selected {
+                (theme().sel_side, theme().ink)
             } else if active {
-                (theme().hover_side, Stroke::new(1.0, theme().input_border), theme().ink)
+                (theme().hover_side, theme().ink)
             } else {
-                (theme().bg, Stroke::new(1.0, theme().hair), theme().muted)
+                (theme().pill_fill(10), theme().muted)
             };
             let chip_font = if selected { fm(T_MICRO) } else { font.clone() };
-            ui.painter().rect(
-                r,
-                CornerRadius::same(theme().r_ctrl),
-                fill,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            if selected {
-                paint_top_sheen(ui.painter(), r, theme().r_ctrl);
-            }
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(theme().r_ctrl), fill);
             ui.painter()
                 .text(r.center(), Align2::CENTER_CENTER, label, chip_font, fg);
             if resp.has_focus() {
@@ -600,7 +642,7 @@ impl FolkApp {
             .frame(
                 Frame::new()
                     .fill(theme().bg)
-                    .stroke(Stroke::new(1.0, theme().input_border))
+                    .stroke(Stroke::new(1.0, theme().hair))
                     .corner_radius(CornerRadius::same(theme().r_modal))
                     .inner_margin(Margin::ZERO)
                     .shadow(egui::epaint::Shadow {
@@ -638,13 +680,7 @@ impl FolkApp {
                     });
                 });
             });
-        if let Some(wresp) = win {
-            paint_top_sheen(
-                &ctx.layer_painter(wresp.response.layer_id),
-                wresp.response.rect,
-                theme().r_modal,
-            );
-        }
+        let _ = win;
     }
 
     fn settings_nav(&mut self, ui: &mut egui::Ui, narrow: bool) {
@@ -690,6 +726,7 @@ impl FolkApp {
                                 )
                                 .font(f(T_SMALL))
                                 .text_color(theme().ink)
+                                .align(Align2::LEFT_CENTER)
                                 .align(Align2::LEFT_CENTER)
                                 .min_size(Vec2::new(te_rect.width(), rect.height()))
                                 .frame(Frame::NONE)
@@ -739,7 +776,7 @@ impl FolkApp {
                 );
                 ui.painter().rect(
                     kr,
-                    CornerRadius::same(6),
+                    CornerRadius::same(theme().r_chip),
                     theme().bg,
                     Stroke::new(1.0, theme().hair),
                     egui::StrokeKind::Inside,
@@ -949,7 +986,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             egui::pos2(chev_cx, hy),
-            14.0,
+            15.0,
             Ico::ChevRight,
             theme().faint,
         );
@@ -989,7 +1026,7 @@ impl FolkApp {
             stroke_icon(
                 ui.painter(),
                 egui::pos2(chev2_cx, hy),
-                14.0,
+                15.0,
                 Ico::ChevRight,
                 theme().faint,
             );
@@ -1306,17 +1343,15 @@ impl FolkApp {
                             let is_cur = p.base_url == cur_base && p.model == cur_model;
                             let tw = Self::text_w(ui, &p.label, f(T_MICRO));
                             let (r, _) =
-                                ui.allocate_exact_size(Vec2::new(tw + 38.0, 30.0), Sense::hover());
-                            ui.painter().rect(
+                                ui.allocate_exact_size(Vec2::new(tw + 38.0, 32.0), Sense::hover());
+                            ui.painter().rect_filled(
                                 r,
                                 CornerRadius::same(theme().r_ctrl),
-                                if is_cur { theme().sel_side } else { theme().bg },
-                                Stroke::new(1.0, if is_cur { theme().hover_strong } else { theme().hair }),
-                                egui::StrokeKind::Inside,
+                                if is_cur { theme().sel_side } else { theme().surface_ctrl },
                             );
                             let apply_zone = egui::Rect::from_min_max(
                                 r.min,
-                                egui::pos2(r.max.x - 22.0, r.max.y),
+                                egui::pos2(r.max.x - 24.0, r.max.y),
                             );
                             let aresp = ui
                                 .interact(
@@ -1330,15 +1365,15 @@ impl FolkApp {
                                 egui::pos2(r.min.x + 10.0, r.center().y),
                                 Align2::LEFT_CENTER,
                                 &p.label,
-                                f(T_MICRO),
-                                if is_cur || aresp.hovered() { theme().ink } else { theme().muted },
+                                if is_cur { fm(T_MICRO) } else { f(T_MICRO) },
+                                if is_cur || aresp.hovered() { theme().ink } else { theme().soft },
                             );
                             if aresp.clicked() && !probing {
                                 apply_preset = Some(p.clone());
                             }
                             let rm_zone = egui::Rect::from_center_size(
-                                egui::pos2(r.max.x - 12.0, r.center().y),
-                                Vec2::splat(18.0),
+                                egui::pos2(r.max.x - 13.0, r.center().y),
+                                Vec2::splat(20.0),
                             );
                             let rresp = ui
                                 .interact(
@@ -1351,9 +1386,9 @@ impl FolkApp {
                             stroke_icon(
                                 ui.painter(),
                                 rm_zone.center(),
-                                10.0,
+                                15.0,
                                 Ico::X,
-                                if rresp.hovered() { theme().red } else { theme().faint },
+                                if rresp.hovered() { theme().red } else { theme().muted },
                             );
                             if rresp.clicked() {
                                 remove_preset = Some(idx);
@@ -1717,7 +1752,7 @@ impl FolkApp {
                             stroke_icon(
                                 ui.painter(),
                                 egui::pos2(rect.max.x - 16.0, rect.center().y),
-                                13.0,
+                                16.0,
                                 if picker_open {
                                     Ico::ChevUp
                                 } else {
@@ -2221,7 +2256,7 @@ impl FolkApp {
                 ui.painter().rect_filled(r, CornerRadius::same(theme().r_chip), theme().hover_side);
             }
             let fg = if active { theme().ink } else { theme().muted };
-            stroke_icon(ui.painter(), egui::pos2(r.min.x + 11.0, r.center().y), 14.0, Ico::ChevLeft, fg);
+            stroke_icon(ui.painter(), egui::pos2(r.min.x + 11.0, r.center().y), 16.0, Ico::ChevLeft, fg);
             ui.painter().text(
                 egui::pos2(r.min.x + 22.0, r.center().y),
                 Align2::LEFT_CENTER,
@@ -2823,7 +2858,7 @@ impl FolkApp {
                         );
                         ui.painter().rect(
                             card_band,
-                            CornerRadius::same(3),
+                            CornerRadius::same(4),
                             preview.raised,
                             Stroke::new(1.0, preview.hair),
                             egui::StrokeKind::Inside,
@@ -2868,7 +2903,7 @@ impl FolkApp {
                             stroke_icon(
                                 ui.painter(),
                                 egui::pos2(rect.max.x - 18.0, rect.min.y + 54.0),
-                                15.0,
+                                16.0,
                                 Ico::Check,
                                 active_t.link_prose,
                             );
@@ -3260,11 +3295,11 @@ impl FolkApp {
             .pivot(pivot)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                let card = Frame::new()
+                let _card = Frame::new()
                     .fill(theme().raised)
-                    .stroke(Stroke::new(1.0, theme().input_border))
+                    .stroke(Stroke::new(1.0, theme().hair))
                     .corner_radius(CornerRadius::same(theme().r_card))
-                    .inner_margin(Margin::same(8))
+                    .inner_margin(Margin::same(6))
                     .shadow(egui::epaint::Shadow {
                         offset: [0, 16],
                         blur: 36,
@@ -3272,7 +3307,7 @@ impl FolkApp {
                         color: theme().shadow,
                     })
                     .show(ui, |ui| {
-                        let inner_w = w - 16.0;
+                        let inner_w = w - 12.0;
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -3298,7 +3333,7 @@ impl FolkApp {
                         stroke_icon(
                             ui.painter(),
                             egui::pos2(srect.min.x + 15.0, srect.center().y),
-                            14.0,
+                            16.0,
                             Ico::Search,
                             theme().muted,
                         );
@@ -3356,7 +3391,7 @@ impl FolkApp {
                             stroke_icon(
                                 ui.painter(),
                                 cr.center(),
-                                11.0,
+                                14.0,
                                 Ico::X,
                                 if cresp.hovered() {
                                     theme().ink
@@ -3565,7 +3600,7 @@ impl FolkApp {
                                         stroke_icon(
                                             ui.painter(),
                                             egui::pos2(r.max.x - 16.0, r.center().y),
-                                            13.0,
+                                            15.0,
                                             Ico::Check,
                                             theme().ink,
                                         );
@@ -3752,7 +3787,6 @@ impl FolkApp {
                                 }
                             });
                     });
-                paint_top_sheen(ui.painter(), card.response.rect, theme().r_card);
             });
 
         if retry_probe {

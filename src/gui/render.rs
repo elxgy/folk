@@ -75,8 +75,8 @@ pub(crate) fn render_message(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-            stroke_icon(ui.painter(), ir.center(), 12.0, Ico::Refresh, theme().link);
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            stroke_icon(ui.painter(), ir.center(), 15.0, Ico::Refresh, theme().link);
             ui.add(
                 egui::Label::new(
                     RichText::new(rest)
@@ -203,14 +203,14 @@ pub(crate) fn render_you(
     let stroke = if is_find_active {
         Stroke::new(1.5, theme().find_active)
     } else {
-        Stroke::new(1.0, theme().hair)
+        Stroke::NONE
     };
     ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
         Frame::new()
             .fill(theme().message)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(theme().r_modal))
-            .inner_margin(Margin::symmetric(14, 11))
+            .inner_margin(Margin::symmetric(16, 11))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
                 ui.with_layout(egui::Layout::top_down(Align::LEFT), |ui| {
@@ -327,8 +327,8 @@ pub(crate) fn render_oracle_entry(ui: &mut egui::Ui, rest: &str, col_w: f32) {
             ui.set_width((col_w - 26.0).max(160.0));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                stroke_icon(ui.painter(), ir.center(), 13.0, Ico::ArrowUpRight, theme().muted);
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                stroke_icon(ui.painter(), ir.center(), 15.0, Ico::ArrowUpRight, theme().muted);
                 ui.label(RichText::new("Oracle").font(fm(T_MICRO)).color(theme().soft));
                 ui.label(RichText::new(hdr).font(mono(T_MONO_CAPTION)).color(theme().faint));
             });
@@ -411,7 +411,7 @@ pub(crate) fn render_work_group(
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(theme().r_ctrl),
             theme().hover_bg,
             Stroke::NONE,
             egui::StrokeKind::Inside,
@@ -431,8 +431,8 @@ pub(crate) fn render_work_group(
     };
     stroke_icon(
         ui.painter(),
-        egui::pos2(rect.min.x + 7.0, rect.center().y),
-        14.0,
+        egui::pos2(rect.min.x + 8.0, rect.center().y),
+        15.0,
         if open { Ico::ChevDown } else { Ico::ChevRight },
         if fg == theme().ink { theme().soft } else { theme().faint },
     );
@@ -623,7 +623,7 @@ pub(crate) fn render_thought_chip(
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(theme().r_ctrl),
             theme().hover_bg,
             Stroke::NONE,
             egui::StrokeKind::Inside,
@@ -631,8 +631,8 @@ pub(crate) fn render_thought_chip(
     }
     stroke_icon(
         ui.painter(),
-        egui::pos2(rect.min.x + 7.0, rect.center().y),
-        14.0,
+        egui::pos2(rect.min.x + 8.0, rect.center().y),
+        15.0,
         if open { Ico::ChevDown } else { Ico::ChevRight },
         theme().faint,
     );
@@ -800,7 +800,7 @@ pub(crate) fn render_final(
 }
 
 fn meta_icon_button(ui: &mut egui::Ui, idx: usize, icon: Ico, idle_col: Color32, tip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let active = resp.hovered() || resp.has_focus();
     if active {
         ui.painter().rect(
@@ -814,7 +814,7 @@ fn meta_icon_button(ui: &mut egui::Ui, idx: usize, icon: Ico, idle_col: Color32,
     stroke_icon(
         ui.painter(),
         rect.center(),
-        14.0,
+        16.0,
         icon,
         if active { theme().ink } else { idle_col },
     );
@@ -843,7 +843,7 @@ fn copy_icon_button(ui: &mut egui::Ui, idx: usize, idle_col: Color32, tip: &str)
                 .request_repaint_after(rem + std::time::Duration::from_millis(30));
         }
     }
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     let active = resp.hovered() || resp.has_focus();
     if active {
         ui.painter().rect(
@@ -864,7 +864,7 @@ fn copy_icon_button(ui: &mut egui::Ui, idx: usize, idle_col: Color32, tip: &str)
     stroke_icon(
         ui.painter(),
         rect.center(),
-        14.0,
+        16.0,
         if showing_copied { Ico::Check } else { Ico::Copy },
         col,
     );
@@ -965,7 +965,7 @@ pub(crate) fn render_code_fence(ui: &mut egui::Ui, col_w: f32, body: &str, lang:
     let salt = hash_str(lang, body);
     Frame::new()
         .fill(t.code_bg)
-        .corner_radius(CornerRadius::same(t.r_ctrl))
+        .corner_radius(CornerRadius::same(t.r_card))
         .stroke(Stroke::new(1.0, t.code_border))
         .show(ui, |ui| {
             ui.set_max_width(col_w);
@@ -974,8 +974,8 @@ pub(crate) fn render_code_fence(ui: &mut egui::Ui, col_w: f32, body: &str, lang:
             Frame::new()
                 .fill(t.code_header)
                 .corner_radius(CornerRadius {
-                    nw: t.r_ctrl.saturating_sub(1),
-                    ne: t.r_ctrl.saturating_sub(1),
+                    nw: t.r_card.saturating_sub(1),
+                    ne: t.r_card.saturating_sub(1),
                     sw: 0,
                     se: 0,
                 })
@@ -1067,8 +1067,8 @@ pub(crate) fn render_compacted(ui: &mut egui::Ui, line: &str) {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-        let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-        stroke_icon(ui.painter(), ir.center(), 12.0, Ico::Refresh, theme().faint);
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        stroke_icon(ui.painter(), ir.center(), 15.0, Ico::Refresh, theme().faint);
         ui.label(RichText::new(text).font(f(T_MICRO)).color(theme().muted));
     });
     ui.add_space(12.0);
@@ -1185,13 +1185,12 @@ pub(crate) fn render_error(
                         stroke,
                         egui::StrokeKind::Inside,
                     );
-                    paint_top_sheen(ui.painter(), r, theme().r_ctrl);
                     if ok_icon {
                         let x0 = r.center().x - (tw + icon_w) * 0.5;
                         stroke_icon(
                             ui.painter(),
                             egui::pos2(x0 + 6.0, r.center().y),
-                            13.0,
+                            15.0,
                             Ico::Check,
                             theme().ok,
                         );
@@ -1225,7 +1224,7 @@ pub(crate) fn render_error(
                 }
             });
         });
-    paint_top_sheen(ui.painter(), fr.response.rect, theme().r_card);
+    let _ = fr;
     ui.add_space(8.0);
     (retry, open_settings)
 }
@@ -1410,19 +1409,12 @@ pub(crate) fn render_blocks(
                 let row_h = ui.ctx().fonts_mut(|fv| fv.row_height(&f(T_PROSE)));
                 let cy = y0 + row_h * 0.5;
                 let body_off = if let Some(checked) = task {
-                    let box_rect = egui::Rect::from_center_size(
+                    paint_checkbox(
+                        ui.painter(),
                         egui::pos2(x0 + ind + 10.0, cy),
-                        Vec2::splat(18.0),
+                        checked,
+                        false,
                     );
-                    ui.painter().rect_stroke(
-                        box_rect,
-                        CornerRadius::same(theme().r_chip),
-                        Stroke::new(1.5, if checked { theme().ok } else { theme().muted }),
-                        egui::StrokeKind::Inside,
-                    );
-                    if checked {
-                        stroke_icon(ui.painter(), box_rect.center(), 14.0, Ico::Check, theme().ok);
-                    }
                     28.0
                 } else if bullet {
                     ui.painter()
@@ -1659,25 +1651,25 @@ fn render_table(ui: &mut egui::Ui, rows: &[Vec<String>], aligns: &[u8], col_w: f
                 .galley(egui::pos2(x0 + col_x[k] + 12.0 + offset, gy), galley, color);
         }
         if ri + 1 < n_rows {
-            ui.painter().rect(
+            ui.painter().rect_filled(
                 egui::Rect::from_min_size(
-                    egui::pos2(x0 + 1.0, row_y + row_h - 1.0),
-                    Vec2::new((total_w - 2.0).max(0.0), 1.0),
+                    egui::pos2(x0, row_y + row_h - 1.0),
+                    Vec2::new(total_w, 1.0),
                 ),
                 CornerRadius::ZERO,
                 theme().hair,
-                Stroke::NONE,
-                egui::StrokeKind::Inside,
             );
         }
         ui.add_space(row_h);
         if ri + 1 == n_rows {
-            let h_total = ui.cursor().min.y - table_y0;
-            ui.painter().rect_stroke(
-                egui::Rect::from_min_size(egui::pos2(x0, table_y0), Vec2::new(total_w, h_total)),
-                CornerRadius::same(theme().r_ctrl),
-                Stroke::new(1.0, theme().code_border),
-                egui::StrokeKind::Inside,
+            let _ = table_y0;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x0, row_y + row_h - 1.0),
+                    Vec2::new(total_w, 1.0),
+                ),
+                CornerRadius::ZERO,
+                theme().hair,
             );
         }
     }

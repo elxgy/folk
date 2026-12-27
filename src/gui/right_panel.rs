@@ -333,44 +333,91 @@ impl FolkApp {
     }
 
     pub(crate) fn right_panel(&mut self, ui: &mut egui::Ui, lo: f32, hi: f32, want: f32) {
+        let viewport = ui.ctx().viewport_rect();
+        let resize_id = ui.make_persistent_id("workspace-panel-resize");
+        let lo_eff = lo.min(hi);
+        let hi_eff = hi.max(lo_eff);
+        let mut width = want.clamp(lo_eff, hi_eff);
+        if let Some(prev) = ui.read_response(resize_id) {
+            if prev.double_clicked() {
+                width = Self::RP_DEFAULT_W.clamp(lo_eff, hi_eff);
+                self.right_panel_w = Some(width);
+                self.rp_dirty = true;
+            } else if prev.dragged() || prev.drag_stopped() {
+                if let Some(pos) = prev
+                    .interact_pointer_pos()
+                    .or_else(|| ui.ctx().pointer_latest_pos())
+                {
+                    let next = (viewport.max.x - pos.x).clamp(lo_eff, hi_eff);
+                    width = next;
+                    self.right_panel_w = Some(next.clamp(Self::RP_FLOOR_W, Self::RP_MAX_W));
+                    self.rp_dirty = true;
+                }
+            }
+        }
         let resp = egui::Panel::right("workspace-panel")
-            .resizable(true)
+            .resizable(false)
             .show_separator_line(false)
-            .default_size(want)
-            .size_range(egui::Rangef::new(lo, hi))
+            .exact_size(width)
             .frame(
                 Frame::new()
                     .fill(theme().side)
                     .inner_margin(Margin {
                         left: 12,
                         right: 12,
-                        top: 10,
+                        top: 0,
                         bottom: 10,
                     }),
             )
             .show(ui, |ui| {
-                let pr = egui::Rect::from_min_max(
-                    egui::pos2(ui.max_rect().min.x - 12.0, ui.max_rect().min.y - 10.0),
-                    egui::pos2(ui.max_rect().max.x + 12.0, ui.max_rect().max.y + 10.0),
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(pr.min.x + 0.5, pr.min.y),
-                        egui::pos2(pr.min.x + 0.5, pr.max.y),
-                    ],
-                    Stroke::new(1.0, theme().hair),
-                );
                 ui.set_width(ui.available_width());
                 self.rp_body(ui);
             });
-        self.right_panel_left = resp.response.rect.min.x;
-        let w = resp.response.rect.width();
-        if ui.ctx().input(|i| i.pointer.primary_down())
-            && (w - self.right_panel_w.unwrap_or(Self::RP_DEFAULT_W)).abs() > 0.5
-        {
-            self.right_panel_w = Some(w.clamp(Self::RP_MIN_W, Self::RP_MAX_W));
-            self.rp_dirty = true;
+        let panel_rect = resp.response.rect;
+        self.right_panel_left = panel_rect.min.x;
+        let grab_rect = egui::Rect::from_min_max(
+            egui::pos2(panel_rect.min.x - 4.0, panel_rect.min.y),
+            egui::pos2(panel_rect.min.x + 4.0, panel_rect.max.y),
+        );
+        let hresp = ui.interact(grab_rect, resize_id, Sense::click_and_drag());
+        if hresp.hovered() || hresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
+        if hresp.double_clicked() {
+            let next = Self::RP_DEFAULT_W.clamp(lo_eff, hi_eff);
+            self.right_panel_w = Some(next);
+            self.rp_dirty = true;
+            ui.ctx().request_repaint();
+        } else if hresp.dragged() || hresp.drag_stopped() {
+            if let Some(pos) = hresp
+                .interact_pointer_pos()
+                .or_else(|| ui.ctx().pointer_latest_pos())
+            {
+                let next = (viewport.max.x - pos.x).clamp(lo_eff, hi_eff);
+                if (next - width).abs() > 0.25 {
+                    self.right_panel_w = Some(next.clamp(Self::RP_FLOOR_W, Self::RP_MAX_W));
+                    self.rp_dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        let border_x = panel_rect.min.x + 0.5;
+        let (stroke_w, stroke_col) = if hresp.dragged() {
+            (2.0, with_alpha(theme().link, 190))
+        } else if hresp.hovered() {
+            (2.0, theme().hover_strong)
+        } else {
+            (1.0, theme().hair)
+        };
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Middle, resize_id))
+            .line_segment(
+                [
+                    egui::pos2(border_x, panel_rect.min.y),
+                    egui::pos2(border_x, panel_rect.max.y),
+                ],
+                Stroke::new(stroke_w, stroke_col),
+            );
     }
 
     fn rp_body(&mut self, ui: &mut egui::Ui) {
@@ -431,7 +478,7 @@ impl FolkApp {
         stroke_icon(
             ui.painter(),
             zone.center(),
-            20.0,
+            17.0,
             icon,
             if resp.hovered() || resp.has_focus() {
                 theme().ink
@@ -449,89 +496,53 @@ impl FolkApp {
         let wd = self.cfg.workdir.display().to_string();
         let name = project_name(Some(&wd));
         let w = ui.available_width();
+        // Top 56px header aligned cleanly with Panel::top("head") and left sidebar brand row.
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
-        let tile =
-            egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, rect.min.y + 16.0), Vec2::splat(24.0));
-        paint_monogram_tile(ui.painter(), tile, &name, T_MONOGRAM, theme().r_ctrl);
-        let text_w = (w - 34.0 - 100.0).max(60.0);
-        let branch_txt = self
-            .git_status
-            .as_ref()
-            .filter(|g| !g.branch.is_empty() && g.workdir == self.cfg.workdir)
-            .map(|g| g.branch.clone())
-            .unwrap_or_default();
-        let branch_cap = (text_w - 64.0).clamp(48.0, 120.0);
-        let branch_w = if branch_txt.is_empty() || text_w < 118.0 {
-            0.0
-        } else {
-            (Self::text_w(ui, &branch_txt, f(T_CAPTION)) + 24.0).min(branch_cap)
-        };
-        let name_max = (text_w - branch_w - if branch_w > 0.0 { 6.0 } else { 0.0 }).max(48.0);
-        let shown_name = ellipsize(ui.ctx(), &name, fm(T_UI), name_max);
-        let name_w = Self::text_w(ui, &shown_name, fm(T_UI));
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.min.x - 12.0, rect.max.y - 0.5),
+                egui::pos2(rect.max.x + 12.0, rect.max.y - 0.5),
+            ],
+            Stroke::new(1.0, theme().hair),
+        );
+        let tile = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 14.0, rect.center().y),
+            Vec2::splat(24.0),
+        );
+        paint_monogram_tile(ui.painter(), tile, &name, T_MONOGRAM, theme().r_chip);
+        let text_w = (w - 34.0 - 98.0).max(60.0);
+        let shown_name = ellipsize(ui.ctx(), &name, fm(T_SMALL), text_w);
         ui.painter().text(
-            egui::pos2(rect.min.x + 34.0, rect.min.y + 20.0),
+            egui::pos2(rect.min.x + 34.0, rect.min.y + 19.0),
             Align2::LEFT_CENTER,
             shown_name,
-            fm(T_UI),
+            fm(T_SMALL),
             theme().ink,
         );
-        if branch_w > 0.0 {
-            let bx = rect.min.x + 34.0 + name_w + 6.0;
-            let br = egui::Rect::from_min_size(
-                egui::pos2(bx, rect.min.y + 11.0),
-                Vec2::new(branch_w, 18.0),
-            );
-            if br.max.x <= rect.max.x - 100.0 {
-                ui.painter().rect(
-                    br,
-                    CornerRadius::same(theme().r_chip),
-                    theme().raised,
-                    Stroke::new(1.0, theme().hair),
-                    egui::StrokeKind::Inside,
-                );
-                stroke_icon(
-                    ui.painter(),
-                    egui::pos2(br.min.x + 9.0, br.center().y),
-                    11.0,
-                    Ico::GitBranch,
-                    theme().muted,
-                );
-                ui.painter().text(
-                    egui::pos2(br.min.x + 18.0, br.center().y),
-                    Align2::LEFT_CENTER,
-                    ellipsize(ui.ctx(), &branch_txt, f(T_CAPTION), (branch_w - 22.0).max(20.0)),
-                    f(T_CAPTION),
-                    theme().muted,
-                );
-                ui.interact(br, ui.make_persistent_id("rp-branch-pill"), Sense::hover())
-                    .on_hover_text(&branch_txt);
-            }
-        }
         let wd_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + 34.0, rect.min.y + 32.0),
+            egui::pos2(rect.min.x + 34.0, rect.min.y + 29.0),
             Vec2::new(text_w, 20.0),
         );
         ui.painter().text(
-            egui::pos2(wd_rect.min.x, rect.min.y + 42.0),
+            egui::pos2(wd_rect.min.x, rect.min.y + 39.0),
             Align2::LEFT_CENTER,
-            ellipsize(ui.ctx(), &wd, f(T_MICRO), text_w),
-            f(T_MICRO),
+            ellipsize(ui.ctx(), &wd, f(T_CAPTION), text_w),
+            f(T_CAPTION),
             theme().muted,
         );
         ui.interact(wd_rect, ui.make_persistent_id("rp-wd-tip"), Sense::hover())
             .on_hover_text(&wd);
         let folder_zone = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 16.0, rect.center().y),
-            Vec2::splat(32.0),
+            egui::pos2(rect.max.x - 15.0, rect.center().y),
+            Vec2::splat(30.0),
         );
         let term_zone = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 48.0, rect.center().y),
-            Vec2::splat(32.0),
+            egui::pos2(rect.max.x - 47.0, rect.center().y),
+            Vec2::splat(30.0),
         );
         let copy_zone = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 80.0, rect.center().y),
-            Vec2::splat(32.0),
+            egui::pos2(rect.max.x - 79.0, rect.center().y),
+            Vec2::splat(30.0),
         );
         if Self::rp_icon_at(ui, "rp-folder", folder_zone, Ico::FolderOpen, "Open project folder") {
             match std::process::Command::new("xdg-open")
@@ -554,8 +565,34 @@ impl FolkApp {
             ui.ctx().copy_text(wd.clone());
             self.toast("Copied", false);
         }
+        ui.add_space(8.0);
+        let branch_txt = self
+            .git_status
+            .as_ref()
+            .filter(|g| !g.branch.is_empty() && g.workdir == self.cfg.workdir)
+            .map(|g| g.branch.clone())
+            .unwrap_or_default();
+        if !branch_txt.is_empty() {
+            let (br, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+            stroke_icon(
+                ui.painter(),
+                egui::pos2(br.min.x + 9.0, br.center().y),
+                14.0,
+                Ico::GitBranch,
+                theme().muted,
+            );
+            ui.painter().text(
+                egui::pos2(br.min.x + 22.0, br.center().y),
+                Align2::LEFT_CENTER,
+                ellipsize(ui.ctx(), &branch_txt, mono(T_MONO_CAPTION), (w - 26.0).max(40.0)),
+                mono(T_MONO_CAPTION),
+                theme().soft,
+            );
+            ui.interact(br, ui.make_persistent_id("rp-branch-pill"), Sense::hover())
+                .on_hover_text(format!("Git branch: {branch_txt}"));
+            ui.add_space(4.0);
+        }
         // Context meter (full-width segmented gauge + expandable breakdown)
-        ui.add_space(6.0);
         let win = self.ctx_window;
         let ratio = if win > 0 {
             (self.ctx_tokens as f32 / win as f32).clamp(0.0, 1.0)
@@ -618,8 +655,8 @@ impl FolkApp {
         );
         stroke_icon(
             ui.painter(),
-            egui::pos2(crect.min.x + 2.0 + lbl_w + 9.0, r1_y),
-            11.0,
+            egui::pos2(crect.min.x + 2.0 + lbl_w + 10.0, r1_y),
+            14.0,
             if self.ctx_expanded {
                 Ico::ChevDown
             } else {
@@ -629,7 +666,7 @@ impl FolkApp {
         );
         if win > 0 {
             ui.painter().text(
-                egui::pos2(crect.min.x + 2.0 + lbl_w + 20.0, r1_y),
+                egui::pos2(crect.min.x + 2.0 + lbl_w + 22.0, r1_y),
                 Align2::LEFT_CENTER,
                 format!("{pct_round}%"),
                 fm(T_MICRO),
@@ -880,11 +917,10 @@ impl FolkApp {
             let mut compact_now = false;
             Frame::new()
                 .fill(theme().bg)
-                .stroke(Stroke::new(1.0, theme().hair))
-                .corner_radius(CornerRadius::same(theme().r_ctrl))
-                .inner_margin(Margin::symmetric(10, 8))
+                .corner_radius(CornerRadius::same(theme().r_card))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_width((w - 22.0).max(120.0));
+                    ui.set_width((w - 24.0).max(120.0));
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
                     let kv_row = |ui: &mut egui::Ui,
                                   dot: Option<eframe::egui::Color32>,
@@ -1028,7 +1064,6 @@ impl FolkApp {
                             ),
                             egui::StrokeKind::Inside,
                         );
-                        paint_top_sheen(ui.painter(), br, theme().r_ctrl);
                         ui.painter().text(
                             br.center(),
                             Align2::CENTER_CENTER,
@@ -1225,43 +1260,37 @@ impl FolkApp {
             .unwrap_or(0);
         let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
         let hy = hrect.center().y;
-        // Recessed T3 segmented track: [Files | Changes (N)]
+        // Quiet T3 segmented switcher: [Files | Changes (N)]
         let show_commit_btn = self.rp_show_changes && changed_count > 0;
         let commit_btn_w = if show_commit_btn {
-            Self::text_w(ui, "Commit", f(T_CAPTION)) + 16.0
+            Self::text_w(ui, "Commit", fm(T_CAPTION)) + 20.0
         } else {
             0.0
         };
         let max_tabs_w =
-            (w - 40.0 - if show_commit_btn { commit_btn_w + 6.0 } else { 0.0 }).max(100.0);
+            (w - 38.0 - if show_commit_btn { commit_btn_w + 6.0 } else { 0.0 }).max(100.0);
         let files_lbl = "Files";
-        let files_w = (Self::text_w(ui, files_lbl, fm(T_SMALL)) + 20.0).min(max_tabs_w * 0.42);
+        let files_w = (Self::text_w(ui, files_lbl, fm(T_MICRO)) + 20.0).min(max_tabs_w * 0.42);
         let chg_lbl = if changed_count > 0 {
             format!("Changes ({changed_count})")
         } else {
             "Changes".to_string()
         };
         let chg_max = (max_tabs_w - files_w - 6.0).max(56.0);
-        let chg_shown = ellipsize(ui.ctx(), &chg_lbl, fm(T_SMALL), (chg_max - 20.0).max(32.0));
-        let chg_w = (Self::text_w(ui, &chg_shown, fm(T_SMALL)) + 20.0).min(chg_max);
+        let chg_shown = ellipsize(ui.ctx(), &chg_lbl, fm(T_MICRO), (chg_max - 20.0).max(32.0));
+        let chg_w = (Self::text_w(ui, &chg_shown, fm(T_MICRO)) + 20.0).min(chg_max);
         let track_r = egui::Rect::from_min_size(
-            egui::pos2(hrect.min.x, hy - 14.0),
-            Vec2::new(files_w + chg_w + 6.0, 28.0),
+            egui::pos2(hrect.min.x, hy - 15.0),
+            Vec2::new(files_w + chg_w + 6.0, 30.0),
         );
-        ui.painter().rect(
-            track_r,
-            CornerRadius::same(theme().r_ctrl),
-            theme().bg,
-            Stroke::new(1.0, theme().hair),
-            egui::StrokeKind::Inside,
-        );
+        paint_segmented_track(ui.painter(), track_r);
         let f_rect = egui::Rect::from_min_size(
             egui::pos2(track_r.min.x + 2.0, track_r.min.y + 2.0),
-            Vec2::new(files_w, 24.0),
+            Vec2::new(files_w, 26.0),
         );
         let c_rect = egui::Rect::from_min_size(
             egui::pos2(f_rect.max.x + 2.0, track_r.min.y + 2.0),
-            Vec2::new(chg_w, 24.0),
+            Vec2::new(chg_w, 26.0),
         );
         let f_resp = ui
             .interact(f_rect, ui.make_persistent_id("rp-tab-files"), Sense::click())
@@ -1269,25 +1298,17 @@ impl FolkApp {
         let c_resp = ui
             .interact(c_rect, ui.make_persistent_id("rp-tab-changes"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if !self.rp_show_changes {
-            ui.painter().rect_filled(
-                f_rect,
-                CornerRadius::same(theme().r_chip),
-                theme().sel_side,
-            );
-            paint_top_sheen(ui.painter(), f_rect, theme().r_chip);
-        } else if f_resp.hovered() || f_resp.has_focus() {
-            ui.painter().rect_filled(
-                f_rect,
-                CornerRadius::same(theme().r_chip),
-                theme().hover_side,
-            );
-        }
+        paint_segmented_pill(
+            ui.painter(),
+            f_rect,
+            !self.rp_show_changes,
+            f_resp.hovered() || f_resp.has_focus(),
+        );
         ui.painter().text(
             f_rect.center(),
             Align2::CENTER_CENTER,
             files_lbl,
-            if !self.rp_show_changes { fm(T_SMALL) } else { f(T_SMALL) },
+            if !self.rp_show_changes { fm(T_MICRO) } else { f(T_MICRO) },
             if !self.rp_show_changes || f_resp.hovered() || f_resp.has_focus() {
                 theme().ink
             } else {
@@ -1297,25 +1318,17 @@ impl FolkApp {
         if f_resp.has_focus() {
             focus_ring(ui, f_rect, theme().r_chip);
         }
-        if self.rp_show_changes {
-            ui.painter().rect_filled(
-                c_rect,
-                CornerRadius::same(theme().r_chip),
-                theme().sel_side,
-            );
-            paint_top_sheen(ui.painter(), c_rect, theme().r_chip);
-        } else if c_resp.hovered() || c_resp.has_focus() {
-            ui.painter().rect_filled(
-                c_rect,
-                CornerRadius::same(theme().r_chip),
-                theme().hover_side,
-            );
-        }
+        paint_segmented_pill(
+            ui.painter(),
+            c_rect,
+            self.rp_show_changes,
+            c_resp.hovered() || c_resp.has_focus(),
+        );
         ui.painter().text(
             c_rect.center(),
             Align2::CENTER_CENTER,
             &chg_shown,
-            if self.rp_show_changes { fm(T_SMALL) } else { f(T_SMALL) },
+            if self.rp_show_changes { fm(T_MICRO) } else { f(T_MICRO) },
             if self.rp_show_changes || c_resp.hovered() || c_resp.has_focus() {
                 theme().ink
             } else if changed_count > 0 {
@@ -1337,40 +1350,41 @@ impl FolkApp {
         let mut open_commit = false;
         if show_commit_btn {
             let cb_r = egui::Rect::from_min_max(
-                egui::pos2(hrect.max.x - 40.0 - commit_btn_w, hy - 12.0),
-                egui::pos2(hrect.max.x - 40.0, hy + 12.0),
+                egui::pos2(hrect.max.x - 36.0 - commit_btn_w, hy - 14.0),
+                egui::pos2(hrect.max.x - 36.0, hy + 14.0),
             );
             let cb_resp = ui
                 .interact(cb_r, ui.make_persistent_id("rp-changes-commit"), Sense::click())
                 .on_hover_text("Commit changed files")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let cb_hov = cb_resp.hovered() || cb_resp.has_focus();
             ui.painter().rect(
                 cb_r,
-                CornerRadius::same(theme().r_chip),
-                if cb_resp.hovered() || cb_resp.has_focus() {
-                    theme().sel_side
+                CornerRadius::same(theme().r_ctrl),
+                if cb_hov {
+                    theme().hover_side
                 } else {
-                    theme().raised
+                    theme().surface_ctrl
                 },
-                Stroke::new(1.0, theme().hair),
+                Stroke::new(1.0, if cb_hov { theme().input_border } else { theme().hair }),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
                 cb_r.center(),
                 Align2::CENTER_CENTER,
                 "Commit",
-                f(T_CAPTION),
-                theme().ink,
+                fm(T_CAPTION),
+                if cb_hov { theme().ink } else { theme().soft },
             );
             if cb_resp.has_focus() {
-                focus_ring(ui, cb_r, theme().r_chip);
+                focus_ring(ui, cb_r, theme().r_ctrl);
             }
             if cb_resp.clicked() {
                 open_commit = true;
             }
         }
         let refresh_zone =
-            egui::Rect::from_center_size(egui::pos2(hrect.max.x - 18.0, hy), Vec2::splat(36.0));
+            egui::Rect::from_center_size(egui::pos2(hrect.max.x - 15.0, hy), Vec2::splat(30.0));
         if Self::rp_icon_at(ui, "rp-files-refresh", refresh_zone, Ico::Refresh, "Refresh files & git status") {
             self.dir_cache.clear();
             self.io_cache.clear();
@@ -1547,7 +1561,7 @@ impl FolkApp {
                                     stroke_icon(
                                         ui.painter(),
                                         rev_zone.center(),
-                                        13.0,
+                                        15.0,
                                         Ico::Reply,
                                         if rev_resp.hovered() { theme().red } else { theme().muted },
                                     );
@@ -1571,15 +1585,15 @@ impl FolkApp {
                                 ui.add_space(4.0);
                                 for wt in &wt_items {
                                     let (r, _) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 30.0),
+                                        Vec2::new(ui.available_width(), 32.0),
                                         Sense::hover(),
                                     );
                                     let del_r = egui::Rect::from_center_size(
                                         egui::pos2(r.max.x - 14.0, r.center().y),
-                                        Vec2::splat(22.0),
+                                        Vec2::splat(26.0),
                                     );
                                     let app_r = egui::Rect::from_min_max(
-                                        egui::pos2(del_r.min.x - 46.0, r.min.y + 4.0),
+                                        egui::pos2(del_r.min.x - 48.0, r.min.y + 4.0),
                                         egui::pos2(del_r.min.x - 4.0, r.max.y - 4.0),
                                     );
                                     let lbl_r = egui::Rect::from_min_max(
@@ -1601,27 +1615,25 @@ impl FolkApp {
                                     if lresp.hovered() || aresp.hovered() || dresp.hovered() {
                                         ui.painter().rect_filled(r, CornerRadius::same(theme().r_ctrl), theme().hover_side);
                                     }
-                                    stroke_icon(ui.painter(), egui::pos2(r.min.x + 10.0, r.center().y), 12.0, Ico::GitFork, theme().muted);
+                                    stroke_icon(ui.painter(), egui::pos2(r.min.x + 11.0, r.center().y), 15.0, Ico::GitFork, theme().muted);
                                     let txt = format!("{} ({} file{})", wt.name, wt.changed_files, if wt.changed_files == 1 { "" } else { "s" });
                                     ui.painter().text(
-                                        egui::pos2(r.min.x + 24.0, r.center().y),
+                                        egui::pos2(r.min.x + 26.0, r.center().y),
                                         Align2::LEFT_CENTER,
-                                        ellipsize(ui.ctx(), &txt, f(T_MICRO), (lbl_r.width() - 26.0).max(40.0)),
+                                        ellipsize(ui.ctx(), &txt, f(T_MICRO), (lbl_r.width() - 28.0).max(40.0)),
                                         f(T_MICRO),
                                         theme().soft,
                                     );
-                                    ui.painter().rect(
+                                    ui.painter().rect_filled(
                                         app_r,
                                         CornerRadius::same(theme().r_chip),
-                                        if aresp.hovered() { theme().sel_side } else { theme().bg },
-                                        Stroke::new(1.0, theme().hair),
-                                        egui::StrokeKind::Inside,
+                                        if aresp.hovered() { theme().sel_side } else { theme().chip_subtle },
                                     );
-                                    ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", f(T_CAPTION), theme().ink);
+                                    ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", fm(T_CAPTION), theme().ink);
                                     stroke_icon(
                                         ui.painter(),
                                         del_r.center(),
-                                        12.0,
+                                        15.0,
                                         Ico::Trash,
                                         if dresp.hovered() { theme().red } else { theme().muted },
                                     );
@@ -1689,14 +1701,12 @@ impl FolkApp {
                                             .interact(app_r, ui.make_persistent_id(("rc-apply", rc.idx)), Sense::click())
                                             .on_hover_text("Apply this candidate patch")
                                             .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        ui.painter().rect(
+                                        ui.painter().rect_filled(
                                             app_r,
                                             CornerRadius::same(theme().r_chip),
-                                            if aresp.hovered() { theme().sel_side } else { theme().bg },
-                                            Stroke::new(1.0, theme().hair),
-                                            egui::StrokeKind::Inside,
+                                            if aresp.hovered() { theme().sel_side } else { theme().chip_subtle },
                                         );
-                                        ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", f(T_CAPTION), theme().ink);
+                                        ui.painter().text(app_r.center(), Align2::CENTER_CENTER, "Apply", fm(T_CAPTION), theme().ink);
                                         if aresp.clicked() {
                                             if let Some(ref pf) = rc.patch_path {
                                                 apply_cand = Some((rc.idx, pf.clone()));
@@ -1825,83 +1835,102 @@ impl FolkApp {
         // Compact file filter input
         let filter_id = ui.make_persistent_id("rp-files-filter-input");
         let filter_focused = ui.memory(|m| m.has_focus(filter_id));
-        Frame::new()
-            .fill(theme().raised)
-            .stroke(Stroke::new(
-                if filter_focused { 1.5 } else { 1.0 },
-                if filter_focused {
-                    theme().link
+        let (frect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+        let fhov = ui.rect_contains_pointer(frect);
+        let fhas = !self.files_filter.is_empty();
+        ui.painter().rect(
+            frect,
+            CornerRadius::same(theme().r_ctrl),
+            if filter_focused {
+                theme().bg
+            } else if fhov || fhas {
+                theme().hover_side
+            } else {
+                theme().pill_fill(8)
+            },
+            if filter_focused {
+                Stroke::new(1.0, theme().link)
+            } else if fhas {
+                Stroke::new(1.0, theme().hair)
+            } else {
+                Stroke::NONE
+            },
+            egui::StrokeKind::Inside,
+        );
+        stroke_icon(
+            ui.painter(),
+            egui::pos2(frect.min.x + 15.0, frect.center().y),
+            15.0,
+            Ico::Search,
+            if filter_focused || fhov {
+                theme().soft
+            } else {
+                theme().muted
+            },
+        );
+        let clear_w = if !fhas { 8.0 } else { 28.0 };
+        let te_rect = egui::Rect::from_min_max(
+            egui::pos2(frect.min.x + 30.0, frect.min.y),
+            egui::pos2(frect.max.x - clear_w, frect.max.y),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(te_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.files_filter)
+                        .id(filter_id)
+                        .hint_text(
+                            RichText::new("Filter files…")
+                                .font(f(T_MICRO))
+                                .color(theme().muted),
+                        )
+                        .font(f(T_MICRO))
+                        .text_color(theme().ink)
+                        .align(Align2::LEFT_CENTER)
+                        .min_size(Vec2::new(te_rect.width(), frect.height()))
+                        .desired_width(te_rect.width())
+                        .frame(Frame::NONE),
+                );
+            },
+        );
+        if fhas {
+            let xr = egui::Rect::from_center_size(
+                egui::pos2(frect.max.x - 15.0, frect.center().y),
+                Vec2::splat(22.0),
+            );
+            let xresp = ui
+                .interact(xr, ui.make_persistent_id("rp-files-filter-clear"), Sense::click())
+                .on_hover_text("Clear filter")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if xresp.hovered() || xresp.has_focus() {
+                ui.painter().rect(
+                    xr,
+                    CornerRadius::same(theme().r_chip),
+                    theme().press_side,
+                    Stroke::NONE,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            stroke_icon(
+                ui.painter(),
+                xr.center(),
+                14.0,
+                Ico::X,
+                if xresp.hovered() || xresp.has_focus() {
+                    theme().ink
                 } else {
-                    theme().input_border
+                    theme().muted
                 },
-            ))
-            .corner_radius(CornerRadius::same(theme().r_ctrl))
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.set_width((w - 16.0).max(40.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    stroke_icon(
-                        ui.painter(),
-                        ir.center(),
-                        14.0,
-                        Ico::Search,
-                        if filter_focused {
-                            theme().soft
-                        } else {
-                            theme().muted
-                        },
-                    );
-                    let clear_w = if self.files_filter.is_empty() { 0.0 } else { 26.0 };
-                    let te_w = (ui.available_width() - clear_w).max(20.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.files_filter)
-                            .id(filter_id)
-                            .hint_text(
-                                RichText::new("Filter files…")
-                                    .font(f(T_MICRO))
-                                    .color(theme().faint),
-                            )
-                            .font(f(T_MICRO))
-                            .text_color(theme().ink)
-                            .desired_width(te_w)
-                            .frame(Frame::NONE),
-                    );
-                    if !self.files_filter.is_empty() {
-                        let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                        let xresp = xresp
-                            .on_hover_text("Clear filter")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if xresp.hovered() || xresp.has_focus() {
-                            ui.painter().rect(
-                                xr,
-                                CornerRadius::same(theme().r_chip),
-                                theme().hover_side,
-                                Stroke::NONE,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        stroke_icon(
-                            ui.painter(),
-                            xr.center(),
-                            13.0,
-                            Ico::X,
-                            if xresp.hovered() || xresp.has_focus() {
-                                theme().ink
-                            } else {
-                                theme().muted
-                            },
-                        );
-                        if xresp.has_focus() {
-                            focus_ring(ui, xr, theme().r_chip);
-                        }
-                        if xresp.clicked() {
-                            self.files_filter.clear();
-                        }
-                    }
-                });
-            });
+            );
+            if xresp.has_focus() {
+                focus_ring(ui, xr, theme().r_chip);
+            }
+            if xresp.clicked() {
+                self.files_filter.clear();
+            }
+        }
         ui.add_space(4.0);
         let used_h = ui.cursor().min.y - hrect.min.y;
         let body_h = (h - used_h).max(20.0);
@@ -2048,7 +2077,7 @@ impl FolkApp {
             theme().muted,
         );
         let plus_zone =
-            egui::Rect::from_center_size(egui::pos2(hrect.max.x - 18.0, hy), Vec2::splat(36.0));
+            egui::Rect::from_center_size(egui::pos2(hrect.max.x - 15.0, hy), Vec2::splat(30.0));
         if Self::rp_icon_at(ui, "rp-widgets-add", plus_zone, Ico::Plus, "New widget") {
             self.open_new_widget_modal();
         }
@@ -2142,7 +2171,7 @@ impl FolkApp {
                                 stroke_icon(
                                     ui.painter(),
                                     egui::pos2(rect.min.x + 8.0, cy),
-                                    14.0,
+                                    15.0,
                                     if collapsed { Ico::ChevRight } else { Ico::ChevDown },
                                     if thov { theme().ink } else { theme().muted },
                                 );
@@ -2159,15 +2188,13 @@ impl FolkApp {
                                 );
                                 if rect.min.x + 24.0 + name_w + 8.0 + badge_w < rect.max.x - act_w {
                                     let br = egui::Rect::from_min_size(
-                                        egui::pos2(rect.min.x + 24.0 + name_w + 6.0, cy - 9.0),
-                                        Vec2::new(badge_w, 18.0),
+                                        egui::pos2(rect.min.x + 24.0 + name_w + 6.0, cy - 10.0),
+                                        Vec2::new(badge_w, 20.0),
                                     );
-                                    ui.painter().rect(
+                                    ui.painter().rect_filled(
                                         br,
                                         CornerRadius::same(theme().r_chip),
-                                        theme().raised,
-                                        Stroke::new(1.0, theme().hair),
-                                        egui::StrokeKind::Inside,
+                                        theme().chip_subtle,
                                     );
                                     ui.painter().text(
                                         br.center(),
@@ -2378,9 +2405,8 @@ impl FolkApp {
         });
         Frame::new()
             .fill(theme().bg)
-            .stroke(Stroke::new(1.0, theme().hair))
-            .corner_radius(CornerRadius::same(theme().r_ctrl))
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(CornerRadius::same(theme().r_card))
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 if let Some(body) = raw.strip_prefix("OK:") {
                     if body.is_empty() {
@@ -2465,9 +2491,8 @@ impl FolkApp {
             .map(|(_, ok, o)| (*ok, o.clone()));
         Frame::new()
             .fill(theme().bg)
-            .stroke(Stroke::new(1.0, theme().hair))
-            .corner_radius(CornerRadius::same(theme().r_ctrl))
-            .inner_margin(Margin::symmetric(10, 6))
+            .corner_radius(CornerRadius::same(theme().r_card))
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 let Some((ok, text)) = cached else {
                     ui.label(
@@ -2882,25 +2907,8 @@ impl FolkApp {
                 Mark::Task(done) => {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                        let (mr, _) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), Sense::hover());
-                        let box_r = egui::Rect::from_center_size(mr.center(), Vec2::splat(13.0));
-                        ui.painter().rect(
-                            box_r,
-                            CornerRadius::same(theme().r_chip),
-                            if done {
-                                with_alpha(theme().ok, 38)
-                            } else {
-                                theme().bg
-                            },
-                            Stroke::new(
-                                1.0,
-                                if done { theme().ok } else { theme().muted },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                        if done {
-                            stroke_icon(ui.painter(), box_r.center(), 10.0, Ico::Check, theme().ok);
-                        }
+                        let (mr, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+                        paint_checkbox(ui.painter(), mr.center(), done, false);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(body).font(f(T_MICRO)).color(if done {

@@ -666,7 +666,7 @@ impl FolkApp {
                             stroke_icon(
                                 ui.painter(),
                                 egui::pos2(crumbs_x + 9.0, hy),
-                                12.0,
+                                15.0,
                                 Ico::ChevRight,
                                 theme().faint,
                             );
@@ -691,7 +691,6 @@ impl FolkApp {
                         Stroke::NONE,
                         egui::StrokeKind::Inside,
                     );
-                    paint_top_sheen(ui.painter(), cr, theme().r_ctrl);
                     ui.painter().text(
                         cr.center(),
                         Align2::CENTER_CENTER,
@@ -719,13 +718,7 @@ impl FolkApp {
                         egui::pos2(rx - toggle_w, hy - 14.0),
                         Vec2::new(toggle_w, 28.0),
                     );
-                    ui.painter().rect(
-                        seg_r,
-                        CornerRadius::same(theme().r_ctrl),
-                        theme().raised,
-                        Stroke::new(1.0, theme().hair),
-                        egui::StrokeKind::Inside,
-                    );
+                    paint_segmented_track(ui.painter(), seg_r);
                     let half = seg_r.width() * 0.5;
                     let file_r = egui::Rect::from_min_max(
                         egui::pos2(seg_r.min.x + 2.0, seg_r.min.y + 2.0),
@@ -743,20 +736,8 @@ impl FolkApp {
                         .interact(diff_r, ui.make_persistent_id("fv-seg-diff"), Sense::click())
                         .on_hover_text("View unified diff")
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if !is_diff || fresp.hovered() {
-                        ui.painter().rect_filled(
-                            file_r,
-                            CornerRadius::same(theme().r_chip),
-                            if !is_diff { theme().sel_side } else { theme().hover_side },
-                        );
-                    }
-                    if is_diff || dresp.hovered() {
-                        ui.painter().rect_filled(
-                            diff_r,
-                            CornerRadius::same(theme().r_chip),
-                            if is_diff { theme().sel_side } else { theme().hover_side },
-                        );
-                    }
+                    paint_segmented_pill(ui.painter(), file_r, !is_diff, fresp.hovered() || fresp.has_focus());
+                    paint_segmented_pill(ui.painter(), diff_r, is_diff, dresp.hovered() || dresp.has_focus());
                     ui.painter().text(
                         file_r.center(),
                         Align2::CENTER_CENTER,
@@ -799,7 +780,7 @@ impl FolkApp {
                         if rresp.hovered() || rresp.has_focus() {
                             theme().hover_side
                         } else {
-                            theme().raised
+                            theme().surface_ctrl
                         },
                         Stroke::new(
                             1.0,
@@ -815,7 +796,7 @@ impl FolkApp {
                         rr.center(),
                         Align2::CENTER_CENTER,
                         "Revert",
-                        f(T_CAPTION),
+                        fm(T_CAPTION),
                         if rresp.hovered() { theme().red } else { theme().soft },
                     );
                     if rresp.clicked() {
@@ -1016,6 +997,7 @@ impl FolkApp {
                                             )
                                             .font(f(T_SMALL))
                                             .text_color(theme().ink)
+                                            .align(Align2::LEFT_CENTER)
                                             .desired_width(240.0)
                                             .frame(
                                                 Frame::new()
@@ -1066,7 +1048,7 @@ impl FolkApp {
                                     }
                                     let sbtn = |ui: &mut egui::Ui, icon: Ico, tip: &str| -> bool {
                                         let (r, rresp) =
-                                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                                         let active = rresp.hovered() || rresp.has_focus();
                                         if active {
                                             ui.painter().rect_filled(
@@ -1078,7 +1060,7 @@ impl FolkApp {
                                         stroke_icon(
                                             ui.painter(),
                                             r.center(),
-                                            14.0,
+                                            16.0,
                                             icon,
                                             if active { theme().ink } else { theme().muted },
                                         );
