@@ -170,11 +170,18 @@ mod tests {
         append_run_metric_to(
             &path,
             &RunMetric {
+                session_id: "sess-123".into(),
+                project: "/tmp/proj".into(),
+                outcome: "ok".into(),
                 model: "Qwen4-35B-A3B".into(),
                 effort: "low".into(),
                 loop_mode: "auto".into(),
                 turns: 3,
                 edits: 1,
+                edit_fails: 2,
+                bash_calls: 4,
+                bash_blocked: 1,
+                json_repairs: 3,
                 oracle_calls: 0,
                 prompt_tokens: 1200,
                 completion_tokens: 340,
@@ -187,9 +194,16 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         let line = raw.trim();
         let v = crate::json::parse(line).unwrap();
+        assert_eq!(v.get_str("session_id"), Some("sess-123"));
+        assert_eq!(v.get_str("project"), Some("/tmp/proj"));
+        assert_eq!(v.get_str("outcome"), Some("ok"));
         assert_eq!(v.get_str("model"), Some("Qwen4-35B-A3B"));
         assert_eq!(v.get_num("turns"), Some(3.0));
         assert_eq!(v.get_num("edits"), Some(1.0));
+        assert_eq!(v.get_num("edit_fails"), Some(2.0));
+        assert_eq!(v.get_num("bash_calls"), Some(4.0));
+        assert_eq!(v.get_num("bash_blocked"), Some(1.0));
+        assert_eq!(v.get_num("json_repairs"), Some(3.0));
         assert_eq!(v.get_num("kv_hit_pct"), Some(92.0));
         assert_eq!(v.get("ok"), Some(&Value::Bool(true)));
         let _ = std::fs::remove_file(&path);
@@ -198,11 +212,18 @@ mod tests {
 
 #[derive(Clone, Debug)]
 pub struct RunMetric {
+    pub session_id: String,
+    pub project: String,
+    pub outcome: String,
     pub model: String,
     pub effort: String,
     pub loop_mode: String,
     pub turns: usize,
     pub edits: usize,
+    pub edit_fails: usize,
+    pub bash_calls: usize,
+    pub bash_blocked: usize,
+    pub json_repairs: usize,
     pub oracle_calls: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -222,11 +243,16 @@ pub fn append_run_metric_to(path: &Path, m: &RunMetric) {
         .as_secs();
     let mut fields = vec![
         ("ts".into(), Value::num(ts as f64)),
+        ("outcome".into(), Value::str(m.outcome.clone())),
         ("model".into(), Value::str(m.model.clone())),
         ("effort".into(), Value::str(m.effort.clone())),
         ("loop_mode".into(), Value::str(m.loop_mode.clone())),
         ("turns".into(), Value::num(m.turns as f64)),
         ("edits".into(), Value::num(m.edits as f64)),
+        ("edit_fails".into(), Value::num(m.edit_fails as f64)),
+        ("bash_calls".into(), Value::num(m.bash_calls as f64)),
+        ("bash_blocked".into(), Value::num(m.bash_blocked as f64)),
+        ("json_repairs".into(), Value::num(m.json_repairs as f64)),
         ("oracle_calls".into(), Value::num(m.oracle_calls as f64)),
         ("prompt_tokens".into(), Value::num(m.prompt_tokens as f64)),
         ("completion_tokens".into(), Value::num(m.completion_tokens as f64)),
@@ -234,6 +260,12 @@ pub fn append_run_metric_to(path: &Path, m: &RunMetric) {
         ("decode_tps".into(), Value::num((m.decode_tps * 10.0).round() / 10.0)),
         ("ok".into(), Value::Bool(m.ok)),
     ];
+    if !m.session_id.is_empty() {
+        fields.push(("session_id".into(), Value::str(m.session_id.clone())));
+    }
+    if !m.project.is_empty() {
+        fields.push(("project".into(), Value::str(m.project.clone())));
+    }
     if let Some(kv) = m.kv_hit_pct {
         fields.push(("kv_hit_pct".into(), Value::num(kv as f64)));
     }

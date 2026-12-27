@@ -1076,20 +1076,25 @@ mod tests {
 
     #[test]
     fn parse_tool_args_lenient_repairs_fences_prose_and_trailing_commas() {
-        assert_eq!(
-            parse_tool_args_lenient(r#"{"command":"ls"}"#).unwrap().get_str("command"),
-            Some("ls")
-        );
-        assert_eq!(
-            parse_tool_args_lenient("```json\n{\"command\":\"pwd\",}\n```")
-                .unwrap()
-                .get_str("command"),
-            Some("pwd")
-        );
+        let (empty, repaired) = parse_tool_args_lenient_tracked("").unwrap();
+        assert!(!repaired);
+        assert!(matches!(empty, Value::Obj(ref o) if o.is_empty()));
+
+        let (strict, repaired) = parse_tool_args_lenient_tracked(r#"{"command":"ls"}"#).unwrap();
+        assert!(!repaired);
+        assert_eq!(strict.get_str("command"), Some("ls"));
+
+        let (fenced, repaired) =
+            parse_tool_args_lenient_tracked("```json\n{\"command\":\"pwd\",}\n```").unwrap();
+        assert!(repaired);
+        assert_eq!(fenced.get_str("command"), Some("pwd"));
+
         let with_prose = "Sure, calling tool:\n{\"arr\":[1,2,],\"s\":\"a,}\",}\n";
-        let v = parse_tool_args_lenient(with_prose).unwrap();
+        let (v, repaired) = parse_tool_args_lenient_tracked(with_prose).unwrap();
+        assert!(repaired);
         assert_eq!(v.get_str("s"), Some("a,}"));
         assert_eq!(v.get("arr").and_then(|a| a.as_arr()).map(|a| a.len()), Some(2));
+        assert!(parse_tool_args_lenient_tracked("{\"unterminated").is_err());
         assert!(parse_tool_args_lenient("{\"unterminated").is_err());
     }
 }
@@ -1098,11 +1103,16 @@ mod tests {
 /// (markdown code fences, wrapper prose around `{...}`, and trailing commas
 /// before `}` / `]` outside string literals).
 pub fn parse_tool_args_lenient(raw: &str) -> Result<Value, String> {
+    parse_tool_args_lenient_tracked(raw).map(|(v, _)| v)
+}
+
+/// Same as `parse_tool_args_lenient`, also returning `true` when repair was applied.
+pub fn parse_tool_args_lenient_tracked(raw: &str) -> Result<(Value, bool), String> {
     if raw.trim().is_empty() {
-        return Ok(Value::obj(vec![]));
+        return Ok((Value::obj(vec![]), false));
     }
     let strict_err = match crate::json::parse(raw) {
-        Ok(v) => return Ok(v),
+        Ok(v) => return Ok((v, false)),
         Err(e) => e,
     };
     let mut s = raw.trim();
@@ -1117,7 +1127,9 @@ pub fn parse_tool_args_lenient(raw: &str) -> Result<Value, String> {
     }
     let candidate = extract_balanced_object(s).unwrap_or(s);
     let cleaned = strip_trailing_commas(candidate);
-    crate::json::parse(&cleaned).map_err(|_| strict_err)
+    crate::json::parse(&cleaned)
+        .map(|v| (v, true))
+        .map_err(|_| strict_err)
 }
 
 fn extract_balanced_object(s: &str) -> Option<&str> {

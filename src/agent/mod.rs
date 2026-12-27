@@ -56,8 +56,8 @@ pub use session::{
 };
 pub use tools::{
     context_breakdown, handle_widget_tool, handle_widget_tool_for_project, load_custom_widgets,
-    parse_tool_args_lenient, save_custom_widgets, widget_slug, widgets_for_project, widgets_path,
-    ContextBreakdown,
+    parse_tool_args_lenient, parse_tool_args_lenient_tracked, save_custom_widgets, widget_slug,
+    widgets_for_project, widgets_path, ContextBreakdown,
 };
 pub use transcript::compact_messages;
 
@@ -730,12 +730,75 @@ pub fn run_agent_with_hooks(
     let mut pending_edit_note: Option<String> = None;
     let mut oracle_calls = 0usize;
     let mut edits_count = 0usize;
+    let mut edit_fails = 0usize;
+    let mut bash_calls = 0usize;
+    let mut bash_blocked = 0usize;
+    let mut json_repairs = 0usize;
+    let mut last_kv_hit_pct: Option<usize> = None;
+    let mut last_decode_tps: f64 = 0.0;
     let mut recent_calls: Vec<(String, String, bool)> = Vec::new();
     let mut prev_turn_readonly = false;
     let mut prev_turn_had_error = false;
+    let emit_metric = |outcome: &str,
+                       turns: usize,
+                       total_in: usize,
+                       total_out: usize,
+                       edits: usize,
+                       edit_fails: usize,
+                       bash_calls: usize,
+                       bash_blocked: usize,
+                       json_repairs: usize,
+                       oracle_calls: usize,
+                       kv_hit_pct: Option<usize>,
+                       decode_tps: f64| {
+        if cfg.depth == 0 {
+            let session_id = cfg
+                .session_dir
+                .as_ref()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            append_run_metric(&RunMetric {
+                session_id,
+                project: cfg.workdir.to_string_lossy().to_string(),
+                outcome: outcome.to_string(),
+                model: cfg.model.clone(),
+                effort: cfg.reasoning_effort.clone(),
+                loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
+                turns,
+                edits,
+                edit_fails,
+                bash_calls,
+                bash_blocked,
+                json_repairs,
+                oracle_calls,
+                prompt_tokens: total_in,
+                completion_tokens: total_out,
+                elapsed_secs: started.elapsed().as_secs(),
+                kv_hit_pct,
+                decode_tps,
+                ok: outcome == "ok",
+            });
+        }
+    };
 
     for turn in 1..=cfg.max_turns {
         if stopped(&cancel) {
+            emit_metric(
+                "cancelled",
+                turn.saturating_sub(1),
+                total_in,
+                total_out,
+                edits_count,
+                edit_fails,
+                bash_calls,
+                bash_blocked,
+                json_repairs,
+                oracle_calls,
+                last_kv_hit_pct,
+                last_decode_tps,
+            );
             let _ = write_transcript(cfg, &messages);
             return Ok(());
         }
@@ -791,6 +854,20 @@ pub fn run_agent_with_hooks(
                         on_event(&AgentEvent::Compaction { ok: true, detail });
                     }
                     Err(e) if e == CANCELLED_ERR => {
+                        emit_metric(
+                            "cancelled",
+                            turn.saturating_sub(1),
+                            total_in,
+                            total_out,
+                            edits_count,
+                            edit_fails,
+                            bash_calls,
+                            bash_blocked,
+                            json_repairs,
+                            oracle_calls,
+                            last_kv_hit_pct,
+                            last_decode_tps,
+                        );
                         let _ = write_transcript(cfg, &messages);
                         return Ok(());
                     }
@@ -840,10 +917,38 @@ pub fn run_agent_with_hooks(
         ) {
             Ok(r) => r,
             Err(e) if e == CANCELLED_ERR => {
+                emit_metric(
+                    "cancelled",
+                    turn,
+                    total_in,
+                    total_out,
+                    edits_count,
+                    edit_fails,
+                    bash_calls,
+                    bash_blocked,
+                    json_repairs,
+                    oracle_calls,
+                    last_kv_hit_pct,
+                    last_decode_tps,
+                );
                 let _ = write_transcript(cfg, &messages);
                 return Ok(());
             }
             Err(e) => {
+                emit_metric(
+                    "error",
+                    turn,
+                    total_in,
+                    total_out,
+                    edits_count,
+                    edit_fails,
+                    bash_calls,
+                    bash_blocked,
+                    json_repairs,
+                    oracle_calls,
+                    last_kv_hit_pct,
+                    last_decode_tps,
+                );
                 let _ = write_transcript(cfg, &messages);
                 on_event(&AgentEvent::Error { message: e.clone() });
                 return Err(e);
@@ -851,6 +956,12 @@ pub fn run_agent_with_hooks(
         };
         total_in += res.prompt_tokens;
         total_out += res.completion_tokens;
+        if let Some(r) = res.timings.cache_hit_ratio() {
+            last_kv_hit_pct = Some((r * 100.0).round() as usize);
+        }
+        if res.timings.predicted_per_second > 0.0 {
+            last_decode_tps = res.timings.predicted_per_second;
+        }
         if res.prompt_tokens > 0 {
             last_prompt_tokens = res.prompt_tokens;
             msgs_at_last_usage = sent_len;
@@ -934,22 +1045,26 @@ pub fn run_agent_with_hooks(
                                 elapsed_secs: started.elapsed().as_secs(),
                                 timings: r2.timings.clone(),
                             });
-                            if cfg.depth == 0 {
-                                append_run_metric(&RunMetric {
-                                    model: cfg.model.clone(),
-                                    effort: cfg.reasoning_effort.clone(),
-                                    loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
-                                    turns: turn,
-                                    edits: edits_count,
-                                    oracle_calls,
-                                    prompt_tokens: total_in,
-                                    completion_tokens: total_out,
-                                    elapsed_secs: started.elapsed().as_secs(),
-                                    kv_hit_pct: r2.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
-                                    decode_tps: r2.timings.predicted_per_second,
-                                    ok: true,
-                                });
+                            if let Some(r) = r2.timings.cache_hit_ratio() {
+                                last_kv_hit_pct = Some((r * 100.0).round() as usize);
                             }
+                            if r2.timings.predicted_per_second > 0.0 {
+                                last_decode_tps = r2.timings.predicted_per_second;
+                            }
+                            emit_metric(
+                                "ok",
+                                turn,
+                                total_in,
+                                total_out,
+                                edits_count,
+                                edit_fails,
+                                bash_calls,
+                                bash_blocked,
+                                json_repairs,
+                                oracle_calls,
+                                last_kv_hit_pct,
+                                last_decode_tps,
+                            );
                             on_event(&AgentEvent::Final { text: recovered });
                             let _ = write_transcript(cfg, &messages);
                             return Ok(());
@@ -965,22 +1080,20 @@ pub fn run_agent_with_hooks(
                 } else {
                     "model returned an empty reply".to_string()
                 };
-                if cfg.depth == 0 {
-                    append_run_metric(&RunMetric {
-                        model: cfg.model.clone(),
-                        effort: cfg.reasoning_effort.clone(),
-                        loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
-                        turns: turn,
-                        edits: edits_count,
-                        oracle_calls,
-                        prompt_tokens: total_in,
-                        completion_tokens: total_out,
-                        elapsed_secs: started.elapsed().as_secs(),
-                        kv_hit_pct: res.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
-                        decode_tps: res.timings.predicted_per_second,
-                        ok: false,
-                    });
-                }
+                emit_metric(
+                    "error",
+                    turn,
+                    total_in,
+                    total_out,
+                    edits_count,
+                    edit_fails,
+                    bash_calls,
+                    bash_blocked,
+                    json_repairs,
+                    oracle_calls,
+                    last_kv_hit_pct,
+                    last_decode_tps,
+                );
                 on_event(&AgentEvent::Error {
                     message: msg.clone(),
                 });
@@ -1001,22 +1114,20 @@ pub fn run_agent_with_hooks(
                 elapsed_secs: started.elapsed().as_secs(),
                 timings: res.timings.clone(),
             });
-            if cfg.depth == 0 {
-                append_run_metric(&RunMetric {
-                    model: cfg.model.clone(),
-                    effort: cfg.reasoning_effort.clone(),
-                    loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
-                    turns: turn,
-                    edits: edits_count,
-                    oracle_calls,
-                    prompt_tokens: total_in,
-                    completion_tokens: total_out,
-                    elapsed_secs: started.elapsed().as_secs(),
-                    kv_hit_pct: res.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
-                    decode_tps: res.timings.predicted_per_second,
-                    ok: true,
-                });
-            }
+            emit_metric(
+                "ok",
+                turn,
+                total_in,
+                total_out,
+                edits_count,
+                edit_fails,
+                bash_calls,
+                bash_blocked,
+                json_repairs,
+                oracle_calls,
+                last_kv_hit_pct,
+                last_decode_tps,
+            );
             on_event(&AgentEvent::Final { text: final_text });
             let _ = write_transcript(cfg, &messages);
             return Ok(());
@@ -1046,8 +1157,13 @@ pub fn run_agent_with_hooks(
             let func = call.get("function");
             let name = func.and_then(|f| f.get_str("name")).unwrap_or("");
             let args_raw = func.and_then(|f| f.get_str("arguments")).unwrap_or("");
-            let args = match parse_tool_args_lenient(args_raw) {
-                Ok(v) => v,
+            let args = match parse_tool_args_lenient_tracked(args_raw) {
+                Ok((v, repaired)) => {
+                    if repaired {
+                        json_repairs += 1;
+                    }
+                    v
+                }
                 Err(e) => {
                         let snippet = one_line(args_raw, 160);
                         let msg = format!(
@@ -1091,6 +1207,7 @@ pub fn run_agent_with_hooks(
                         (diff, false)
                     }
                     Err(err) => {
+                        edit_fails += 1;
                         turn_had_error = true;
                         (err, true)
                     }
@@ -1606,6 +1723,7 @@ pub fn run_agent_with_hooks(
                         None => false,
                     };
                     if !approved {
+                        bash_blocked += 1;
                         let msg = if confirm_bash.is_none() {
                             format!(
                                 "error: blocked destructive bash command ({reason}). Re-run with --allow-destructive if intended."
@@ -1636,6 +1754,7 @@ pub fn run_agent_with_hooks(
                 }
             }
             did_bash = true;
+            bash_calls += 1;
             on_event(&AgentEvent::ToolCall {
                 n: turn,
                 name: name.to_string(),
@@ -1826,6 +1945,20 @@ pub fn run_agent_with_hooks(
         });
     }
     let msg = format!("max turns ({}) exceeded", cfg.max_turns);
+    emit_metric(
+        "max_turns",
+        cfg.max_turns,
+        total_in,
+        total_out,
+        edits_count,
+        edit_fails,
+        bash_calls,
+        bash_blocked,
+        json_repairs,
+        oracle_calls,
+        last_kv_hit_pct,
+        last_decode_tps,
+    );
     let _ = write_transcript(cfg, &messages);
     on_event(&AgentEvent::Error {
         message: msg.clone(),
