@@ -262,4 +262,186 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn custom_commands_load_override_and_expand() {
+        let base = std::env::temp_dir().join(format!(
+            "folk-cmds-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let global = base.join("global");
+        let project = base.join("proj/.folk/commands");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            global.join("review.md"),
+            "description: Global review checklist\nCheck all diffs carefully.",
+        )
+        .unwrap();
+        fs::write(
+            global.join("notes.md"),
+            "# Quick notes\nSummarize $ARGUMENTS briefly.",
+        )
+        .unwrap();
+        fs::write(
+            project.join("review.md"),
+            "description: Project-specific review\nRun cargo checks and inspect $ARGUMENTS.",
+        )
+        .unwrap();
+
+        let cmds = load_custom_commands_from(&global, &project);
+        assert_eq!(cmds.len(), 2);
+        let review = cmds.iter().find(|c| c.name == "/review").unwrap();
+        assert_eq!(review.scope, "project");
+        assert_eq!(review.description, "Project-specific review");
+        assert_eq!(
+            expand_custom_command(review, "src/main.rs"),
+            "Run cargo checks and inspect src/main.rs."
+        );
+        let notes = cmds.iter().find(|c| c.name == "/notes").unwrap();
+        assert_eq!(notes.scope, "global");
+        assert_eq!(notes.description, "Quick notes");
+        let plain = CustomCommand {
+            name: "/plain".into(),
+            description: String::new(),
+            body: "Inspect repo.".into(),
+            scope: "project",
+        };
+        assert_eq!(
+            expand_custom_command(&plain, "focus on tests"),
+            "Inspect repo.\n\nfocus on tests"
+        );
+        assert_eq!(expand_custom_command(&plain, ""), "Inspect repo.");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCommand {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub scope: &'static str,
+}
+
+fn parse_command_markdown(stem: &str, raw: &str, scope: &'static str) -> Option<CustomCommand> {
+    let slug: String = stem
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        return None;
+    }
+    let mut lines = raw.lines().peekable();
+    let mut description = String::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    if let Some(&first) = lines.peek() {
+        let trimmed = first.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("description:")
+            .or_else(|| trimmed.strip_prefix("Description:"))
+        {
+            description = rest.trim().to_string();
+            lines.next();
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            description = rest.trim().to_string();
+            lines.next();
+        }
+    }
+    for line in lines {
+        body_lines.push(line);
+    }
+    let body = body_lines.join("\n").trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+    if description.is_empty() {
+        let first_body = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        description = if first_body.chars().count() > 64 {
+            let cut: String = first_body.chars().take(63).collect();
+            format!("{cut}…")
+        } else {
+            first_body.trim().to_string()
+        };
+    }
+    Some(CustomCommand {
+        name: format!("/{slug}"),
+        description,
+        body,
+        scope,
+    })
+}
+
+fn load_commands_dir(dir: &Path, scope: &'static str, out: &mut Vec<CustomCommand>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(cmd) = parse_command_markdown(stem, &raw, scope) {
+            if let Some(existing) = out.iter_mut().find(|c| c.name == cmd.name) {
+                *existing = cmd;
+            } else {
+                out.push(cmd);
+            }
+        }
+    }
+}
+
+use std::path::PathBuf;
+
+pub fn load_custom_commands_from(global_dir: &Path, project_dir: &Path) -> Vec<CustomCommand> {
+    let mut out = Vec::new();
+    load_commands_dir(global_dir, "global", &mut out);
+    load_commands_dir(project_dir, "project", &mut out);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn load_custom_commands(workdir: &Path) -> Vec<CustomCommand> {
+    let global_dir = crate::agent::folk_home_dir().join("commands");
+    let project_dir = workdir.join(".folk").join("commands");
+    load_custom_commands_from(&global_dir, &project_dir)
+}
+
+pub fn expand_custom_command(cmd: &CustomCommand, args: &str) -> String {
+    let trimmed = args.trim();
+    if cmd.body.contains("$ARGUMENTS") {
+        cmd.body.replace("$ARGUMENTS", trimmed)
+    } else if trimmed.is_empty() {
+        cmd.body.clone()
+    } else {
+        format!("{}\n\n{trimmed}", cmd.body)
+    }
 }

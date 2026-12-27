@@ -1,6 +1,7 @@
 mod attachments;
 mod bash;
 mod chat;
+mod edit;
 mod loops;
 mod models;
 mod oracle;
@@ -17,16 +18,18 @@ pub use attachments::{
     expand_file_mentions, extract_display_parts, message_display_line, png_dimensions,
     prepare_file_attachment, save_image_bytes, Attachment, AttachmentKind,
 };
-pub use bash::{run_bash_streaming, run_bash_with_code};
+pub use bash::{detect_destructive_bash, run_bash_streaming, run_bash_with_code, DestructiveCommand};
 pub use chat::{is_local_url, TurnTimings};
+pub use edit::{apply_edit_file, edit_file_tool_def};
 pub use loops::{
     command_exists, detect_project_check_label, detect_verify_cmd, detect_verify_spec,
     detect_verify_specs, effective_verify_summary, format_check_labels, run_agent_with_loop,
     LoopConfig, LoopMode, VerifySpec,
 };
 pub use project::{
-    apply_project_config, load_project_config, normalize_reasoning_effort,
-    parse_verify_cmd_value, short_verify_label, ProjectConfig, PROJECT_CONFIG_FILE,
+    apply_project_config, expand_custom_command, load_custom_commands, load_custom_commands_from,
+    load_project_config, normalize_reasoning_effort, parse_verify_cmd_value, short_verify_label,
+    CustomCommand, ProjectConfig, PROJECT_CONFIG_FILE,
 };
 pub use models::{
     basalt_control, detect_model, fetch_health_timeout, fetch_models, fetch_models_timeout,
@@ -47,10 +50,14 @@ pub use prompt::{
     COMPACTION_BRIDGE_ACK,
 };
 pub use repomap::build_repo_map;
-pub use session::{env_var, folk_home_dir, legacy_minag_dir, new_session_dir, resolve_window};
+pub use session::{
+    append_run_metric, append_run_metric_to, env_var, folk_home_dir, legacy_minag_dir,
+    new_session_dir, resolve_window, RunMetric,
+};
 pub use tools::{
     context_breakdown, handle_widget_tool, handle_widget_tool_for_project, load_custom_widgets,
-    save_custom_widgets, widget_slug, widgets_for_project, widgets_path, ContextBreakdown,
+    parse_tool_args_lenient, save_custom_widgets, widget_slug, widgets_for_project, widgets_path,
+    ContextBreakdown,
 };
 pub use transcript::compact_messages;
 
@@ -112,6 +119,8 @@ pub struct Config {
     pub oracle: OracleConfig,
     /// Optional iterative loop mode (`Off | Auto | Refine | Deep | Verify | Race`).
     pub loop_cfg: LoopConfig,
+    /// When true, bypasses the narrow destructive-bash confirmation gate.
+    pub allow_destructive: bool,
     /// delegate-tool nesting depth; subagents stop delegating at 1
     pub depth: usize,
 }
@@ -138,6 +147,7 @@ impl Default for Config {
             slot_id: -1,
             oracle: OracleConfig::default(),
             loop_cfg: LoopConfig::default(),
+            allow_destructive: false,
             depth: 0,
         }
     }
@@ -254,6 +264,7 @@ pub struct AgentHooks {
     pub cancel: Option<Arc<AtomicBool>>,
     pub steer_rx: Option<Receiver<String>>,
     pub confirm_oracle: Option<Arc<dyn Fn(OracleRequest) -> bool + Send + Sync>>,
+    pub confirm_bash: Option<Arc<dyn Fn(DestructiveCommand) -> bool + Send + Sync>>,
     pub ask_user: Option<Arc<dyn Fn(UserQuestionRequest) -> Result<String, String> + Send + Sync>>,
 }
 
@@ -690,6 +701,7 @@ pub fn run_agent_with_hooks(
     let cancel = hooks.cancel;
     let steer_rx = hooks.steer_rx;
     let confirm_oracle = hooks.confirm_oracle;
+    let confirm_bash = hooks.confirm_bash;
     let ask_user = hooks.ask_user;
     let include_oracle = cfg.depth == 0 && cfg.oracle.is_enabled();
     let include_ask_user = cfg.depth == 0 && ask_user.is_some();
@@ -717,6 +729,7 @@ pub fn run_agent_with_hooks(
     let mut last_written_sig: Option<(u64, usize)> = None;
     let mut pending_edit_note: Option<String> = None;
     let mut oracle_calls = 0usize;
+    let mut edits_count = 0usize;
     let mut recent_calls: Vec<(String, String, bool)> = Vec::new();
     let mut prev_turn_readonly = false;
     let mut prev_turn_had_error = false;
@@ -919,8 +932,24 @@ pub fn run_agent_with_hooks(
                                 prompt_tokens: total_in,
                                 completion_tokens: total_out,
                                 elapsed_secs: started.elapsed().as_secs(),
-                                timings: r2.timings,
+                                timings: r2.timings.clone(),
                             });
+                            if cfg.depth == 0 {
+                                append_run_metric(&RunMetric {
+                                    model: cfg.model.clone(),
+                                    effort: cfg.reasoning_effort.clone(),
+                                    loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
+                                    turns: turn,
+                                    edits: edits_count,
+                                    oracle_calls,
+                                    prompt_tokens: total_in,
+                                    completion_tokens: total_out,
+                                    elapsed_secs: started.elapsed().as_secs(),
+                                    kv_hit_pct: r2.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
+                                    decode_tps: r2.timings.predicted_per_second,
+                                    ok: true,
+                                });
+                            }
                             on_event(&AgentEvent::Final { text: recovered });
                             let _ = write_transcript(cfg, &messages);
                             return Ok(());
@@ -936,6 +965,22 @@ pub fn run_agent_with_hooks(
                 } else {
                     "model returned an empty reply".to_string()
                 };
+                if cfg.depth == 0 {
+                    append_run_metric(&RunMetric {
+                        model: cfg.model.clone(),
+                        effort: cfg.reasoning_effort.clone(),
+                        loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
+                        turns: turn,
+                        edits: edits_count,
+                        oracle_calls,
+                        prompt_tokens: total_in,
+                        completion_tokens: total_out,
+                        elapsed_secs: started.elapsed().as_secs(),
+                        kv_hit_pct: res.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
+                        decode_tps: res.timings.predicted_per_second,
+                        ok: false,
+                    });
+                }
                 on_event(&AgentEvent::Error {
                     message: msg.clone(),
                 });
@@ -954,8 +999,24 @@ pub fn run_agent_with_hooks(
                 prompt_tokens: total_in,
                 completion_tokens: total_out,
                 elapsed_secs: started.elapsed().as_secs(),
-                timings: res.timings,
+                timings: res.timings.clone(),
             });
+            if cfg.depth == 0 {
+                append_run_metric(&RunMetric {
+                    model: cfg.model.clone(),
+                    effort: cfg.reasoning_effort.clone(),
+                    loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
+                    turns: turn,
+                    edits: edits_count,
+                    oracle_calls,
+                    prompt_tokens: total_in,
+                    completion_tokens: total_out,
+                    elapsed_secs: started.elapsed().as_secs(),
+                    kv_hit_pct: res.timings.cache_hit_ratio().map(|r| (r * 100.0).round() as usize),
+                    decode_tps: res.timings.predicted_per_second,
+                    ok: true,
+                });
+            }
             on_event(&AgentEvent::Final { text: final_text });
             let _ = write_transcript(cfg, &messages);
             return Ok(());
@@ -985,12 +1046,9 @@ pub fn run_agent_with_hooks(
             let func = call.get("function");
             let name = func.and_then(|f| f.get_str("name")).unwrap_or("");
             let args_raw = func.and_then(|f| f.get_str("arguments")).unwrap_or("");
-            let args = if args_raw.trim().is_empty() {
-                Value::obj(vec![])
-            } else {
-                match crate::json::parse(args_raw) {
-                    Ok(v) => v,
-                    Err(e) => {
+            let args = match parse_tool_args_lenient(args_raw) {
+                Ok(v) => v,
+                Err(e) => {
                         let snippet = one_line(args_raw, 160);
                         let msg = format!(
                             "error: invalid JSON arguments for '{name}': {e} (received: {snippet}). Fix JSON escaping and retry."
@@ -1013,9 +1071,43 @@ pub fn run_agent_with_hooks(
                         recent_calls.push((name.to_string(), snippet, true));
                         continue;
                     }
-                }
             };
             let norm_sig = args.to_json();
+
+            if name == "edit_file" {
+                let path_arg = args.get_str("path").unwrap_or("");
+                let old_arg = args.get_str("old_str").unwrap_or("");
+                let new_arg = args.get_str("new_str").unwrap_or("");
+                let replace_all = matches!(args.get("replace_all"), Some(Value::Bool(true)));
+                turn_all_readonly = false;
+                on_event(&AgentEvent::ToolCall {
+                    n: turn,
+                    name: "edit_file".into(),
+                    command: format!("edit_file {}", path_arg.trim()),
+                });
+                let (out, failed) = match apply_edit_file(&cfg.workdir, path_arg, old_arg, new_arg, replace_all) {
+                    Ok(diff) => {
+                        edits_count += 1;
+                        (diff, false)
+                    }
+                    Err(err) => {
+                        turn_had_error = true;
+                        (err, true)
+                    }
+                };
+                on_event(&AgentEvent::ToolResult {
+                    n: turn,
+                    output: out.clone(),
+                });
+                messages.push(Value::obj(vec![
+                    ("role".into(), Value::str("tool")),
+                    ("tool_call_id".into(), Value::str(id)),
+                    ("content".into(), Value::str(out)),
+                ]));
+                recent_calls.push((name.to_string(), norm_sig, failed));
+                last_tool_msg_idx = Some(messages.len() - 1);
+                continue;
+            }
 
             if name == "repo_map" {
                 let path_f = args.get_str("path");
@@ -1502,6 +1594,46 @@ pub fn run_agent_with_hooks(
                 recent_calls.push((name.to_string(), norm_sig, true));
                 last_tool_msg_idx = Some(messages.len() - 1);
                 continue;
+            }
+            if !cfg.allow_destructive {
+                if let Some(reason) = detect_destructive_bash(&command, &cfg.workdir) {
+                    let req = DestructiveCommand {
+                        command: command.clone(),
+                        reason: reason.clone(),
+                    };
+                    let approved = match confirm_bash.as_ref() {
+                        Some(cb) => cb(req),
+                        None => false,
+                    };
+                    if !approved {
+                        let msg = if confirm_bash.is_none() {
+                            format!(
+                                "error: blocked destructive bash command ({reason}). Re-run with --allow-destructive if intended."
+                            )
+                        } else {
+                            format!("command declined by user ({reason}).")
+                        };
+                        on_event(&AgentEvent::ToolCall {
+                            n: turn,
+                            name: name.to_string(),
+                            command: command.clone(),
+                        });
+                        on_event(&AgentEvent::ToolResult {
+                            n: turn,
+                            output: msg.clone(),
+                        });
+                        messages.push(Value::obj(vec![
+                            ("role".into(), Value::str("tool")),
+                            ("tool_call_id".into(), Value::str(id)),
+                            ("content".into(), Value::str(msg)),
+                        ]));
+                        turn_all_readonly = false;
+                        turn_had_error = true;
+                        recent_calls.push((name.to_string(), norm_sig, true));
+                        last_tool_msg_idx = Some(messages.len() - 1);
+                        continue;
+                    }
+                }
             }
             did_bash = true;
             on_event(&AgentEvent::ToolCall {
@@ -2345,5 +2477,86 @@ mod tests {
         assert!(!is_readonly_inspection_cmd("sed -i 's/a/b/' src/lib.rs"));
         assert!(!is_readonly_inspection_cmd("echo x > a.txt"));
         assert!(!is_readonly_inspection_cmd("cargo test"));
+    }
+
+    #[test]
+    fn destructive_bash_gate_blocks_when_declined_and_runs_when_approved() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-bash-gate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cmd = "git push --dry-run origin main";
+        let run_case = |approve: bool| -> (String, usize) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                for step in 0..2 {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let _ = read_http_body(&mut s);
+                    let body = if step == 0 {
+                        format!(
+                            r#"{{"choices":[{{"message":{{"role":"assistant","content":"","tool_calls":[{{"id":"b1","type":"function","function":{{"name":"bash","arguments":"{{\"command\":\"{cmd}\"}}"}}}}]}},"finish_reason":"tool_calls"}}]}}"#
+                        )
+                    } else {
+                        r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            let cfg = Config {
+                base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                workdir: dir.clone(),
+                context_window: 32768,
+                stream: false,
+                ..Config::default()
+            };
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let asked_c = asked.clone();
+            let seen_out = Arc::new(Mutex::new(String::new()));
+            let se_c = seen_out.clone();
+            run_agent_with_hooks(
+                &cfg,
+                initial_messages("t.json", "test".into()),
+                &|ev| {
+                    if let AgentEvent::ToolResult { output, .. } = ev {
+                        *se_c.lock().unwrap() = output.clone();
+                    }
+                },
+                AgentHooks {
+                    confirm_bash: Some(Arc::new(move |req| {
+                        asked_c.fetch_add(1, Ordering::Relaxed);
+                        assert!(req.reason.contains("git push"));
+                        approve
+                    })),
+                    ..AgentHooks::default()
+                },
+            )
+            .unwrap();
+            srv.join().unwrap();
+            let out = seen_out.lock().unwrap().clone();
+            (out, asked.load(Ordering::Relaxed))
+        };
+
+        let (out_decline, count_decline) = run_case(false);
+        assert!(out_decline.contains("command declined by user"), "got: {out_decline}");
+        assert_eq!(count_decline, 1);
+
+        let (out_allow, count_allow) = run_case(true);
+        assert!(!out_allow.contains("command declined by user"), "got: {out_allow}");
+        assert!(out_allow.contains("not a git repository") || out_allow.contains("exit code:"), "got: {out_allow}");
+        assert_eq!(count_allow, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -775,7 +775,10 @@ impl FolkApp {
             for (dir, _, _) in members {
                 if let Some(run) = self.runs.get(dir) {
                     any_run = true;
-                    if run.pending_question.is_some() || run.pending_oracle.is_some() {
+                    if run.pending_question.is_some()
+                        || run.pending_oracle.is_some()
+                        || run.pending_bash.is_some()
+                    {
                         any_input = true;
                     }
                 } else if current_session != Some(dir.as_path())
@@ -994,7 +997,11 @@ impl FolkApp {
         let needs_input = self
             .runs
             .get(dir)
-            .map(|r| r.pending_question.is_some() || r.pending_oracle.is_some())
+            .map(|r| {
+                r.pending_question.is_some()
+                    || r.pending_oracle.is_some()
+                    || r.pending_bash.is_some()
+            })
             .unwrap_or(false);
         let is_unread = !is_running && !is_current && self.unread_sessions.contains(dir);
         let dot_col = if needs_input {

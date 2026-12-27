@@ -1,4 +1,5 @@
 use crate::agent::attachments::{base64_encode, content_text_only};
+use crate::agent::edit::edit_file_tool_def;
 use crate::agent::tools::{
     ask_oracle_tool_def, ask_user_tool_def, bash_tool_def, context_prune_tool_def,
     delegate_tool_def, plan_tool_def, repo_map_tool_def, widget_tool_def,
@@ -277,6 +278,7 @@ pub(crate) fn active_tool_defs(
     } else {
         let mut defs = vec![
             bash_tool_def(),
+            edit_file_tool_def(),
             repo_map_tool_def(),
             plan_tool_def(),
             delegate_tool_def(),
@@ -799,7 +801,15 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["bash", "repo_map", "plan", "delegate", "widget", "context_prune"]
+            vec![
+                "bash",
+                "edit_file",
+                "repo_map",
+                "plan",
+                "delegate",
+                "widget",
+                "context_prune"
+            ]
         );
     }
 

@@ -864,6 +864,16 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     if let Some(cid) = call.get_str("id").filter(|s| !s.is_empty()) {
                         oracle_calls.insert(cid.to_string(), kind);
                     }
+                } else if name == "edit_file" {
+                    let path = match json::parse(args) {
+                        Ok(Value::Obj(fs)) => field_str(&fs, "path")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("file")
+                            .to_string(),
+                        _ => "file".to_string(),
+                    };
+                    out.push(format!("$ edit_file {path}"));
                 } else if name == "bash" {
                     let cmd = match json::parse(args) {
                         Ok(Value::Obj(fs)) => fs

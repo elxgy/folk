@@ -71,6 +71,238 @@ fn drain_live(live_rx: &mpsc::Receiver<String>, on_chunk: Option<&dyn Fn(&str)>)
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DestructiveCommand {
+    pub command: String,
+    pub reason: String,
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if esc {
+            cur.push(c);
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            cur.push(c);
+            if c == '\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            cur.push(c);
+            if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                esc = true;
+                cur.push(c);
+            }
+            '\'' => {
+                in_sq = true;
+                cur.push(c);
+            }
+            '"' => {
+                in_dq = true;
+                cur.push(c);
+            }
+            ';' | '\n' => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            '&' if chars.get(i + 1) == Some(&'&') => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                i += 1;
+            }
+            '|' => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                if chars.get(i + 1) == Some(&'|') {
+                    i += 1;
+                }
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn is_dangerous_rm_target(target: &str, workdir: &Path) -> bool {
+    let t = target.trim_matches(|c| c == '"' || c == '\'');
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(t, "/" | "~" | "~/" | "$HOME" | "${HOME}" | "." | "./" | ".." | "../" | "*") {
+        return true;
+    }
+    if t.starts_with("~/") || t.starts_with("$HOME/") || t.starts_with("${HOME}/") {
+        return true;
+    }
+    if t.starts_with('/') {
+        let canon_wd = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+        let p = Path::new(t);
+        if p == canon_wd || p == workdir {
+            return true;
+        }
+        if p.starts_with(&canon_wd) || p.starts_with(workdir) {
+            return false;
+        }
+        if t.starts_with("/tmp/") || t == "/tmp" {
+            return t == "/tmp" || t == "/tmp/";
+        }
+        return true;
+    }
+    t.starts_with("../")
+}
+
+/// Narrow safety tripwire for high-blast-radius shell commands only.
+/// Normal commands inside the workspace always return `None`.
+pub fn detect_destructive_bash(cmd: &str, workdir: &Path) -> Option<String> {
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(&head) = tokens.first() else {
+            continue;
+        };
+        let head_base = Path::new(head)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(head);
+
+        if matches!(head_base, "sudo" | "su" | "doas") {
+            return Some(format!("privilege escalation ({head_base})"));
+        }
+        if matches!(head_base, "mkfs" | "fdisk" | "parted" | "wipefs" | "shutdown" | "reboot" | "poweroff")
+            || head_base.starts_with("mkfs.")
+        {
+            return Some(format!("system/disk command ({head_base})"));
+        }
+        if head_base == "dd" && tokens.iter().any(|t| t.starts_with("if=")) {
+            return Some("raw disk/block write (dd)".to_string());
+        }
+        if matches!(head_base, "chmod" | "chown")
+            && tokens
+                .iter()
+                .skip(1)
+                .take_while(|t| !t.starts_with("--"))
+                .any(|t| *t == "-R" || *t == "--recursive" || (t.starts_with('-') && t.contains('R')))
+        {
+            return Some(format!("recursive permission change ({head_base} -R)"));
+        }
+        if head_base == "git" {
+            let mut gi = 1usize;
+            while gi < tokens.len() && tokens[gi].starts_with('-') {
+                if matches!(tokens[gi], "-C" | "-c") {
+                    gi += 2;
+                } else {
+                    gi += 1;
+                }
+            }
+            if let Some(&sub) = tokens.get(gi) {
+                let rest = &tokens[gi + 1..];
+                if sub == "push" {
+                    return Some("remote git push".to_string());
+                }
+                if sub == "reset" && rest.contains(&"--hard") {
+                    return Some("destructive git reset --hard".to_string());
+                }
+                if sub == "clean"
+                    && rest.iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')))
+                {
+                    return Some("destructive git clean -f".to_string());
+                }
+                if sub == "checkout" {
+                    if let Some(pos) = rest.iter().position(|t| *t == "--") {
+                        if rest[pos + 1..].iter().any(|t| *t == "." || *t == "./") {
+                            return Some("discard all changes (git checkout -- .)".to_string());
+                        }
+                    }
+                }
+                if sub == "restore" && rest.iter().any(|t| *t == "." || *t == "./") {
+                    return Some("discard all changes (git restore .)".to_string());
+                }
+                if sub == "branch" && rest.contains(&"-D") {
+                    return Some("force branch delete (git branch -D)".to_string());
+                }
+            }
+        }
+        if head_base == "rm" {
+            let mut recursive = false;
+            let mut after_dd = false;
+            for tok in tokens.iter().skip(1) {
+                if !after_dd && *tok == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && tok.starts_with('-') && *tok != "-" {
+                    if *tok == "--recursive"
+                        || (!tok.starts_with("--") && (tok.contains('r') || tok.contains('R')))
+                    {
+                        recursive = true;
+                    }
+                    continue;
+                }
+                if recursive && is_dangerous_rm_target(tok, workdir) {
+                    return Some(format!("recursive delete targeting {tok}"));
+                }
+            }
+        }
+        // Check redirections to sensitive absolute or home-dot paths.
+        for (idx, tok) in tokens.iter().enumerate() {
+            let target = if matches!(*tok, ">" | ">>" | "1>" | "2>") {
+                tokens.get(idx + 1).copied()
+            } else if let Some(rest) = tok.strip_prefix(">>") {
+                (!rest.is_empty()).then_some(rest)
+            } else if let Some(rest) = tok.strip_prefix('>') {
+                (!rest.is_empty() && !rest.starts_with('&')).then_some(rest)
+            } else {
+                None
+            };
+            if let Some(raw_t) = target {
+                let t = raw_t.trim_matches(|c| c == '"' || c == '\'');
+                if t.starts_with("~/")
+                    || t.starts_with("/etc/")
+                    || t.starts_with("/usr/")
+                    || t.starts_with("/boot/")
+                    || t.starts_with("/dev/sd")
+                    || t.starts_with("/dev/nvme")
+                {
+                    return Some(format!("write redirection outside workspace ({t})"));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn run_bash_with_code(cfg: &Config, command: &str, timeout_secs: u64) -> (String, bool) {
     run_bash_streaming(cfg, command, timeout_secs, None, None, None)
 }
@@ -437,5 +669,36 @@ mod tests {
         let osc_st = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
         assert_eq!(sanitize_terminal_output(osc_st), "link");
         assert_eq!(sanitize_terminal_output("line1\r\nline2\r\n"), "line1\nline2\n");
+    }
+
+    #[test]
+    fn detect_destructive_bash_flags_danger_and_allows_normal_cmds() {
+        let wd = Path::new("/tmp/folk-safe-repo");
+        assert!(detect_destructive_bash("sudo pacman -Syu", wd).is_some());
+        assert!(detect_destructive_bash("ls && sudo rm foo", wd).is_some());
+        assert!(detect_destructive_bash("git push origin main", wd).is_some());
+        assert!(detect_destructive_bash("git reset --hard HEAD~1", wd).is_some());
+        assert!(detect_destructive_bash("git clean -fd", wd).is_some());
+        assert!(detect_destructive_bash("git checkout -- .", wd).is_some());
+        assert!(detect_destructive_bash("git restore .", wd).is_some());
+        assert!(detect_destructive_bash("git branch -D feat", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf /", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf ~", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf ..", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf /home/user/other", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf /tmp/folk-safe-repo", wd).is_some());
+        assert!(detect_destructive_bash("dd if=/dev/zero of=x", wd).is_some());
+        assert!(detect_destructive_bash("chmod -R 777 .", wd).is_some());
+        assert!(detect_destructive_bash("echo bad > /etc/hosts", wd).is_some());
+
+        // Safe everyday commands inside workdir or /tmp subdirs stay unblocked.
+        assert!(detect_destructive_bash("rg TODO src/", wd).is_none());
+        assert!(detect_destructive_bash("cargo test --offline", wd).is_none());
+        assert!(detect_destructive_bash("git status --short && git diff", wd).is_none());
+        assert!(detect_destructive_bash("git add -A && git commit -m 'msg'", wd).is_none());
+        assert!(detect_destructive_bash("rm -rf target/tmp", wd).is_none());
+        assert!(detect_destructive_bash("rm -rf /tmp/folk-scratch-123", wd).is_none());
+        assert!(detect_destructive_bash("echo 'sudo rm -rf /'", wd).is_none());
+        assert!(detect_destructive_bash("git reset --soft HEAD~1", wd).is_none());
     }
 }

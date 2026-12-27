@@ -1375,6 +1375,238 @@ impl FolkApp {
         }
     }
 
+    pub(crate) fn commit_modal(&mut self, ctx: &egui::Context) {
+        if !self.commit_modal_open {
+            return;
+        }
+        let branch = self
+            .git_status
+            .as_ref()
+            .filter(|g| g.workdir == self.cfg.workdir)
+            .map(|g| g.branch.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let files: Vec<(String, String)> = self
+            .git_status
+            .as_ref()
+            .filter(|g| g.workdir == self.cfg.workdir)
+            .map(|g| {
+                g.changed
+                    .iter()
+                    .map(|cf| (cf.rel.clone(), cf.status.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut close = false;
+        let mut do_commit = false;
+        let mut do_draft = false;
+        let win = egui::Window::new("commit-modal")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(480.0, 0.0))
+            .frame(
+                Frame::new()
+                    .fill(theme().raised)
+                    .stroke(Stroke::new(1.0, theme().input_border))
+                    .corner_radius(CornerRadius::same(theme().r_modal))
+                    .inner_margin(Margin::same(18))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 42,
+                        spread: 0,
+                        color: theme().shadow,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let inner_w = 444.0;
+                ui.set_width(inner_w);
+                if Self::modal_header(ui, &format!("Commit · {branch}"), "commit-close") {
+                    close = true;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Files ({}/{})",
+                            self.commit_selected.len(),
+                            files.len()
+                        ))
+                        .font(fm(T_SMALL))
+                        .color(theme().soft),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("None")
+                                        .font(f(T_MICRO))
+                                        .color(theme().muted),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.commit_selected.clear();
+                        }
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("All")
+                                        .font(f(T_MICRO))
+                                        .color(theme().link_prose),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.commit_selected = files.iter().map(|(p, _)| p.clone()).collect();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(theme().bg)
+                    .stroke(Stroke::new(1.0, theme().hair))
+                    .corner_radius(CornerRadius::same(theme().r_ctrl))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 22.0).max(160.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt("commit-files-scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                if files.is_empty() {
+                                    ui.label(
+                                        RichText::new("No changed files.")
+                                            .font(f(T_MICRO))
+                                            .color(theme().faint),
+                                    );
+                                }
+                                for (path, status) in &files {
+                                    let mut checked = self.commit_selected.contains(path);
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                self.commit_selected.insert(path.clone());
+                                            } else {
+                                                self.commit_selected.remove(path);
+                                            }
+                                        }
+                                        let st_col = match status.as_str() {
+                                            "A" | "??" => theme().ok,
+                                            "D" => theme().red,
+                                            _ => theme().diff_mod,
+                                        };
+                                        ui.label(
+                                            RichText::new(status)
+                                                .font(mono(T_MONO_CAPTION))
+                                                .color(st_col),
+                                        );
+                                        ui.label(
+                                            RichText::new(path)
+                                                .font(mono(T_MONO_CAPTION))
+                                                .color(theme().ink),
+                                        );
+                                    });
+                                }
+                            });
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Message")
+                        .font(fm(T_SMALL))
+                        .color(theme().soft),
+                );
+                ui.add_space(4.0);
+                let msg_id = ui.make_persistent_id("commit-msg-input");
+                let focused = ui.memory(|m| m.has_focus(msg_id));
+                let mresp = Frame::new()
+                    .fill(theme().bg)
+                    .stroke(Stroke::new(
+                        if focused { 1.5 } else { 1.0 },
+                        if focused {
+                            theme().link
+                        } else {
+                            theme().input_border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(theme().r_ctrl))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.commit_message)
+                                .id(msg_id)
+                                .desired_rows(3)
+                                .desired_width((inner_w - 22.0).max(160.0))
+                                .font(f(T_SMALL))
+                                .text_color(theme().ink)
+                                .hint_text(
+                                    RichText::new("Describe your changes…")
+                                        .font(f(T_SMALL))
+                                        .color(theme().faint),
+                                )
+                                .frame(Frame::NONE),
+                        )
+                    })
+                    .inner;
+                if self.commit_focus {
+                    mresp.request_focus();
+                    self.commit_focus = false;
+                }
+                ui.add_space(12.0);
+                let sel_n = self.commit_selected.len();
+                let can_commit = sel_n > 0 && !self.commit_message.trim().is_empty();
+                let draft_busy = self.commit_draft_pending;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.commit_unsigned, "No GPG sign");
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!draft_busy && sel_n > 0, |ui| {
+                        let d_lbl = if draft_busy { "Drafting…" } else { "Draft" };
+                        if Self::s_button(ui, "commit-draft", d_lbl, None, false) {
+                            do_draft = true;
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        ui.add_enabled_ui(can_commit, |ui| {
+                            if Self::s_button(
+                                ui,
+                                "commit-submit",
+                                &format!("Commit ({sel_n})"),
+                                None,
+                                true,
+                            ) {
+                                do_commit = true;
+                            }
+                        });
+                        if Self::s_button(ui, "commit-cancel", "Cancel", None, false) {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if let Some(wresp) = win {
+            paint_top_sheen(
+                &ctx.layer_painter(wresp.response.layer_id),
+                wresp.response.rect,
+                theme().r_modal,
+            );
+        }
+        if close {
+            self.commit_modal_open = false;
+        } else if do_draft {
+            self.draft_commit_message();
+        } else if do_commit {
+            self.execute_git_commit();
+        }
+    }
+
     pub(crate) fn open_new_widget_modal(&mut self) {
         self.new_widget = true;
         self.nw_edit_id = None;

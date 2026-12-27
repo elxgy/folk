@@ -1288,6 +1288,109 @@ impl FolkApp {
             }
         }
 
+        // 1b. Destructive bash approval card (real run hook or visual audit demo state)
+        let bash_req = active_sd
+            .as_ref()
+            .and_then(|sd| {
+                self.runs
+                    .get(sd)
+                    .and_then(|r| r.pending_bash.as_ref().map(|(req, _)| req.clone()))
+            })
+            .or_else(|| self.demo_bash_confirm.clone());
+        if let Some(req) = bash_req {
+            let mut approve = false;
+            let mut deny = false;
+            let out = Frame::new()
+                .fill(theme().raised)
+                .stroke(Stroke::new(1.0, theme().input_border))
+                .corner_radius(CornerRadius::same(theme().r_card))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width((col_w - 30.0).max(160.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        stroke_icon(ui.painter(), ir.center(), 15.0, Ico::Shield, theme().red);
+                        ui.label(
+                            RichText::new("Confirm command")
+                                .font(fm(T_SMALL))
+                                .color(theme().ink),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(&req.reason)
+                                    .font(f(T_MICRO))
+                                    .color(theme().muted),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(theme().bg)
+                        .stroke(Stroke::new(1.0, theme().hair))
+                        .corner_radius(CornerRadius::same(theme().r_ctrl))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width((col_w - 56.0).max(140.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(truncate(&req.command, 400))
+                                        .font(mono(T_MONO_MICRO))
+                                        .color(theme().soft),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        let run_w = Self::text_w(ui, "Run command", fm(T_SMALL)) + 26.0;
+                        let (rrect, rresp) =
+                            ui.allocate_exact_size(Vec2::new(run_w, 32.0), Sense::click());
+                        let rresp = rresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect(
+                            rrect,
+                            CornerRadius::same(theme().r_ctrl),
+                            if rresp.hovered() {
+                                theme().destructive_hover
+                            } else {
+                                theme().destructive
+                            },
+                            Stroke::NONE,
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            rrect.center(),
+                            Align2::CENTER_CENTER,
+                            "Run command",
+                            fm(T_SMALL),
+                            theme().destructive_fg,
+                        );
+                        if rresp.has_focus() {
+                            focus_ring(ui, rrect, theme().r_ctrl);
+                        }
+                        if rresp.clicked() {
+                            approve = true;
+                        }
+                        if Self::s_button(ui, "bash-deny", "Decline", None, false) {
+                            deny = true;
+                        }
+                    });
+                });
+            paint_top_sheen(ui.painter(), out.response.rect, theme().r_card);
+            ui.add_space(8.0);
+            if approve || deny {
+                if let Some(sd) = active_sd.as_ref() {
+                    if let Some(run) = self.runs.get_mut(sd) {
+                        if let Some((_, tx)) = run.pending_bash.take() {
+                            let _ = tx.send(approve);
+                        }
+                    }
+                }
+                self.demo_bash_confirm = None;
+            }
+        }
+
         // 2. Interactive ask_user banner (real run hook or visual audit demo state)
         let mut submit_q: Option<Result<String, String>> = None;
         let is_real_q = active_sd
@@ -1592,17 +1695,37 @@ impl FolkApp {
         // Slash-command / @file mention popups (dismissible via Esc without clearing input)
         let popup_dismissed =
             self.composer_popup_dismissed_for.as_deref() == Some(self.input.as_str());
-        let slash_matches: Vec<(&str, &str)> = if !popup_dismissed
+        let custom_cmds = if !popup_dismissed
+            && self.input.starts_with('/')
+            && !self.input.contains('\n')
+            && !self.input.contains(' ')
+        {
+            self.cached_custom_commands()
+        } else {
+            Vec::new()
+        };
+        let slash_matches: Vec<(String, String)> = if !popup_dismissed
             && self.input.starts_with('/')
             && !self.input.contains('\n')
             && !self.input.contains(' ')
         {
             let q = self.input.to_lowercase();
-            SLASH_COMMANDS
+            let mut list: Vec<(String, String)> = SLASH_COMMANDS
                 .iter()
-                .copied()
                 .filter(|(cmd, _)| cmd.starts_with(&q))
-                .collect()
+                .map(|(cmd, desc)| (cmd.to_string(), desc.to_string()))
+                .collect();
+            for cc in custom_cmds {
+                if cc.name.starts_with(&q) && !list.iter().any(|(c, _)| c == &cc.name) {
+                    let desc = if cc.scope == "project" {
+                        format!("[project] {}", cc.description)
+                    } else {
+                        cc.description
+                    };
+                    list.push((cc.name, desc));
+                }
+            }
+            list
         } else {
             Vec::new()
         };
@@ -1625,7 +1748,7 @@ impl FolkApp {
 
         let composer_id = ui.make_persistent_id("composer-input");
         let was_focused = ui.memory(|m| m.has_focus(composer_id));
-        let mut picked_slash: Option<&str> = None;
+        let mut picked_slash: Option<String> = None;
         let mut slash_via_enter = false;
         let mut picked_mention: Option<String> = None;
         let mut popup_consumed_enter = false;
@@ -1647,10 +1770,10 @@ impl FolkApp {
                     }
                     let sel = self.slash_sel.min(slash_matches.len() - 1);
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
-                        picked_slash = Some(slash_matches[sel].0);
+                        picked_slash = Some(slash_matches[sel].0.clone());
                         popup_consumed_enter = true;
                     } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
-                        picked_slash = Some(slash_matches[sel].0);
+                        picked_slash = Some(slash_matches[sel].0.clone());
                         slash_via_enter = true;
                         popup_consumed_enter = true;
                     }
@@ -1726,7 +1849,7 @@ impl FolkApp {
                                 ui.painter().text(
                                     egui::pos2(r.min.x + 10.0, r.center().y),
                                     Align2::LEFT_CENTER,
-                                    *cmd,
+                                    cmd,
                                     mono(T_MONO_MICRO),
                                     theme().ink,
                                 );
@@ -1739,7 +1862,7 @@ impl FolkApp {
                                     theme().muted,
                                 );
                                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    picked_slash = Some(*cmd);
+                                    picked_slash = Some(cmd.clone());
                                 }
                             }
                         });
@@ -2237,15 +2360,16 @@ impl FolkApp {
         if let Some(cmd) = picked_slash {
             if slash_via_enter && self.input.trim() == cmd {
                 self.input.clear();
-                self.run_slash_command(cmd);
+                self.run_slash_command(&cmd);
             } else if matches!(
-                cmd,
-                "/compact" | "/effort" | "/checkpoint" | "/oracle" | "/passes" | "/loop" | "/verify"
-            ) {
+                cmd.as_str(),
+                "/compact" | "/effort" | "/checkpoint" | "/oracle" | "/oracle-plan" | "/plan-oracle" | "/passes" | "/loop" | "/verify"
+            ) || !SLASH_COMMANDS.iter().any(|(name, _)| *name == cmd.as_str())
+            {
                 self.input = format!("{cmd} ");
             } else {
                 self.input.clear();
-                self.run_slash_command(cmd);
+                self.run_slash_command(&cmd);
             }
             self.want_focus = true;
             popup_consumed_enter = true;

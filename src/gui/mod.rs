@@ -115,6 +115,10 @@ pub(crate) enum GuiEvent {
         req: OracleRequest,
         reply: SyncSender<bool>,
     },
+    ConfirmBash {
+        req: agent::DestructiveCommand,
+        reply: SyncSender<bool>,
+    },
     OracleDirect {
         kind: String,
         model: String,
@@ -158,6 +162,7 @@ pub(crate) struct ActiveRun {
     pub(crate) last_prompt: String,
     pub(crate) pending_question: Option<PendingQuestion>,
     pub(crate) pending_oracle: Option<(OracleRequest, SyncSender<bool>)>,
+    pub(crate) pending_bash: Option<(agent::DestructiveCommand, SyncSender<bool>)>,
 }
 
 const PROBE_RETRY_OFFLINE: Duration = Duration::from_secs(2);
@@ -549,6 +554,16 @@ pub(crate) struct FolkApp {
     pub(crate) scroll_to_line_idx: Option<usize>,
     pub(crate) demo_question: Option<(UserQuestionRequest, Vec<bool>, String)>,
     pub(crate) demo_oracle_confirm: Option<OracleRequest>,
+    pub(crate) demo_bash_confirm: Option<agent::DestructiveCommand>,
+    pub(crate) commit_modal_open: bool,
+    pub(crate) commit_message: String,
+    pub(crate) commit_unsigned: bool,
+    pub(crate) commit_selected: HashSet<String>,
+    pub(crate) commit_focus: bool,
+    pub(crate) commit_draft_pending: bool,
+    pub(crate) commit_draft_tx: Sender<Result<String, String>>,
+    pub(crate) commit_draft_rx: Receiver<Result<String, String>>,
+    pub(crate) custom_commands_cache: Option<(PathBuf, Instant, Vec<agent::CustomCommand>)>,
     pub(crate) probe_tx: Sender<ProbeDone>,
     pub(crate) probe_rx: Receiver<ProbeDone>,
     pub(crate) probe_pending: bool,
@@ -710,6 +725,7 @@ impl FolkApp {
         let (attach_tx, attach_rx) = std::sync::mpsc::channel();
         let (attach_ready_tx, attach_ready_rx) = std::sync::mpsc::channel();
         let (basalt_action_tx, basalt_action_rx) = std::sync::mpsc::channel();
+        let (commit_draft_tx, commit_draft_rx) = std::sync::mpsc::channel();
         let basalt_bin_present = agent::find_basalt_bin().is_some();
         let sessions = load_sessions(cfg.session_dir.as_deref());
         let ctx_window = cfg.context_window;
@@ -783,6 +799,8 @@ impl FolkApp {
             || demo_env("NEWWIDGET").is_some()
             || demo_env("ASK_USER").is_some()
             || demo_env("ORACLE_CONFIRM").is_some()
+            || demo_env("BASH_CONFIRM").is_some()
+            || demo_env("COMMIT").is_some()
             || demo_env("TOAST").is_some()
             || demo_env("CONFIRM_DELETE").is_some()
             || demo_env("PICKER").is_some();
@@ -882,6 +900,16 @@ impl FolkApp {
             scroll_to_line_idx: None,
             demo_question: None,
             demo_oracle_confirm: None,
+            demo_bash_confirm: None,
+            commit_modal_open: false,
+            commit_message: String::new(),
+            commit_unsigned: true,
+            commit_selected: HashSet::new(),
+            commit_focus: false,
+            commit_draft_pending: false,
+            commit_draft_tx,
+            commit_draft_rx,
+            custom_commands_cache: None,
             probe_tx,
             probe_rx,
             probe_pending: false,
@@ -1288,6 +1316,15 @@ impl FolkApp {
                 model_label: app.cfg.oracle.model_display(),
             });
         }
+        if demo_env("BASH_CONFIRM").map(|v| v == "1").unwrap_or(false) {
+            app.demo_bash_confirm = Some(agent::DestructiveCommand {
+                command: "git reset --hard HEAD~2".to_string(),
+                reason: "destructive git reset --hard".to_string(),
+            });
+        }
+        if demo_env("COMMIT").map(|v| v == "1").unwrap_or(false) {
+            app.open_commit_modal();
+        }
         if let Some(msg) = demo_env("TOAST") {
             let is_err = demo_env("TOAST_ERR").map(|v| v == "1").unwrap_or(false);
             app.toast(&msg, is_err);
@@ -1534,6 +1571,14 @@ impl FolkApp {
                             self.unread_sessions.insert(sd.clone());
                             let title = session_title(&sd).unwrap_or_else(|| "background thread".to_string());
                             toast_msg = Some((format!("Approval needed in {}", truncate(&title, 36)), false));
+                        }
+                    }
+                    GuiEvent::ConfirmBash { req, reply } => {
+                        run.pending_bash = Some((req, reply));
+                        if !is_active {
+                            self.unread_sessions.insert(sd.clone());
+                            let title = session_title(&sd).unwrap_or_else(|| "background thread".to_string());
+                            toast_msg = Some((format!("Command approval in {}", truncate(&title, 36)), false));
                         }
                     }
                     GuiEvent::OracleDirect {
@@ -1923,6 +1968,7 @@ impl FolkApp {
             last_prompt: task.clone(),
             pending_question: None,
             pending_oracle: None,
+            pending_bash: None,
         };
         self.runs.insert(sd.to_path_buf(), run);
         let transcript_path = sd.join("transcript.json");
@@ -1978,6 +2024,26 @@ impl FolkApp {
                     }
                 }
             });
+        let tx_bash = tx_sync.clone();
+        let cancel_bash = cancel.clone();
+        let confirm_bash_hook: Arc<dyn Fn(agent::DestructiveCommand) -> bool + Send + Sync> =
+            Arc::new(move |req| {
+                let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+                let _ = tx_bash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(GuiEvent::ConfirmBash { req, reply: rtx });
+                loop {
+                    if cancel_bash.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    match rrx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(ok) => return ok,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                    }
+                }
+            });
         thread::spawn(move || {
             let _ = agent::run_agent_with_loop(
                 &cfg,
@@ -1992,6 +2058,7 @@ impl FolkApp {
                     cancel: Some(cancel),
                     steer_rx: Some(steer_rx),
                     confirm_oracle: Some(confirm_oracle_hook),
+                    confirm_bash: Some(confirm_bash_hook),
                     ask_user: Some(ask_user_hook),
                 },
             );
@@ -2153,6 +2220,7 @@ impl FolkApp {
                         last_prompt: String::new(),
                         pending_question: None,
                         pending_oracle: None,
+                        pending_bash: None,
                     },
                 );
                 let cfg = self.cfg.clone();
@@ -2233,6 +2301,7 @@ impl FolkApp {
                         last_prompt: rest.to_string(),
                         pending_question: None,
                         pending_oracle: None,
+                        pending_bash: None,
                     },
                 );
                 let mut cfg = self.cfg.clone();
@@ -2451,6 +2520,7 @@ impl FolkApp {
                     last_prompt: String::new(),
                     pending_question: None,
                     pending_oracle: None,
+                    pending_bash: None,
                 };
                 self.runs.insert(sd.clone(), run);
                 let cfg = self.cfg.clone();
@@ -2499,7 +2569,19 @@ impl FolkApp {
                 });
                 true
             }
-            _ => false,
+            _ => {
+                let low = cmd.to_lowercase();
+                if let Some(custom) = agent::load_custom_commands(&self.cfg.workdir)
+                    .into_iter()
+                    .find(|c| c.name == low)
+                {
+                    let expanded = agent::expand_custom_command(&custom, rest);
+                    self.run_task(expanded);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -3955,6 +4037,197 @@ impl FolkApp {
         self.show_settings = false;
     }
 
+    pub(crate) fn cached_custom_commands(&mut self) -> Vec<agent::CustomCommand> {
+        let wd = self.cfg.workdir.clone();
+        let stale = match &self.custom_commands_cache {
+            Some((cached_wd, at, _)) => {
+                cached_wd != &wd || at.elapsed() >= Duration::from_secs(2)
+            }
+            None => true,
+        };
+        if stale {
+            let cmds = agent::load_custom_commands(&wd);
+            self.custom_commands_cache = Some((wd, Instant::now(), cmds));
+        }
+        self.custom_commands_cache
+            .as_ref()
+            .map(|(_, _, c)| c.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn open_commit_modal(&mut self) {
+        self.commit_selected = self
+            .git_status
+            .as_ref()
+            .filter(|g| g.workdir == self.cfg.workdir)
+            .map(|g| g.changed.iter().map(|cf| cf.rel.clone()).collect())
+            .unwrap_or_default();
+        self.commit_modal_open = true;
+        self.commit_focus = true;
+    }
+
+    pub(crate) fn draft_commit_message(&mut self) {
+        if self.commit_draft_pending {
+            return;
+        }
+        let wd = self.cfg.workdir.clone();
+        let files: Vec<String> = self.commit_selected.iter().cloned().collect();
+        if files.is_empty() {
+            return;
+        }
+        let base_url = self.cfg.base_url.clone();
+        let model = self.cfg.model.clone();
+        let api_key = (!self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.trim().to_string());
+        let tx = self.commit_draft_tx.clone();
+        self.commit_draft_pending = true;
+        thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let mut cmd = std::process::Command::new("git");
+                cmd.arg("-C").arg(&wd).args(["diff", "HEAD", "--"]);
+                for f in &files {
+                    cmd.arg(f);
+                }
+                let out = cmd
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| format!("git diff failed: {e}"))?;
+                let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
+                if diff.trim().is_empty() {
+                    diff = format!("Changed files: {}", files.join(", "));
+                } else if diff.chars().count() > 8000 {
+                    diff = diff.chars().take(8000).collect();
+                }
+                let client = folk::http::parse_base_url(&base_url)?.with_api_key(api_key);
+                let body = folk::json::Value::obj(vec![
+                    ("model".into(), folk::json::Value::str(model)),
+                    ("temperature".into(), folk::json::Value::num(0.2)),
+                    ("max_tokens".into(), folk::json::Value::num(128.0)),
+                    ("reasoning_effort".into(), folk::json::Value::str("low")),
+                    (
+                        "messages".into(),
+                        folk::json::Value::arr(vec![
+                            folk::json::Value::obj(vec![
+                                ("role".into(), folk::json::Value::str("system")),
+                                (
+                                    "content".into(),
+                                    folk::json::Value::str(
+                                        "Write one concise imperative git commit subject line (max 72 chars). Output only the subject line.",
+                                    ),
+                                ),
+                            ]),
+                            folk::json::Value::obj(vec![
+                                ("role".into(), folk::json::Value::str("user")),
+                                ("content".into(), folk::json::Value::str(diff)),
+                            ]),
+                        ]),
+                    ),
+                ]);
+                let (status, bytes) =
+                    client.post_timeout("/chat/completions", &body, Duration::from_secs(30))?;
+                if status != 200 {
+                    return Err(format!("HTTP {status}"));
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let v = folk::json::parse(&text)?;
+                let raw = v
+                    .get("choices")
+                    .and_then(|c| c.as_arr())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get_str("content"))
+                    .unwrap_or("")
+                    .trim();
+                let cleaned = raw
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.trim().starts_with("```"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('`')
+                    .to_string();
+                if cleaned.is_empty() {
+                    Err("Model returned an empty commit message".to_string())
+                } else {
+                    Ok(cleaned)
+                }
+            })();
+            let _ = tx.send(res);
+        });
+    }
+
+    pub(crate) fn execute_git_commit(&mut self) {
+        let msg = self.commit_message.trim().to_string();
+        if msg.is_empty() {
+            self.toast("Enter a commit message", true);
+            return;
+        }
+        let files: Vec<String> = self.commit_selected.iter().cloned().collect();
+        if files.is_empty() {
+            self.toast("Select at least one file to commit", true);
+            return;
+        }
+        let mut add = std::process::Command::new("git");
+        add.arg("-C").arg(&self.cfg.workdir).args(["add", "-A", "--"]);
+        for f in &files {
+            add.arg(f);
+        }
+        let add_ok = add
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !add_ok {
+            self.toast("git add failed", true);
+            return;
+        }
+        let mut commit = std::process::Command::new("git");
+        commit.arg("-C").arg(&self.cfg.workdir);
+        if self.commit_unsigned {
+            commit.args(["-c", "commit.gpgsign=false", "commit", "--no-gpg-sign"]);
+        } else {
+            commit.arg("commit");
+        }
+        commit.args(["--only", "-m", &msg, "--"]);
+        for f in &files {
+            commit.arg(f);
+        }
+        match commit.stdin(std::process::Stdio::null()).output() {
+            Ok(out) if out.status.success() => {
+                let hash = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&self.cfg.workdir)
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                self.commit_modal_open = false;
+                self.commit_message.clear();
+                self.commit_selected.clear();
+                self.session_artifacts_cache = None;
+                self.request_git_refresh(true);
+                let note = if hash.is_empty() {
+                    "Committed changes".to_string()
+                } else {
+                    format!("Committed {hash}")
+                };
+                self.toast(&note, false);
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                self.toast(
+                    &format!("Commit failed: {}", truncate(&collapse_ws(&err), 120)),
+                    true,
+                );
+            }
+            Err(e) => self.toast(&format!("Commit failed: {e}"), true),
+        }
+    }
+
     pub(crate) fn revert_changed_file(&mut self, rel: &str, status: &str) {
         let rel_trim = rel.trim();
         let p = Path::new(rel_trim);
@@ -4385,6 +4658,8 @@ impl eframe::App for FolkApp {
                 self.confirm_undo = None;
             } else if self.confirm_revert.is_some() {
                 self.confirm_revert = None;
+            } else if self.commit_modal_open {
+                self.commit_modal_open = false;
             } else if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
             } else if self.new_widget {
@@ -4448,6 +4723,7 @@ impl eframe::App for FolkApp {
             || self.confirm_delete.is_some()
             || self.confirm_undo.is_some()
             || self.confirm_revert.is_some()
+            || self.commit_modal_open
             || self.lightbox_image.is_some();
         let any_modal = modal_open || self.palette_open;
         if !modal_open
@@ -4562,6 +4838,14 @@ impl eframe::App for FolkApp {
                     self.start_probe(&base, false, "");
                 }
                 Err(e) => self.toast(&format!("Basalt: {e}"), true),
+            }
+            ui.ctx().request_repaint();
+        }
+        while let Ok(res) = self.commit_draft_rx.try_recv() {
+            self.commit_draft_pending = false;
+            match res {
+                Ok(msg) => self.commit_message = msg,
+                Err(e) => self.toast(&format!("Draft failed: {e}"), true),
             }
             ui.ctx().request_repaint();
         }
@@ -4769,6 +5053,8 @@ impl eframe::App for FolkApp {
                     self.confirm_undo = None;
                 } else if self.confirm_revert.is_some() {
                     self.confirm_revert = None;
+                } else if self.commit_modal_open {
+                    self.commit_modal_open = false;
                 } else if self.lightbox_image.is_some() {
                     self.lightbox_image = None;
                 } else if self.rename_target.is_some() {
@@ -4812,6 +5098,7 @@ impl eframe::App for FolkApp {
         self.add_project_modal(ui.ctx());
         self.palette_window(ui.ctx());
         self.thread_dialogs(ui.ctx());
+        self.commit_modal(ui.ctx());
         self.image_lightbox_modal(ui.ctx());
         self.new_widget_window(ui.ctx());
         self.toast_overlay(ui.ctx());
@@ -5092,6 +5379,7 @@ mod tests {
                 last_prompt: "running task".into(),
                 pending_question: None,
                 pending_oracle: None,
+                pending_bash: None,
             },
         );
         app.cfg.session_dir = Some(sd.clone());

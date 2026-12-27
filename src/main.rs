@@ -10,13 +10,14 @@ fn usage() -> String {
 Usage: folk [OPTIONS] [TASK...]
        folk [OPTIONS]          (interactive: read tasks from stdin)
 
-Tools: bash, plan, delegate (single or parallel tasks[]), widget, context_prune, ask_user, ask_oracle
+Tools: bash, edit_file, repo_map, plan, delegate (single or parallel tasks[]), widget, context_prune, ask_user, ask_oracle
 
 Options:
   --base-url URL     OpenAI-compatible base, e.g. http://127.0.0.1:8082/v1 (env FOLK_BASE_URL)
   --model NAME       Model id (env FOLK_MODEL, default: Qwen4-35B-A3B)
-  --reasoning-effort LEVEL  Qwen4 thinking effort: none|low|high|xhigh (env FOLK_REASONING_EFFORT)
+  --reasoning-effort LEVEL  Thinking effort: low|high|xhigh (env FOLK_REASONING_EFFORT)
                      default: omit (server default, low on Basalt 8082)
+  --allow-destructive  Bypass confirmation gate for destructive bash commands
   --workdir DIR      Working directory for bash (env FOLK_WORKDIR, default: .)
   --context-window N Auto-detects from the server's /props or /v1/models when omitted
   --tool-timeout S   Default bash timeout in seconds (default 120)
@@ -81,6 +82,7 @@ fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool), St
             "--compact-threshold" => cfg.compact_threshold = next()?.parse().map_err(|_| "bad --compact-threshold")?,
             "--compact-keep" => cfg.compact_keep = next()?.parse().map_err(|_| "bad --compact-keep")?,
             "--no-compact" => cfg.compact = false,
+            "--allow-destructive" => cfg.allow_destructive = true,
             "--loop" => {
                 let raw = next()?;
                 cfg.loop_cfg.mode = agent::LoopMode::parse_opt(&raw)
@@ -236,6 +238,7 @@ fn daemon_cli(args: &[String]) -> Result<(), String> {
                     "--compact-keep" => cfg.compact_keep = next()?.parse().map_err(|_| "bad --compact-keep")?,
                     "--max-output" => cfg.max_output_chars = next()?.parse().map_err(|_| "bad --max-output")?,
                     "--no-compact" => cfg.compact = false,
+            "--allow-destructive" => cfg.allow_destructive = true,
                     "--loop" => {
                         let raw = next()?;
                         cfg.loop_cfg.mode = agent::LoopMode::parse_opt(&raw)
@@ -302,6 +305,7 @@ fn web_cli(args: &[String]) -> Result<(), String> {
             "--compact-keep" => cfg.compact_keep = next()?.parse().map_err(|_| "bad --compact-keep")?,
             "--max-output" => cfg.max_output_chars = next()?.parse().map_err(|_| "bad --max-output")?,
             "--no-compact" => cfg.compact = false,
+            "--allow-destructive" => cfg.allow_destructive = true,
             "--loop" => {
                 let raw = next()?;
                 cfg.loop_cfg.mode = agent::LoopMode::parse_opt(&raw)

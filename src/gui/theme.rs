@@ -1052,6 +1052,7 @@ pub(crate) enum Ico {
     Bookmark,
     Reply,
     GitFork,
+    Terminal,
 }
 
 pub(crate) fn paint_top_sheen(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
@@ -1384,6 +1385,13 @@ pub(crate) fn stroke_icon(
             seg((6.0, 11.2), (18.0, 11.2));
             seg((18.0, 11.2), (18.0, 8.2));
             seg((12.0, 11.2), (12.0, 15.8));
+        }
+        Ico::Terminal => {
+            let body = egui::Rect::from_min_max(pt(3.5, 5.0), pt(20.5, 19.0));
+            painter.rect_stroke(body, rad(2.5), stroke, egui::StrokeKind::Middle);
+            seg((7.5, 9.5), (11.0, 12.0));
+            seg((11.0, 12.0), (7.5, 14.5));
+            seg((12.5, 14.5), (16.5, 14.5));
         }
         Ico::Refresh => {
             let arc = |a0: f32, a1: f32| {

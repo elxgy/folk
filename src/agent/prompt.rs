@@ -223,7 +223,8 @@ pub fn system_prompt_with_options(
     include_oracle: bool,
     include_ask_user: bool,
 ) -> String {
-    let mut tools_list = "bash, repo_map, plan, delegate, widget, context_prune".to_string();
+    let mut tools_list =
+        "bash, edit_file, repo_map, plan, delegate, widget, context_prune".to_string();
     let mut extras = String::new();
     if include_oracle {
         tools_list.push_str(", ask_oracle");
@@ -243,6 +244,7 @@ pub fn system_prompt_with_options(
 Tools: {tools_list}.
 
 - bash: run commands in the working directory. ANSI escapes and progress spinners are stripped; oversized output is middle-truncated and saved in full under the session outputs/ dir so you can inspect any slice without re-running.
+- edit_file: replace an exact snippet in a workspace file (empty old_str creates a file) and return a unified diff; prefer over bash sed/heredocs.
 - repo_map: fast outline of workspace files and symbol definitions (optional path/query); use before grepping.
 - context_prune: call with no args to list bulky earlier tool outputs, or pass replacements to summarize them into findings + paths while freeing context tokens. Prefer pruning bulky outputs before compaction triggers.
 - widget: manages the user's live UI widgets in the right workspace panel. They are views for the user, never context for you, and changes show up immediately. Default scope is "project" (active workspace); pass scope "global" only when asked.

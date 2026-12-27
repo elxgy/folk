@@ -251,6 +251,42 @@ pub(crate) fn run_list_command(workdir: &Path, spec: &str) -> (bool, String) {
     }
 }
 
+fn spawn_terminal_in(dir: &Path) -> Result<(), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(env_term) = std::env::var("TERMINAL") {
+        let t = env_term.trim().to_string();
+        if !t.is_empty() {
+            candidates.push(t);
+        }
+    }
+    for bin in [
+        "kitty",
+        "ghostty",
+        "foot",
+        "alacritty",
+        "wezterm",
+        "konsole",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "xterm",
+    ] {
+        candidates.push(bin.to_string());
+    }
+    for bin in candidates {
+        if std::process::Command::new(&bin)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("No terminal emulator found (set $TERMINAL)".to_string())
+}
+
 impl FolkApp {
     pub(crate) const RP_DEFAULT_W: f32 = 384.0;
     pub(crate) const RP_MIN_W: f32 = 320.0;
@@ -417,7 +453,7 @@ impl FolkApp {
         let tile =
             egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, rect.min.y + 16.0), Vec2::splat(24.0));
         paint_monogram_tile(ui.painter(), tile, &name, T_MONOGRAM, theme().r_ctrl);
-        let text_w = (w - 34.0 - 76.0).max(60.0);
+        let text_w = (w - 34.0 - 100.0).max(60.0);
         let branch_txt = self
             .git_status
             .as_ref()
@@ -446,7 +482,7 @@ impl FolkApp {
                 egui::pos2(bx, rect.min.y + 11.0),
                 Vec2::new(branch_w, 18.0),
             );
-            if br.max.x <= rect.max.x - 76.0 {
+            if br.max.x <= rect.max.x - 100.0 {
                 ui.painter().rect(
                     br,
                     CornerRadius::same(theme().r_chip),
@@ -486,12 +522,16 @@ impl FolkApp {
         ui.interact(wd_rect, ui.make_persistent_id("rp-wd-tip"), Sense::hover())
             .on_hover_text(&wd);
         let folder_zone = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 18.0, rect.center().y),
-            Vec2::splat(36.0),
+            egui::pos2(rect.max.x - 16.0, rect.center().y),
+            Vec2::splat(32.0),
+        );
+        let term_zone = egui::Rect::from_center_size(
+            egui::pos2(rect.max.x - 48.0, rect.center().y),
+            Vec2::splat(32.0),
         );
         let copy_zone = egui::Rect::from_center_size(
-            egui::pos2(rect.max.x - 56.0, rect.center().y),
-            Vec2::splat(36.0),
+            egui::pos2(rect.max.x - 80.0, rect.center().y),
+            Vec2::splat(32.0),
         );
         if Self::rp_icon_at(ui, "rp-folder", folder_zone, Ico::FolderOpen, "Open project folder") {
             match std::process::Command::new("xdg-open")
@@ -503,6 +543,11 @@ impl FolkApp {
             {
                 Ok(_) => {}
                 Err(e) => self.toast(&format!("Cannot open folder: {}", e), true),
+            }
+        }
+        if Self::rp_icon_at(ui, "rp-term", term_zone, Ico::Terminal, "Open terminal here") {
+            if let Err(e) = spawn_terminal_in(&self.cfg.workdir) {
+                self.toast(&e, true);
             }
         }
         if Self::rp_icon_at(ui, "rp-copy", copy_zone, Ico::Copy, "Copy workspace path") {
@@ -1181,7 +1226,14 @@ impl FolkApp {
         let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
         let hy = hrect.center().y;
         // Recessed T3 segmented track: [Files | Changes (N)]
-        let max_tabs_w = (w - 40.0).max(100.0);
+        let show_commit_btn = self.rp_show_changes && changed_count > 0;
+        let commit_btn_w = if show_commit_btn {
+            Self::text_w(ui, "Commit", f(T_CAPTION)) + 16.0
+        } else {
+            0.0
+        };
+        let max_tabs_w =
+            (w - 40.0 - if show_commit_btn { commit_btn_w + 6.0 } else { 0.0 }).max(100.0);
         let files_lbl = "Files";
         let files_w = (Self::text_w(ui, files_lbl, fm(T_SMALL)) + 20.0).min(max_tabs_w * 0.42);
         let chg_lbl = if changed_count > 0 {
@@ -1282,6 +1334,41 @@ impl FolkApp {
             self.rp_show_changes = true;
             self.request_git_refresh(true);
         }
+        let mut open_commit = false;
+        if show_commit_btn {
+            let cb_r = egui::Rect::from_min_max(
+                egui::pos2(hrect.max.x - 40.0 - commit_btn_w, hy - 12.0),
+                egui::pos2(hrect.max.x - 40.0, hy + 12.0),
+            );
+            let cb_resp = ui
+                .interact(cb_r, ui.make_persistent_id("rp-changes-commit"), Sense::click())
+                .on_hover_text("Commit changed files")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect(
+                cb_r,
+                CornerRadius::same(theme().r_chip),
+                if cb_resp.hovered() || cb_resp.has_focus() {
+                    theme().sel_side
+                } else {
+                    theme().raised
+                },
+                Stroke::new(1.0, theme().hair),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                cb_r.center(),
+                Align2::CENTER_CENTER,
+                "Commit",
+                f(T_CAPTION),
+                theme().ink,
+            );
+            if cb_resp.has_focus() {
+                focus_ring(ui, cb_r, theme().r_chip);
+            }
+            if cb_resp.clicked() {
+                open_commit = true;
+            }
+        }
         let refresh_zone =
             egui::Rect::from_center_size(egui::pos2(hrect.max.x - 18.0, hy), Vec2::splat(36.0));
         if Self::rp_icon_at(ui, "rp-files-refresh", refresh_zone, Ico::Refresh, "Refresh files & git status") {
@@ -1290,6 +1377,9 @@ impl FolkApp {
             self.file_index_at = None;
             self.session_artifacts_cache = None;
             self.request_git_refresh(true);
+        }
+        if open_commit {
+            self.open_commit_modal();
         }
         let open_rel = self.open_file.as_ref().map(|fv| (fv.rel.clone(), fv.is_diff));
         if self.rp_show_changes {

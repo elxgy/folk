@@ -805,6 +805,7 @@ fn emit_loop(
 fn clone_hooks_without_steer(
     cancel: &Option<Arc<AtomicBool>>,
     confirm_oracle: &Option<Arc<dyn Fn(crate::agent::OracleRequest) -> bool + Send + Sync>>,
+    confirm_bash: &Option<Arc<dyn Fn(crate::agent::DestructiveCommand) -> bool + Send + Sync>>,
     ask_user: &Option<
         Arc<dyn Fn(crate::agent::UserQuestionRequest) -> Result<String, String> + Send + Sync>,
     >,
@@ -813,6 +814,7 @@ fn clone_hooks_without_steer(
         cancel: cancel.clone(),
         steer_rx: None,
         confirm_oracle: confirm_oracle.clone(),
+        confirm_bash: confirm_bash.clone(),
         ask_user: ask_user.clone(),
     }
 }
@@ -944,6 +946,7 @@ fn run_verify_step(
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     cancel: &Option<Arc<AtomicBool>>,
     confirm_oracle: &Option<Arc<dyn Fn(crate::agent::OracleRequest) -> bool + Send + Sync>>,
+    confirm_bash: &Option<Arc<dyn Fn(crate::agent::DestructiveCommand) -> bool + Send + Sync>>,
     ask_user: &Option<
         Arc<dyn Fn(crate::agent::UserQuestionRequest) -> Result<String, String> + Send + Sync>,
     >,
@@ -1050,7 +1053,7 @@ fn run_verify_step(
             cfg,
             msgs,
             on_event,
-            clone_hooks_without_steer(cancel, confirm_oracle, ask_user),
+            clone_hooks_without_steer(cancel, confirm_oracle, confirm_bash, ask_user),
         );
         res_n?;
         if !ans_n.trim().is_empty() {
@@ -1070,6 +1073,7 @@ fn run_auto_loop(
     let max_fix = max_passes.saturating_sub(1);
     let cancel = hooks.cancel.clone();
     let confirm_oracle = hooks.confirm_oracle.clone();
+    let confirm_bash = hooks.confirm_bash.clone();
     let ask_user = hooks.ask_user.clone();
     let goal = last_user_goal(&initial);
     let status_before = git_dirty_fingerprint(&cfg.workdir);
@@ -1109,6 +1113,7 @@ fn run_auto_loop(
                 on_event,
                 &cancel,
                 &confirm_oracle,
+                &confirm_bash,
                 &ask_user,
                 &mut last_answer,
             )?;
@@ -1194,7 +1199,7 @@ fn run_auto_loop(
         cfg,
         msgs,
         on_event,
-        clone_hooks_without_steer(&cancel, &confirm_oracle, &ask_user),
+        clone_hooks_without_steer(&cancel, &confirm_oracle, &confirm_bash, &ask_user),
     );
     res_n?;
     if !ans_n.trim().is_empty() {
@@ -1216,6 +1221,7 @@ fn run_auto_loop(
                 on_event,
                 &cancel,
                 &confirm_oracle,
+                &confirm_bash,
                 &ask_user,
                 &mut last_answer,
             )?;
@@ -1299,6 +1305,7 @@ fn run_deep_loop(
     let total = 3usize;
     let cancel = hooks.cancel.clone();
     let confirm_oracle = hooks.confirm_oracle.clone();
+    let confirm_bash = hooks.confirm_bash.clone();
     let ask_user = hooks.ask_user.clone();
     let goal = last_user_goal(&initial);
     let status_before = git_dirty_fingerprint(&cfg.workdir);
@@ -1421,6 +1428,7 @@ fn run_deep_loop(
                 on_event,
                 &cancel,
                 &confirm_oracle,
+                &confirm_bash,
                 &ask_user,
                 &mut last_answer,
             )?;
@@ -1460,6 +1468,7 @@ fn run_race_loop(
     let n = cfg.loop_cfg.max_passes.clamp(2, 4);
     let temps = [0.15_f64, 0.45_f64, 0.70_f64, 0.30_f64];
     let cancel = hooks.cancel.clone();
+    let confirm_bash = hooks.confirm_bash.clone();
     let base_dir = cfg
         .session_dir
         .clone()
@@ -1537,6 +1546,7 @@ fn run_race_loop(
                 wcfg.session_dir = None;
                 let init = initial.clone();
                 let c_arc = cancel.clone();
+                let cb_arc = confirm_bash.clone();
                 let diff_bytes = base_tracked_diff.as_slice();
                 let untracked_ref = base_untracked.as_slice();
                 let root_ref = repo_root_canon.as_path();
@@ -1651,6 +1661,7 @@ fn run_race_loop(
                         &on_worker,
                         AgentHooks {
                             cancel: c_arc.clone(),
+                            confirm_bash: cb_arc.clone(),
                             ..AgentHooks::default()
                         },
                     );

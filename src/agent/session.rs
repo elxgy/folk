@@ -159,4 +159,103 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn append_run_metric_to_writes_jsonl() {
+        let path = std::env::temp_dir().join(format!(
+            "folk-metric-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        append_run_metric_to(
+            &path,
+            &RunMetric {
+                model: "Qwen4-35B-A3B".into(),
+                effort: "low".into(),
+                loop_mode: "auto".into(),
+                turns: 3,
+                edits: 1,
+                oracle_calls: 0,
+                prompt_tokens: 1200,
+                completion_tokens: 340,
+                elapsed_secs: 4,
+                kv_hit_pct: Some(92),
+                decode_tps: 112.4,
+                ok: true,
+            },
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let line = raw.trim();
+        let v = crate::json::parse(line).unwrap();
+        assert_eq!(v.get_str("model"), Some("Qwen4-35B-A3B"));
+        assert_eq!(v.get_num("turns"), Some(3.0));
+        assert_eq!(v.get_num("edits"), Some(1.0));
+        assert_eq!(v.get_num("kv_hit_pct"), Some(92.0));
+        assert_eq!(v.get("ok"), Some(&Value::Bool(true)));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RunMetric {
+    pub model: String,
+    pub effort: String,
+    pub loop_mode: String,
+    pub turns: usize,
+    pub edits: usize,
+    pub oracle_calls: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub elapsed_secs: u64,
+    pub kv_hit_pct: Option<usize>,
+    pub decode_tps: f64,
+    pub ok: bool,
+}
+
+pub fn append_run_metric_to(path: &Path, m: &RunMetric) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut fields = vec![
+        ("ts".into(), Value::num(ts as f64)),
+        ("model".into(), Value::str(m.model.clone())),
+        ("effort".into(), Value::str(m.effort.clone())),
+        ("loop_mode".into(), Value::str(m.loop_mode.clone())),
+        ("turns".into(), Value::num(m.turns as f64)),
+        ("edits".into(), Value::num(m.edits as f64)),
+        ("oracle_calls".into(), Value::num(m.oracle_calls as f64)),
+        ("prompt_tokens".into(), Value::num(m.prompt_tokens as f64)),
+        ("completion_tokens".into(), Value::num(m.completion_tokens as f64)),
+        ("elapsed_secs".into(), Value::num(m.elapsed_secs as f64)),
+        ("decode_tps".into(), Value::num((m.decode_tps * 10.0).round() / 10.0)),
+        ("ok".into(), Value::Bool(m.ok)),
+    ];
+    if let Some(kv) = m.kv_hit_pct {
+        fields.push(("kv_hit_pct".into(), Value::num(kv as f64)));
+    }
+    let line = format!("{}\n", Value::obj(fields).to_json());
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+pub fn append_run_metric(m: &RunMetric) {
+    #[cfg(test)]
+    {
+        let _ = m;
+    }
+    #[cfg(not(test))]
+    {
+        let path = folk_home_dir().join("metrics.jsonl");
+        append_run_metric_to(&path, m);
+    }
 }
