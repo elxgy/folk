@@ -4,8 +4,7 @@ use super::render::{render_error, render_live_markdown, render_message, render_w
 use super::theme::*;
 use super::{AddProjectOrigin, FolkApp};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke,
-    Vec2,
+    self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2,
 };
 use std::path::PathBuf;
 
@@ -178,21 +177,17 @@ impl FolkApp {
                                 .on_hover_text("Settings (Ctrl+,)")
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             let active = self.show_settings || gresp.hovered() || gresp.has_focus();
-                            ui.painter().rect(
-                                grect,
-                                CornerRadius::same(theme().r_ctrl),
-                                if active {
-                                    theme().pill_fill(26)
-                                } else {
-                                    Color32::TRANSPARENT
-                                },
-                                if active {
-                                    Stroke::new(1.0, theme().hover_strong)
-                                } else {
-                                    Stroke::NONE
-                                },
-                                egui::StrokeKind::Inside,
-                            );
+                            if active {
+                                ui.painter().rect_filled(
+                                    grect,
+                                    CornerRadius::same(theme().r_ctrl),
+                                    if self.show_settings {
+                                        theme().sel_side
+                                    } else {
+                                        theme().hover_side
+                                    },
+                                );
+                            }
                             stroke_icon(
                                 ui.painter(),
                                 grect.center(),
@@ -314,12 +309,10 @@ impl FolkApp {
                                     cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let active = cresp.hovered() || cresp.has_focus();
                                 if active {
-                                    ui.painter().rect(
+                                    ui.painter().rect_filled(
                                         cr,
                                         CornerRadius::same(theme().r_ctrl),
                                         theme().hover_side,
-                                        Stroke::new(1.0, theme().hair),
-                                        egui::StrokeKind::Inside,
                                     );
                                 }
                                 if cresp.has_focus() {
@@ -1563,15 +1556,12 @@ impl FolkApp {
                             .desired_width(ui.available_width().max(80.0))
                             .font(f(T_SMALL))
                             .text_color(theme().ink)
+                            .align(Align2::LEFT_CENTER)
                             .frame(
                                 Frame::new()
-                                    .fill(theme().bg)
-                                    .stroke(Stroke::new(
-                                        if ofoc { 1.5 } else { 1.0 },
-                                        if ofoc { theme().link } else { theme().input_border },
-                                    ))
+                                    .fill(if ofoc { theme().hover_bg } else { theme().bg })
                                     .corner_radius(CornerRadius::same(theme().r_ctrl))
-                                    .inner_margin(Margin::symmetric(10, 6)),
+                                    .inner_margin(Margin::symmetric(10, 7)),
                             ),
                     );
                     ui.add_space(10.0);
@@ -1639,9 +1629,8 @@ impl FolkApp {
             for (idx, (item, atts)) in queued.iter().enumerate() {
                 Frame::new()
                     .fill(theme().raised)
-                    .stroke(Stroke::new(1.0, theme().hair))
                     .corner_radius(CornerRadius::same(theme().r_ctrl))
-                    .inner_margin(Margin::symmetric(8, 4))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
@@ -1961,9 +1950,8 @@ impl FolkApp {
                                 ellipsize(ui.ctx(), &att.name, mono(T_MONO_CAPTION), 200.0);
                             Frame::new()
                                 .fill(theme().bg)
-                                .stroke(Stroke::new(1.0, theme().hair))
                                 .corner_radius(CornerRadius::same(theme().r_chip))
-                                .inner_margin(Margin::symmetric(8, 3))
+                                .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
@@ -2334,27 +2322,18 @@ impl FolkApp {
         if loop_anchor.is_some() {
             self.loop_menu_card_top = Some(rect.min.y);
         }
-        let hovered = ui.rect_contains_pointer(rect);
-        let (stroke_w, stroke_col) = if is_hovering_drop {
-            (2.0, theme().link)
-        } else if composer_focused {
-            (1.0, theme().hover_strong)
-        } else if hovered {
-            (1.0, theme().input_border)
-        } else {
-            (1.0, theme().hair)
-        };
+        let _ = composer_focused;
         if is_hovering_drop {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(theme().r_modal),
-                with_alpha(theme().link, 16),
+                with_alpha(theme().link, 24),
             );
         }
         ui.painter().rect_stroke(
             rect.shrink(0.5),
             CornerRadius::same(theme().r_modal),
-            Stroke::new(stroke_w, stroke_col),
+            Stroke::new(1.0, theme().hair),
             egui::StrokeKind::Inside,
         );
 
@@ -2491,13 +2470,9 @@ impl FolkApp {
                                             .desired_width(240.0)
                                             .frame(
                                                 Frame::new()
-                                                    .fill(theme().bg)
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        if tfoc { theme().link } else { theme().input_border },
-                                                    ))
+                                                    .fill(if tfoc { theme().hover_bg } else { theme().bg })
                                                     .corner_radius(CornerRadius::same(theme().r_ctrl))
-                                                    .inner_margin(Margin::symmetric(8, 5)),
+                                                    .inner_margin(Margin::symmetric(10, 6)),
                                             ),
                                     );
                                     if self.thread_find_focus {
@@ -3221,13 +3196,12 @@ impl FolkApp {
                             Sense::hover(),
                         );
                         let qid = ui.make_persistent_id("picker-search");
-                        let sfoc = ui.memory(|m| m.has_focus(qid));
                         ui.painter().line_segment(
                             [
                                 egui::pos2(srect.min.x + 6.0, srect.max.y - 1.0),
                                 egui::pos2(srect.max.x - 6.0, srect.max.y - 1.0),
                             ],
-                            Stroke::new(1.0, if sfoc { theme().link } else { theme().hair }),
+                            Stroke::new(1.0, theme().hair),
                         );
                         stroke_icon(
                             ui.painter(),

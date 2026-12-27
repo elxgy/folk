@@ -1046,23 +1046,14 @@ impl FolkApp {
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         let hovered = bresp.hovered() || bresp.has_focus();
-                        ui.painter().rect(
+                        ui.painter().rect_filled(
                             br,
                             CornerRadius::same(theme().r_ctrl),
                             if hovered {
-                                theme().hover_side
+                                theme().sel_side
                             } else {
-                                theme().raised
+                                theme().chip_subtle
                             },
-                            Stroke::new(
-                                1.0,
-                                if hovered {
-                                    theme().hover_strong
-                                } else {
-                                    theme().input_border
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
                         );
                         ui.painter().text(
                             br.center(),
@@ -1358,16 +1349,14 @@ impl FolkApp {
                 .on_hover_text("Commit changed files")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let cb_hov = cb_resp.hovered() || cb_resp.has_focus();
-            ui.painter().rect(
+            ui.painter().rect_filled(
                 cb_r,
                 CornerRadius::same(theme().r_ctrl),
                 if cb_hov {
-                    theme().hover_side
+                    theme().sel_side
                 } else {
-                    theme().surface_ctrl
+                    theme().chip_subtle
                 },
-                Stroke::new(1.0, if cb_hov { theme().input_border } else { theme().hair }),
-                egui::StrokeKind::Inside,
             );
             ui.painter().text(
                 cb_r.center(),
@@ -1838,24 +1827,16 @@ impl FolkApp {
         let (frect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
         let fhov = ui.rect_contains_pointer(frect);
         let fhas = !self.files_filter.is_empty();
-        ui.painter().rect(
+        ui.painter().rect_filled(
             frect,
             CornerRadius::same(theme().r_ctrl),
             if filter_focused {
-                theme().bg
+                theme().sel_side
             } else if fhov || fhas {
                 theme().hover_side
             } else {
-                theme().pill_fill(8)
+                theme().pill_fill(12)
             },
-            if filter_focused {
-                Stroke::new(1.0, theme().link)
-            } else if fhas {
-                Stroke::new(1.0, theme().hair)
-            } else {
-                Stroke::NONE
-            },
-            egui::StrokeKind::Inside,
         );
         stroke_icon(
             ui.painter(),

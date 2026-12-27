@@ -214,25 +214,16 @@ impl FolkApp {
         let hovered = ui.rect_contains_pointer(rect);
         let has_text = !self.find_text.is_empty();
         let fill = if focused {
-            theme().bg
+            theme().sel_side
         } else if hovered || has_text {
             theme().hover_side
         } else {
             egui::Color32::TRANSPARENT
         };
-        let stroke = if focused {
-            Stroke::new(1.0, theme().link)
-        } else if has_text {
-            Stroke::new(1.0, theme().hair)
-        } else {
-            Stroke::NONE
-        };
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             fill,
-            stroke,
-            egui::StrokeKind::Inside,
         );
         stroke_icon(
             ui.painter(),
@@ -370,16 +361,14 @@ impl FolkApp {
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let hovered = resp.hovered() || resp.has_focus();
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             if hovered {
-                theme().hover_side
+                theme().sel_side
             } else {
-                theme().surface_ctrl
+                theme().chip_subtle
             },
-            Stroke::new(1.0, if hovered { theme().hover_strong } else { theme().input_border }),
-            egui::StrokeKind::Inside,
         );
         stroke_icon(
             ui.painter(),

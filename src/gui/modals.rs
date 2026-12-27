@@ -292,17 +292,13 @@ impl FolkApp {
                         .align(Align2::LEFT_CENTER)
                         .frame(
                             Frame::new()
-                                .fill(theme().bg)
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if !self.add_project_error.is_empty() {
-                                        theme().red
-                                    } else if focused {
-                                        theme().link
-                                    } else {
-                                        theme().input_border
-                                    },
-                                ))
+                                .fill(if !self.add_project_error.is_empty() {
+                                    theme().err_bg
+                                } else if focused {
+                                    theme().hover_bg
+                                } else {
+                                    theme().bg
+                                })
                                 .corner_radius(CornerRadius::same(theme().r_ctrl))
                                 .inner_margin(Margin::symmetric(12, 10)),
                         ),
@@ -690,7 +686,7 @@ impl FolkApp {
                         egui::pos2(srect.min.x + 4.0, srect.max.y - 1.0),
                         egui::pos2(srect.max.x - 4.0, srect.max.y - 1.0),
                     ],
-                    Stroke::new(1.0, if focused { theme().link } else { theme().hair }),
+                    Stroke::new(1.0, theme().hair),
                 );
                 stroke_icon(
                     ui.painter(),
@@ -1012,11 +1008,7 @@ impl FolkApp {
                             .align(Align2::LEFT_CENTER)
                             .frame(
                                 Frame::new()
-                                    .fill(theme().bg)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if focused { theme().link } else { theme().input_border },
-                                    ))
+                                    .fill(if focused { theme().hover_bg } else { theme().bg })
                                     .corner_radius(CornerRadius::same(theme().r_ctrl))
                                     .inner_margin(Margin::symmetric(12, 9)),
                             ),
@@ -1604,15 +1596,7 @@ impl FolkApp {
                 let msg_id = ui.make_persistent_id("commit-msg-input");
                 let focused = ui.memory(|m| m.has_focus(msg_id));
                 let mresp = Frame::new()
-                    .fill(theme().bg)
-                    .stroke(Stroke::new(
-                        if focused { 1.5 } else { 1.0 },
-                        if focused {
-                            theme().link
-                        } else {
-                            theme().input_border
-                        },
-                    ))
+                    .fill(if focused { theme().hover_bg } else { theme().bg })
                     .corner_radius(CornerRadius::same(theme().r_ctrl))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
@@ -1788,11 +1772,7 @@ impl FolkApp {
                                 .align(Align2::LEFT_CENTER)
                                 .frame(
                                     Frame::new()
-                                        .fill(theme().bg)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if focused { theme().link } else { theme().input_border },
-                                        ))
+                                        .fill(if focused { theme().hover_bg } else { theme().bg })
                                         .corner_radius(CornerRadius::same(theme().r_ctrl))
                                         .inner_margin(Margin::symmetric(10, 8)),
                                 ),
@@ -1865,11 +1845,7 @@ impl FolkApp {
                                     .align(Align2::LEFT_CENTER)
                                     .frame(
                                         Frame::new()
-                                            .fill(theme().bg)
-                                            .stroke(Stroke::new(
-                                                1.0,
-                                                if focused { theme().link } else { theme().input_border },
-                                            ))
+                                            .fill(if focused { theme().hover_bg } else { theme().bg })
                                             .corner_radius(CornerRadius::same(theme().r_ctrl))
                                             .inner_margin(Margin::symmetric(10, 8)),
                                     ),
@@ -1896,8 +1872,7 @@ impl FolkApp {
                             ui.horizontal(|ui| {
                                 ui.add_space(76.0);
                                 Frame::new()
-                                    .fill(theme().bg)
-                                    .stroke(Stroke::new(1.0, if ok { theme().hair } else { theme().red }))
+                                    .fill(if ok { theme().bg } else { theme().err_bg })
                                     .corner_radius(CornerRadius::same(theme().r_ctrl))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {

@@ -774,23 +774,14 @@ impl FolkApp {
                         .interact(rr, ui.make_persistent_id("fv-revert"), Sense::click())
                         .on_hover_text("Revert changes to this file (saves checkpoint)")
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().rect(
+                    ui.painter().rect_filled(
                         rr,
                         CornerRadius::same(theme().r_ctrl),
                         if rresp.hovered() || rresp.has_focus() {
-                            theme().hover_side
+                            with_alpha(theme().red, 36)
                         } else {
-                            theme().surface_ctrl
+                            theme().chip_subtle
                         },
-                        Stroke::new(
-                            1.0,
-                            if rresp.hovered() {
-                                theme().red
-                            } else {
-                                theme().hair
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
                     );
                     ui.painter().text(
                         rr.center(),
@@ -1001,13 +992,9 @@ impl FolkApp {
                                             .desired_width(240.0)
                                             .frame(
                                                 Frame::new()
-                                                    .fill(if focused { theme().hover_side } else { theme().raised })
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        if focused { theme().link } else { theme().input_border },
-                                                    ))
+                                                    .fill(if focused { theme().sel_side } else { theme().raised })
                                                     .corner_radius(CornerRadius::same(theme().r_ctrl))
-                                                    .inner_margin(Margin::symmetric(8, 5)),
+                                                    .inner_margin(Margin::symmetric(10, 6)),
                                             ),
                                     );
                                     if fv.search_focus {

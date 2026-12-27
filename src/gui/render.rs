@@ -52,7 +52,6 @@ pub(crate) fn render_message(
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             Frame::new()
                 .fill(theme().sel_side)
-                .stroke(Stroke::new(1.0, theme().input_border))
                 .corner_radius(CornerRadius::same(theme().r_chip))
                 .inner_margin(Margin::symmetric(6, 2))
                 .show(ui, |ui| {
@@ -220,7 +219,6 @@ pub(crate) fn render_you(
                             for (k, name) in &badges {
                                 Frame::new()
                                     .fill(theme().raised)
-                                    .stroke(Stroke::new(1.0, theme().hair))
                                     .corner_radius(CornerRadius::same(theme().r_chip))
                                     .inner_margin(Margin::symmetric(6, 2))
                                     .show(ui, |ui| {
@@ -275,20 +273,13 @@ pub(crate) fn render_you(
                                     egui::Image::from_texture((tid, Vec2::new(dw, dh)))
                                         .corner_radius(CornerRadius::same(theme().r_ctrl))
                                         .paint_at(ui, tr);
-                                    ui.painter().rect(
-                                        tr,
-                                        CornerRadius::same(theme().r_ctrl),
-                                        Color32::TRANSPARENT,
-                                        Stroke::new(
-                                            1.0,
-                                            if tresp.hovered() {
-                                                theme().hover_strong
-                                            } else {
-                                                theme().hair
-                                            },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
+                                    if tresp.hovered() {
+                                        ui.painter().rect_filled(
+                                            tr,
+                                            CornerRadius::same(theme().r_ctrl),
+                                            theme().hover_tint,
+                                        );
+                                    }
                                     if tresp.clicked() {
                                         actions.open_image = Some((path, name));
                                     }
@@ -320,7 +311,6 @@ pub(crate) fn render_oracle_entry(ui: &mut egui::Ui, rest: &str, col_w: f32) {
     ui.add_space(6.0);
     Frame::new()
         .fill(theme().raised)
-        .stroke(Stroke::new(1.0, theme().hair))
         .corner_radius(CornerRadius::same(theme().r_ctrl))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1161,29 +1151,25 @@ pub(crate) fn render_error(
                     let bw = tw + icon_w + 28.0;
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(bw, 34.0), Sense::click());
                     let hovered = resp.hovered() || resp.has_focus();
-                    let (fill, stroke, fg) = if primary {
+                    let (fill, fg) = if primary {
                         (
                             if hovered { theme().send_hover } else { theme().link },
-                            Stroke::new(1.0, if hovered { theme().send_hover } else { theme().link }),
                             theme().primary_fg,
                         )
                     } else {
                         (
                             if hovered {
-                                theme().hover_side
+                                theme().sel_side
                             } else {
-                                theme().surface_ctrl
+                                theme().chip_subtle
                             },
-                            Stroke::new(1.0, if hovered { theme().hover_strong } else { theme().input_border }),
                             if hovered { theme().ink } else { theme().soft },
                         )
                     };
-                    ui.painter().rect(
+                    ui.painter().rect_filled(
                         r,
                         CornerRadius::same(theme().r_ctrl),
                         fill,
-                        stroke,
-                        egui::StrokeKind::Inside,
                     );
                     if ok_icon {
                         let x0 = r.center().x - (tw + icon_w) * 0.5;

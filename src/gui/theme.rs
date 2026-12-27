@@ -1063,13 +1063,7 @@ pub(crate) fn paint_monogram_tile(
     font_size: f32,
     radius: u8,
 ) {
-    painter.rect(
-        rect,
-        CornerRadius::same(radius),
-        theme().press_side,
-        egui::Stroke::new(1.0, theme().hair),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, CornerRadius::same(radius), theme().press_side);
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -1100,12 +1094,10 @@ pub(crate) fn paint_checkbox(
         painter.rect_filled(r, cr, t.link);
         stroke_icon(painter, r.center(), 12.0, Ico::Check, t.primary_fg);
     } else {
-        painter.rect(
+        painter.rect_filled(
             r,
             cr,
-            if hovered { t.hover_side } else { t.bg },
-            egui::Stroke::new(1.2, if hovered { t.hover_strong } else { t.input_border }),
-            egui::StrokeKind::Inside,
+            if hovered { t.sel_side } else { t.chip_subtle },
         );
     }
 }
@@ -1705,11 +1697,10 @@ pub(crate) fn focus_ring(ui: &egui::Ui, rect: egui::Rect, radius: u8) {
 }
 
 pub(crate) fn focus_ring_color(ui: &egui::Ui, rect: egui::Rect, radius: u8, color: Color32) {
-    ui.painter().rect_stroke(
-        rect.shrink(1.0),
-        CornerRadius::same(radius.saturating_sub(1)),
-        egui::Stroke::new(2.0, color),
-        egui::StrokeKind::Inside,
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(radius),
+        with_alpha(color, 24),
     );
 }
 

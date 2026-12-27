@@ -265,6 +265,7 @@ impl FolkApp {
         password: bool,
     ) -> egui::Response {
         let id = ui.make_persistent_id(("s-text", salt));
+        let focused = ui.memory(|m| m.has_focus(id));
         let mut te = egui::TextEdit::singleline(buf)
             .id(id)
             .hint_text(RichText::new(hint).font(f(T_SMALL)).color(theme().faint))
@@ -275,10 +276,9 @@ impl FolkApp {
             .password(password)
             .frame(
                 Frame::new()
-                    .fill(theme().bg)
-                    .stroke(Stroke::new(1.0, theme().input_border))
+                    .fill(if focused { theme().hover_bg } else { theme().bg })
                     .corner_radius(CornerRadius::same(theme().r_ctrl))
-                    .inner_margin(Margin::symmetric(10, 7)),
+                    .inner_margin(Margin::symmetric(10, 8)),
             );
         if password {
             te = te.font(mono(T_MONO_MICRO));
@@ -311,31 +311,27 @@ impl FolkApp {
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(bw, 34.0), sense);
         let active = enabled && (resp.hovered() || resp.has_focus());
-        let (fill, stroke, fg) = if !enabled {
-            (theme().track, Stroke::NONE, theme().faint)
+        let (fill, fg) = if !enabled {
+            (theme().track, theme().faint)
         } else if primary {
             (
                 if active { theme().send_hover } else { theme().link },
-                Stroke::new(1.0, if active { theme().send_hover } else { theme().link }),
                 theme().primary_fg,
             )
         } else {
             (
                 if active {
-                    theme().hover_side
+                    theme().sel_side
                 } else {
-                    theme().surface_ctrl
+                    theme().chip_subtle
                 },
-                Stroke::new(1.0, if active { theme().hover_strong } else { theme().input_border }),
                 if active { theme().ink } else { theme().soft },
             )
         };
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             fill,
-            stroke,
-            egui::StrokeKind::Inside,
         );
         let x0 = rect.center().x - (tw + icon_w) / 2.0;
         if let Some(ico) = icon {
@@ -373,22 +369,20 @@ impl FolkApp {
             if enabled { Sense::click() } else { Sense::hover() },
         );
         let active = enabled && (resp.hovered() || resp.has_focus());
-        let (fill, stroke, fg) = if !enabled {
-            (theme().track, Stroke::NONE, theme().faint)
+        let (fill, fg) = if !enabled {
+            (theme().track, theme().faint)
         } else {
             let f = if active {
                 theme().destructive_hover
             } else {
                 theme().destructive
             };
-            (f, Stroke::new(1.0, f), theme().destructive_fg)
+            (f, theme().destructive_fg)
         };
-        ui.painter().rect(
+        ui.painter().rect_filled(
             rect,
             CornerRadius::same(theme().r_ctrl),
             fill,
-            stroke,
-            egui::StrokeKind::Inside,
         );
         ui.painter()
             .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
@@ -442,12 +436,10 @@ impl FolkApp {
         if label.starts_with('/') || !label.contains('+') {
             let tw = Self::text_w(ui, label, font.clone());
             let (r, _) = ui.allocate_exact_size(Vec2::new(tw + 16.0, 28.0), Sense::hover());
-            ui.painter().rect(
+            ui.painter().rect_filled(
                 r,
                 CornerRadius::same(theme().r_ctrl),
-                theme().bg,
-                Stroke::new(1.0, theme().hair),
-                egui::StrokeKind::Inside,
+                theme().chip_subtle,
             );
             ui.painter()
                 .text(r.center(), Align2::CENTER_CENTER, label, font, theme().soft);
@@ -462,12 +454,10 @@ impl FolkApp {
                 let p = part.trim();
                 let tw = Self::text_w(ui, p, font.clone());
                 let (r, _) = ui.allocate_exact_size(Vec2::new((tw + 14.0).max(26.0), 26.0), Sense::hover());
-                ui.painter().rect(
+                ui.painter().rect_filled(
                     r,
                     CornerRadius::same(theme().r_ctrl),
-                    theme().bg,
-                    Stroke::new(1.0, theme().hair),
-                    egui::StrokeKind::Inside,
+                    theme().chip_subtle,
                 );
                 ui.painter()
                     .text(r.center(), Align2::CENTER_CENTER, p, font.clone(), theme().soft);
@@ -692,12 +682,10 @@ impl FolkApp {
             }
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::hover());
             let focused = ui.memory(|m| m.has_focus(search_id));
-            ui.painter().rect(
+            ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(theme().r_ctrl),
-                if focused { theme().hover_side } else { theme().raised },
-                Stroke::new(1.0, if focused { theme().hover_strong } else { theme().hair }),
-                egui::StrokeKind::Inside,
+                if focused { theme().sel_side } else { theme().raised },
             );
             stroke_icon(
                 ui.painter(),
@@ -774,12 +762,10 @@ impl FolkApp {
                     egui::pos2(rect.max.x - 20.0, rect.center().y),
                     Vec2::new(26.0, 26.0),
                 );
-                ui.painter().rect(
+                ui.painter().rect_filled(
                     kr,
                     CornerRadius::same(theme().r_chip),
-                    theme().bg,
-                    Stroke::new(1.0, theme().hair),
-                    egui::StrokeKind::Inside,
+                    theme().chip_subtle,
                 );
                 ui.painter()
                     .text(kr.center(), Align2::CENTER_CENTER, "/", mono(14.0), theme().muted);
@@ -1733,23 +1719,16 @@ impl FolkApp {
                                 ui.allocate_exact_size(Vec2::new(text_cw, 34.0), Sense::click());
                             picker_rect = Some(rect);
                             let active = picker_open || resp.hovered() || resp.has_focus();
-                            ui.painter().rect(
+                            ui.painter().rect_filled(
                                 rect,
                                 CornerRadius::same(theme().r_ctrl),
                                 if picker_open {
+                                    theme().sel_side
+                                } else if active {
                                     theme().hover_side
                                 } else {
                                     theme().bg
                                 },
-                                Stroke::new(
-                                    1.0,
-                                    if active {
-                                        theme().hover_strong
-                                    } else {
-                                        theme().input_border
-                                    },
-                                ),
-                                egui::StrokeKind::Inside,
                             );
                             let text_max = (rect.width() - 40.0).max(40.0);
                             let disp = ellipsize(ui.ctx(), &model_label, f(T_SMALL), text_max);
@@ -2820,24 +2799,16 @@ impl FolkApp {
                             ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let hovered = resp.hovered() || resp.has_focus();
-                        let border_c = if is_selected {
-                            active_t.hover_strong
-                        } else if hovered {
-                            active_t.input_border
-                        } else {
-                            active_t.hair
-                        };
-                        let border_w = if is_selected { 1.5 } else { 1.0 };
-                        ui.painter().rect(
+                        ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(active_t.r_card),
-                            if hovered && !is_selected {
+                            if is_selected {
+                                active_t.sel_side
+                            } else if hovered {
                                 active_t.hover_side
                             } else {
                                 active_t.bg
                             },
-                            Stroke::new(border_w, border_c),
-                            egui::StrokeKind::Inside,
                         );
                         if resp.has_focus() {
                             focus_ring(ui, rect, active_t.r_card);
@@ -3327,19 +3298,10 @@ impl FolkApp {
                         let (srect, _) =
                             ui.allocate_exact_size(Vec2::new(inner_w, 34.0), Sense::hover());
                         let sfocused = ui.memory(|m| m.has_focus(search_id));
-                        ui.painter().rect(
+                        ui.painter().rect_filled(
                             srect,
                             CornerRadius::same(theme().r_ctrl),
-                            theme().bg,
-                            Stroke::new(
-                                1.0,
-                                if sfocused {
-                                    theme().hover_strong
-                                } else {
-                                    theme().hair
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
+                            if sfocused { theme().hover_bg } else { theme().bg },
                         );
                         stroke_icon(
                             ui.painter(),
