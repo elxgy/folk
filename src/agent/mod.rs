@@ -58,7 +58,7 @@ pub use transcript::compact_messages;
 /// defaults can never drift between CLI, GUI, ACP, MCP, web and daemon.
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8082/v1";
 pub const DEFAULT_MODEL: &str = "Qwen4-35B-A3B";
-/// Reasoning models (Qwen4-35B / Muse Glimmer) routinely burn >4k tokens
+/// Reasoning models (e.g. Qwen4-35B) routinely burn >4k tokens
 /// thinking on non-trivial tasks, so default to 16,384.
 pub const DEFAULT_MAX_TOKENS: usize = 16_384;
 const MAX_PARALLEL_SUBAGENTS: usize = 3;
@@ -350,7 +350,7 @@ fn run_subagent(
     window: usize,
     cancel: Option<Arc<AtomicBool>>,
     parent_event: &(dyn Fn(&AgentEvent) + Sync),
-) -> String {
+) -> (String, usize, usize) {
     static SUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SUB_SEQ.fetch_add(1, Ordering::Relaxed);
     let purpose = load_roles_inner()
@@ -438,8 +438,18 @@ fn run_subagent(
     });
     let final_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let sink = final_text.clone();
+    let child_usage: Arc<Mutex<(usize, usize)>> = Arc::new(Mutex::new((0, 0)));
+    let usage_sink = child_usage.clone();
     let role_owned = role.to_string();
     let on_child = |ev: &AgentEvent| match ev {
+        AgentEvent::Turn {
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } => {
+            *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                (*prompt_tokens, *completion_tokens);
+        }
         AgentEvent::ToolCall { name, command, .. } => {
             parent_event(&AgentEvent::SubagentProgress {
                 role: role_owned.clone(),
@@ -525,7 +535,8 @@ fn run_subagent(
             ));
         }
     }
-    reply
+    let (cin, cout) = *child_usage.lock().unwrap_or_else(|e| e.into_inner());
+    (reply, cin, cout)
 }
 
 /// Drop the oldest complete conversation group (everything from index 1 up to
@@ -784,7 +795,6 @@ pub fn run_agent_with_hooks(
                                 msgs_at_last_usage,
                                 tool_schema_tokens,
                             );
-                            on_event(&AgentEvent::Final { text: recovered });
                             on_event(&AgentEvent::Turn {
                                 n: turn,
                                 context_tokens: ctx_now,
@@ -793,6 +803,7 @@ pub fn run_agent_with_hooks(
                                 elapsed_secs: started.elapsed().as_secs(),
                                 timings: r2.timings,
                             });
+                            on_event(&AgentEvent::Final { text: recovered });
                             let _ = write_transcript(cfg, &messages);
                             return Ok(());
                         }
@@ -819,7 +830,6 @@ pub fn run_agent_with_hooks(
                 msgs_at_last_usage,
                 tool_schema_tokens,
             );
-            on_event(&AgentEvent::Final { text: final_text });
             on_event(&AgentEvent::Turn {
                 n: turn,
                 context_tokens: ctx_now,
@@ -828,6 +838,7 @@ pub fn run_agent_with_hooks(
                 elapsed_secs: started.elapsed().as_secs(),
                 timings: res.timings,
             });
+            on_event(&AgentEvent::Final { text: final_text });
             let _ = write_transcript(cfg, &messages);
             return Ok(());
         }
@@ -1222,7 +1233,7 @@ pub fn run_agent_with_hooks(
                             name: "delegate".into(),
                             command: format!("parallel ({}): {}", specs.len(), roles_desc.join(", ")),
                         });
-                        let results: Vec<(String, String)> = std::thread::scope(|scope| {
+                        let results: Vec<(String, String, usize, usize)> = std::thread::scope(|scope| {
                             let handles: Vec<_> = specs
                                 .iter()
                                 .map(|(r, t, eff, wt)| {
@@ -1231,8 +1242,8 @@ pub fn run_agent_with_hooks(
                                     let eff_ref = eff.as_deref();
                                     let wt_flag = *wt;
                                     scope.spawn(move || {
-                                        let out = if t.trim().is_empty() {
-                                            "error: missing task".to_string()
+                                        let (out, cin, cout) = if t.trim().is_empty() {
+                                            ("error: missing task".to_string(), 0, 0)
                                         } else {
                                             run_subagent(
                                                 cfg,
@@ -1245,7 +1256,7 @@ pub fn run_agent_with_hooks(
                                                 on_event,
                                             )
                                         };
-                                        (r_owned, out)
+                                        (r_owned, out, cin, cout)
                                     })
                                 })
                                 .collect();
@@ -1253,16 +1264,20 @@ pub fn run_agent_with_hooks(
                                 .into_iter()
                                 .map(|h| {
                                     h.join().unwrap_or_else(|_| {
-                                        ("worker".into(), "subagent thread panicked".into())
+                                        ("worker".into(), "subagent thread panicked".into(), 0, 0)
                                     })
                                 })
                                 .collect()
                         });
+                        for (_, _, cin, cout) in &results {
+                            total_in += cin;
+                            total_out += cout;
+                        }
                         (
                             results
                                 .iter()
                                 .enumerate()
-                                .map(|(i, (r, text))| format!("=== [{}] {} ===\n{}", i + 1, r, text))
+                                .map(|(i, (r, text, _, _))| format!("=== [{}] {} ===\n{}", i + 1, r, text))
                                 .collect::<Vec<_>>()
                                 .join("\n\n"),
                             false,
@@ -1281,19 +1296,19 @@ pub fn run_agent_with_hooks(
                     if task.trim().is_empty() {
                         ("error: missing task".to_string(), true)
                     } else {
-                        (
-                            run_subagent(
-                                cfg,
-                                &role,
-                                &task,
-                                eff.as_deref(),
-                                wt,
-                                window,
-                                cancel.clone(),
-                                on_event,
-                            ),
-                            false,
-                        )
+                        let (text, cin, cout) = run_subagent(
+                            cfg,
+                            &role,
+                            &task,
+                            eff.as_deref(),
+                            wt,
+                            window,
+                            cancel.clone(),
+                            on_event,
+                        );
+                        total_in += cin;
+                        total_out += cout;
+                        (text, false)
                     }
                 };
                 on_event(&AgentEvent::ToolResult {

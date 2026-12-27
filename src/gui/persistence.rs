@@ -15,18 +15,11 @@ pub(crate) struct PresetEntry {
 }
 
 pub(crate) fn default_presets() -> Vec<PresetEntry> {
-    vec![
-        PresetEntry {
-            label: "Qwen4-35B · 8082".to_string(),
-            base_url: "http://127.0.0.1:8082/v1".to_string(),
-            model: "Qwen4-35B-A3B".to_string(),
-        },
-        PresetEntry {
-            label: "Muse Glimmer · 8083".to_string(),
-            base_url: "http://127.0.0.1:8083/v1".to_string(),
-            model: "Muse-Glimmer-1.5-30B".to_string(),
-        },
-    ]
+    vec![PresetEntry {
+        label: "Qwen4-35B · 8082".to_string(),
+        base_url: "http://127.0.0.1:8082/v1".to_string(),
+        model: "Qwen4-35B-A3B".to_string(),
+    }]
 }
 
 pub(crate) struct GuiSettings {
@@ -731,6 +724,47 @@ pub(crate) fn append_session_turn_summary(dir: &Path, summary: &TurnSummary) {
     write_meta_obj(dir, pairs);
 }
 
+pub(crate) fn clean_thread_title(raw: &str) -> String {
+    let mut scan = raw.trim();
+    let mut first_att_name: Option<String> = None;
+    loop {
+        let trimmed = scan.trim_start();
+        let Some(after) = trimmed.strip_prefix('[') else {
+            scan = trimmed;
+            break;
+        };
+        let Some(end) = after.find(']') else {
+            scan = trimmed;
+            break;
+        };
+        let inner = &after[..end];
+        if let Some((k, name)) = inner.split_once(' ') {
+            if matches!(k, "IMG" | "PDF" | "DOC" | "FILE") && !name.trim().is_empty() {
+                if first_att_name.is_none() {
+                    let clean_name = name.trim();
+                    let base = Path::new(clean_name)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| clean_name.to_string());
+                    first_att_name = Some(base);
+                }
+                scan = &after[end + 1..];
+                continue;
+            }
+        }
+        scan = trimmed;
+        break;
+    }
+    let body = collapse_ws(scan);
+    if !body.is_empty() {
+        body
+    } else if let Some(name) = first_att_name {
+        format!("Attached {name}")
+    } else {
+        "New thread".to_string()
+    }
+}
+
 pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(raw) = fs::read_to_string(dir.join("transcript.json")) else {
@@ -738,6 +772,7 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
     };
     let turns = session_turn_summaries(dir);
     let mut turn_idx = 0usize;
+    let mut oracle_calls: HashMap<String, String> = HashMap::new();
     for line in raw.lines() {
         if line.trim().is_empty() {
             continue;
@@ -797,7 +832,13 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     Some(i) => &content[..i],
                     None => content,
                 };
-                out.push(format!("> {}", truncate(cleaned, 2000)));
+                if let Some(kind) = field_str(&fields, "tool_call_id")
+                    .and_then(|cid| oracle_calls.remove(cid))
+                {
+                    out.push(format!("@oracle {kind} · Oracle\n{cleaned}"));
+                } else {
+                    out.push(format!("> {}", truncate(cleaned, 2000)));
+                }
             }
             _ => {}
         }
@@ -811,7 +852,19 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     .get("function")
                     .and_then(|f| f.get_str("arguments"))
                     .unwrap_or("");
-                if name == "bash" {
+                if name == "ask_oracle" {
+                    let kind = match json::parse(args) {
+                        Ok(Value::Obj(fs)) => field_str(&fs, "kind")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("question")
+                            .to_string(),
+                        _ => "question".to_string(),
+                    };
+                    if let Some(cid) = call.get_str("id").filter(|s| !s.is_empty()) {
+                        oracle_calls.insert(cid.to_string(), kind);
+                    }
+                } else if name == "bash" {
                     let cmd = match json::parse(args) {
                         Ok(Value::Obj(fs)) => fs
                             .iter()
@@ -1102,7 +1155,7 @@ pub(crate) fn load_sessions(active: Option<&Path>) -> Vec<(PathBuf, String, Stri
             let label = session_title(&p).unwrap_or_else(|| {
                 session_lines(&p)
                     .into_iter()
-                    .find_map(|l| l.strip_prefix("You: ").map(|t| collapse_ws(t)))
+                    .find_map(|l| l.strip_prefix("You: ").map(clean_thread_title))
                     .unwrap_or_else(|| {
                         let name = p
                             .file_name()
@@ -1149,6 +1202,9 @@ pub(crate) fn load_session_search_text(dir: &Path) -> String {
     }
     parts.join(" · ")
 }
+
+#[cfg(test)]
+pub(crate) static TEST_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1390,8 +1446,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    static TEST_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn oracle_and_stash_settings_roundtrip() {
         let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1447,5 +1501,43 @@ mod tests {
         assert_eq!(entry.verify_cmd.as_deref(), Some("go vet ./..."));
         assert_eq!(entry.loop_mode, Some(agent::LoopMode::Deep));
         assert_eq!(entry.reasoning_effort.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn clean_thread_title_strips_attachment_header_tags() {
+        assert_eq!(
+            clean_thread_title("[IMG assets/folk-icon-512.png]\nDescribe this"),
+            "Describe this"
+        );
+        assert_eq!(
+            clean_thread_title("[IMG a.png] [FILE src/main.rs]   check both"),
+            "check both"
+        );
+        assert_eq!(
+            clean_thread_title("[IMG assets/folk-icon-512.png]"),
+            "Attached folk-icon-512.png"
+        );
+        assert_eq!(clean_thread_title("   "), "New thread");
+    }
+
+    #[test]
+    fn session_lines_replays_ask_oracle_as_card() {
+        let dir = std::env::temp_dir().join(format!("folk-oracle-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tx = [
+            r#"{"role":"user","content":"Review boundaries"}"#,
+            r#"{"role":"assistant","content":"","tool_calls":[{"id":"call_o1","type":"function","function":{"name":"ask_oracle","arguments":"{\"kind\":\"review\",\"question\":\"Check DEC-0006\"}"}}]}"#,
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_o1\",\"content\":\"## Verdict\\nSound deferral.\\n[harness: turn 1/20 | ctx ~100/8192 (1%) | 2s]\"}",
+            r#"{"role":"assistant","content":"Done."}"#,
+        ]
+        .join("\n");
+        fs::write(dir.join("transcript.json"), tx).unwrap();
+        let lines = session_lines(&dir);
+        assert!(!lines.iter().any(|l| l.starts_with("$ ask_oracle")));
+        assert!(lines
+            .iter()
+            .any(|l| l == "@oracle review · Oracle\n## Verdict\nSound deferral."));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

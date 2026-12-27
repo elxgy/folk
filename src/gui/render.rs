@@ -306,12 +306,27 @@ pub(crate) fn render_work_group(
     }
     ui.add_space(6.0);
     let mut n_tools = 0usize;
+    let mut non_bash_tool = false;
     let mut n_thoughts = 0usize;
     let mut n_oracle = 0usize;
     let mut failed: Option<String> = None;
     for l in group {
-        if l.starts_with("$ ") {
+        if let Some(cmd) = l.strip_prefix("$ ") {
             n_tools += 1;
+            if [
+                "repo_map ",
+                "plan ",
+                "delegate ",
+                "widget ",
+                "context_prune ",
+                "ask_user ",
+                "ask_oracle ",
+            ]
+            .iter()
+            .any(|p| cmd.starts_with(p))
+            {
+                non_bash_tool = true;
+            }
         } else if l.starts_with("thinking: ") {
             n_thoughts += 1;
         } else if l.starts_with("@oracle ") {
@@ -368,7 +383,8 @@ pub(crate) fn render_work_group(
     );
     let mut parts: Vec<String> = Vec::new();
     if n_tools > 0 {
-        parts.push(format!("{n_tools} command{}", if n_tools == 1 { "" } else { "s" }));
+        let noun = if non_bash_tool { "tool" } else { "command" };
+        parts.push(format!("{n_tools} {noun}{}", if n_tools == 1 { "" } else { "s" }));
     }
     if n_thoughts > 0 {
         parts.push(format!("{n_thoughts} thought{}", if n_thoughts == 1 { "" } else { "s" }));

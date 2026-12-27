@@ -119,6 +119,7 @@ pub struct OpenCodeAgentInfo {
     pub id: String,
     pub name: String,
     pub mode: String,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -265,6 +266,9 @@ pub(crate) fn parse_opencode_version(raw: &str) -> String {
         .or_else(|| rest.strip_prefix('V'))
         .unwrap_or(rest)
         .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
         .to_string()
 }
 
@@ -330,10 +334,33 @@ pub(crate) fn parse_opencode_agents(raw: &str) -> Vec<OpenCodeAgentInfo> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(id);
+        let read_only = if let Some(perms) = item
+            .get("permissions")
+            .and_then(|p| p.as_arr())
+            .filter(|a| !a.is_empty())
+        {
+            let mut edit_allowed = true;
+            for rule in perms {
+                let action = rule.get_str("action").unwrap_or("").trim();
+                let resource = rule.get_str("resource").unwrap_or("").trim();
+                let effect = rule.get_str("effect").unwrap_or("").trim();
+                if (action == "*" || action == "edit") && resource == "*" {
+                    edit_allowed = effect == "allow";
+                }
+            }
+            !edit_allowed
+        } else {
+            id.eq_ignore_ascii_case("plan")
+                || item
+                    .get_str("description")
+                    .map(|d| d.to_ascii_lowercase().contains("read-only"))
+                    .unwrap_or(false)
+        };
         out.push(OpenCodeAgentInfo {
             id: id.to_string(),
             name: name.to_string(),
             mode: mode.to_string(),
+            read_only,
         });
     }
     out.sort_by(|a, b| {
@@ -1093,6 +1120,8 @@ pub(crate) mod tests {
     fn parse_opencode_api_catalog_extracts_providers_variants_default_and_agents() {
         assert_eq!(parse_opencode_version("opencode v2.6.7\n"), "2.6.7");
         assert_eq!(parse_opencode_version("1.4.2"), "1.4.2");
+        assert_eq!(parse_opencode_version("opencode v2.6.7 (abc1234)"), "2.6.7");
+        assert_eq!(parse_opencode_version("  opencode 2.6.7  extra  "), "2.6.7");
 
         assert_eq!(split_oracle_model_variant("opencode-go/glm-5.4#high"), ("opencode-go/glm-5.4", Some("high")));
         assert_eq!(split_oracle_model_variant("opencode-go/glm-5.4#"), ("opencode-go/glm-5.4", None));
@@ -1129,15 +1158,20 @@ pub(crate) mod tests {
 
         let agents = parse_opencode_agents(
             r#"{"data":[
-                {"id":"build","name":"Build","mode":"primary","hidden":false},
+                {"id":"build","name":"Build","mode":"primary","hidden":false,"permissions":[{"action":"*","resource":"*","effect":"allow"}]},
+                {"id":"goal","name":"goal","mode":"primary","hidden":false,"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"subagent","resource":"*","effect":"allow"}]},
                 {"id":"title","name":"Title","mode":"primary","hidden":true},
                 {"id":"explore","name":"Explore","mode":"subagent","hidden":false},
-                {"id":"plan","name":"Plan","mode":"primary","hidden":false}
+                {"id":"plan","name":"Plan","mode":"primary","hidden":false,"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"deny"},{"action":"edit","resource":"/tmp/plan/*","effect":"allow"}]}
             ]}"#,
         );
-        assert_eq!(agents.len(), 2);
+        assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].id, "plan");
+        assert!(agents[0].read_only);
         assert_eq!(agents[1].id, "build");
+        assert!(!agents[1].read_only);
+        assert_eq!(agents[2].id, "goal");
+        assert!(!agents[2].read_only);
     }
 
     #[test]

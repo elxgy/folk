@@ -141,6 +141,7 @@ pub(crate) struct ActiveRun {
     pub(crate) live_subagent: Option<String>,
     pub(crate) turn_count: usize,
     pub(crate) tok_chars: usize,
+    pub(crate) first_tok_at: Option<Instant>,
     pub(crate) last_tok_s: Option<f32>,
     pub(crate) ctx_tokens: usize,
     pub(crate) ctx_measured: bool,
@@ -1339,7 +1340,14 @@ impl FolkApp {
                     }) => {
                         run.ctx_tokens = context_tokens;
                         run.ctx_measured = prompt_tokens > 0;
-                        if completion_tokens > 0 && elapsed_secs > 0 {
+                        if timings.predicted_per_second.is_finite()
+                            && timings.predicted_per_second > 0.1
+                        {
+                            run.last_tok_s = Some(timings.predicted_per_second as f32);
+                        } else if run.last_tok_s.is_none()
+                            && completion_tokens > 0
+                            && elapsed_secs > 0
+                        {
                             run.last_tok_s = Some(completion_tokens as f32 / elapsed_secs as f32);
                         }
                         if is_active {
@@ -1448,6 +1456,7 @@ impl FolkApp {
                         run.turn_count += 1;
                         run.live_tool_cmd = Some(command.clone());
                         run.live_tool_out.clear();
+                        run.first_tok_at = None;
                         let line = format!("$ {command}");
                         run.lines_cache.push(line.clone());
                         if is_active {
@@ -1491,8 +1500,13 @@ impl FolkApp {
                         }
                         let secs = run.started.elapsed().as_secs();
                         let tok_s = run.last_tok_s.or_else(|| {
-                            if secs >= 1 && run.tok_chars >= 12 {
-                                Some((run.tok_chars as f32 / 4.0) / secs as f32)
+                            let decode_secs = run
+                                .first_tok_at
+                                .map(|t| t.elapsed().as_secs_f32())
+                                .filter(|s| *s >= 0.1)
+                                .unwrap_or(secs as f32);
+                            if decode_secs >= 0.1 && run.tok_chars >= 12 {
+                                Some((run.tok_chars as f32 / 4.0) / decode_secs)
                             } else {
                                 None
                             }
@@ -1511,6 +1525,7 @@ impl FolkApp {
                         run.started = Instant::now();
                         run.turn_count = 0;
                         run.tok_chars = 0;
+                        run.first_tok_at = None;
                         run.last_tok_s = None;
                         run.partial.clear();
                         run.live_tool_cmd = None;
@@ -1518,10 +1533,12 @@ impl FolkApp {
                         run.live_subagent = None;
                     }
                     GuiEvent::Agent(AgentEvent::Delta { text }) => {
+                        run.first_tok_at.get_or_insert_with(Instant::now);
                         run.tok_chars += text.len();
                         run.partial.push_str(&text);
                     }
                     GuiEvent::Agent(AgentEvent::Reasoning { text }) => {
+                        run.first_tok_at.get_or_insert_with(Instant::now);
                         run.tok_chars += text.len();
                         run.reasoning.push_str(&text);
                     }
@@ -1687,6 +1704,32 @@ impl FolkApp {
         } else if sync_active_ui {
             self.last_prompt = Some(task.clone());
         }
+        // Ensure CLI / `--demo --session` runs always persist canonical `cwd` and
+        // a clean title in meta.json so the sidebar groups them under their project.
+        let need_cwd = session_cwd(sd).is_none();
+        let need_title = session_title(sd).is_none();
+        if need_cwd || need_title {
+            let canon_wd = fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+            let wd_str = canon_wd.display().to_string();
+            let title_seed = if need_title {
+                let first_line = task
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("");
+                let cleaned = clean_thread_title(first_line);
+                if cleaned == "New thread" && !attachments.is_empty() {
+                    format!("Attached {}", attachments[0].name)
+                } else {
+                    cleaned
+                }
+            } else {
+                session_title(sd).unwrap_or_else(|| "New thread".to_string())
+            };
+            write_session_meta_title(sd, &canon_wd, &title_seed);
+            ensure_project(&mut self.projects, &wd_str);
+            self.expanded_projects.insert(wd_str);
+            self.sessions = load_sessions(self.cfg.session_dir.as_deref());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let (steer_tx, steer_rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1702,6 +1745,7 @@ impl FolkApp {
             live_subagent: None,
             turn_count: 0,
             tok_chars: 0,
+            first_tok_at: None,
             last_tok_s: None,
             ctx_tokens: if sync_active_ui { self.ctx_tokens } else { 0 },
             ctx_measured: if sync_active_ui {
@@ -1935,6 +1979,7 @@ impl FolkApp {
                         live_subagent: Some(format!("Consulting oracle ({model_label})…")),
                         turn_count: 0,
                         tok_chars: 0,
+                        first_tok_at: None,
                         last_tok_s: None,
                         ctx_tokens: self.ctx_tokens,
                         ctx_measured: self.ctx_measured,
@@ -2127,6 +2172,7 @@ impl FolkApp {
                     live_subagent: Some("Compacting context…".to_string()),
                     turn_count: 0,
                     tok_chars: 0,
+                    first_tok_at: None,
                     last_tok_s: None,
                     ctx_tokens: self.ctx_tokens,
                     ctx_measured: self.ctx_measured,
@@ -2594,13 +2640,13 @@ impl FolkApp {
                 d.text
                     .lines()
                     .find(|l| !l.trim().is_empty())
-                    .map(collapse_ws)
+                    .map(clean_thread_title)
             })
             .or_else(|| {
                 fallback_title.and_then(|t| {
                     t.lines()
                         .find(|l| !l.trim().is_empty())
-                        .map(collapse_ws)
+                        .map(clean_thread_title)
                 })
             })
             .unwrap_or_else(|| "New thread".to_string());
@@ -2640,7 +2686,7 @@ impl FolkApp {
                 if let Some(first) = self
                     .lines
                     .iter()
-                    .find_map(|l| l.strip_prefix("You: ").map(collapse_ws))
+                    .find_map(|l| l.strip_prefix("You: ").map(clean_thread_title))
                 {
                     let cwd = session_cwd(dir)
                         .map(PathBuf::from)
@@ -4356,6 +4402,7 @@ mod tests {
 
     #[test]
     fn app_state_defaults_when_server_unreachable() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
@@ -4378,6 +4425,7 @@ mod tests {
 
     #[test]
     fn offline_probe_retries_fast_and_success_maps_model_and_context() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
@@ -4571,6 +4619,7 @@ mod tests {
 
     #[test]
     fn active_run_queues_followups_and_allows_switching() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
@@ -4592,6 +4641,7 @@ mod tests {
                 live_subagent: None,
                 turn_count: 0,
                 tok_chars: 0,
+                first_tok_at: None,
                 last_tok_s: None,
                 ctx_tokens: 0,
                 ctx_measured: false,
@@ -4644,6 +4694,7 @@ mod tests {
 
     #[test]
     fn slash_help_and_effort_update_state() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
@@ -4659,6 +4710,7 @@ mod tests {
 
     #[test]
     fn migrate_pending_attachments_moves_files_into_session_dir() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
@@ -4703,6 +4755,7 @@ mod tests {
 
     #[test]
     fn apply_oracle_probe_updates_catalog_and_clears_error() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
         cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
@@ -4731,6 +4784,7 @@ mod tests {
                 id: "plan".to_string(),
                 name: "Plan".to_string(),
                 mode: "primary".to_string(),
+                read_only: true,
             }],
         };
         app.apply_oracle_probe(Ok(cat.clone()));
@@ -4746,6 +4800,7 @@ mod tests {
 
     #[test]
     fn verify_slash_command_scopes_to_active_project_only() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir_a = std::env::temp_dir().join(format!("folk-ver-a-{}", std::process::id()));
         let dir_b = std::env::temp_dir().join(format!("folk-ver-b-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir_a);

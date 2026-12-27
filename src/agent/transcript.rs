@@ -18,6 +18,44 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Ensure `meta.json` in `dir` records a canonical `cwd` so CLI and GUI
+/// sessions group under their project in the sidebar without clobbering
+/// existing `title`/`turns` fields.
+pub(crate) fn ensure_session_cwd_meta(dir: &std::path::Path, workdir: &std::path::Path) {
+    let meta_path = dir.join("meta.json");
+    let mut pairs = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| crate::json::parse(&raw).ok())
+        .and_then(|v| match v {
+            Value::Obj(p) => Some(p),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if pairs
+        .iter()
+        .find(|(k, _)| k == "cwd")
+        .and_then(|(_, v)| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let canon = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let cwd_val = Value::str(canon.display().to_string());
+    if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == "cwd") {
+        *existing = cwd_val;
+    } else {
+        pairs.push(("cwd".to_string(), cwd_val));
+    }
+    let tmp = dir.join("meta.json.tmp");
+    let body = Value::Obj(pairs).to_json();
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        if fs::rename(&tmp, &meta_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 /// Write `transcript.json` atomically and return `(fnv1a64, byte_len)` so the
 /// agent loop can detect external/model edits on subsequent turns.
 pub(crate) fn write_transcript(cfg: &Config, messages: &[Value]) -> Option<(u64, usize)> {
@@ -38,6 +76,9 @@ pub(crate) fn write_transcript(cfg: &Config, messages: &[Value]) -> Option<(u64,
         eprintln!("folk: cannot replace transcript {}: {}", path.display(), e);
         let _ = fs::remove_file(&tmp);
         return None;
+    }
+    if cfg.depth == 0 {
+        ensure_session_cwd_meta(dir, &cfg.workdir);
     }
     Some(sig)
 }
@@ -394,5 +435,42 @@ mod tests {
         assert!(req_raw.contains("HEAD_X"));
         assert!(req_raw.contains("TAIL_Y"));
         assert!(req_raw.contains("omitted"));
+    }
+
+    #[test]
+    fn write_transcript_persists_cwd_meta_only_for_root_and_preserves_fields() {
+        let base = std::env::temp_dir().join(format!("folk-tx-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root_sess = base.join("root");
+        let sub_sess = base.join("sub");
+        let wd = base.join("proj");
+        fs::create_dir_all(&root_sess).unwrap();
+        fs::create_dir_all(&wd).unwrap();
+        let canon_wd = fs::canonicalize(&wd).unwrap().display().to_string();
+
+        // Pre-seed title and turns to ensure they are preserved.
+        fs::write(
+            root_sess.join("meta.json"),
+            r#"{"title":"Keep Me","turns":[{"tools":1,"secs":2}]}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.workdir = wd.clone();
+        cfg.session_dir = Some(root_sess.clone());
+        let msgs = vec![msg("user", "hi")];
+        assert!(write_transcript(&cfg, &msgs).is_some());
+        let raw = fs::read_to_string(root_sess.join("meta.json")).unwrap();
+        let parsed = crate::json::parse(&raw).unwrap();
+        assert_eq!(parsed.get_str("title"), Some("Keep Me"));
+        assert_eq!(parsed.get_str("cwd"), Some(canon_wd.as_str()));
+        assert_eq!(parsed.get("turns").and_then(|t| t.as_arr()).map(|a| a.len()), Some(1));
+
+        // Subagents (depth > 0) must not write meta.json.
+        cfg.depth = 1;
+        cfg.session_dir = Some(sub_sess.clone());
+        assert!(write_transcript(&cfg, &msgs).is_some());
+        assert!(!sub_sess.join("meta.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

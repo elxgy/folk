@@ -310,7 +310,7 @@ impl FolkApp {
         let tile =
             egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, rect.min.y + 16.0), Vec2::splat(24.0));
         paint_monogram_tile(ui.painter(), tile, &name, T_MONOGRAM, theme().r_ctrl);
-        let text_w = (w - 34.0 - 86.0).max(60.0);
+        let text_w = (w - 34.0 - 76.0).max(60.0);
         let branch_txt = self
             .git_status
             .as_ref()
@@ -339,7 +339,7 @@ impl FolkApp {
                 egui::pos2(bx, rect.min.y + 11.0),
                 Vec2::new(branch_w, 18.0),
             );
-            if br.max.x <= rect.max.x - 84.0 {
+            if br.max.x <= rect.max.x - 76.0 {
                 ui.painter().rect(
                     br,
                     CornerRadius::same(theme().r_chip),

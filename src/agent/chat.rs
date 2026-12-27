@@ -445,6 +445,26 @@ pub(crate) fn chat_with_tools(
     }
 }
 
+/// Compute post-TTFT decode throughput when the server did not report
+/// `timings.predicted_per_second`, preserving any server-reported rate.
+fn apply_decode_rate_fallback(
+    timings: &mut TurnTimings,
+    completion_tokens: usize,
+    first_token_at: Option<std::time::Instant>,
+) {
+    if timings.predicted_per_second <= 0.1 && completion_tokens > 0 {
+        if let Some(t0) = first_token_at {
+            let decode_secs = t0.elapsed().as_secs_f64();
+            if decode_secs >= 0.05 {
+                timings.predicted_per_second = completion_tokens as f64 / decode_secs;
+                if timings.predicted_n == 0 {
+                    timings.predicted_n = completion_tokens;
+                }
+            }
+        }
+    }
+}
+
 fn is_client_http_err(e: &str) -> bool {
     if let Some(rest) = e.strip_prefix("HTTP ") {
         if let Some(code_str) = rest.split(':').next() {
@@ -567,6 +587,7 @@ pub(crate) fn chat_stream(
         // accumulated reasoning is persisted on the assistant message
         // (reasoning_content) so reloaded sessions keep their Thinking chip
         let mut reasoning = String::new();
+        let mut first_token_at: Option<std::time::Instant> = None;
         let repeat_abort = AtomicBool::new(false);
         let mut last_content_check = 0usize;
         let mut last_reasoning_check = 0usize;
@@ -603,6 +624,7 @@ pub(crate) fn chat_stream(
             };
             if let Some(text) = delta.get_str("content") {
                 if !text.is_empty() {
+                    first_token_at.get_or_insert_with(std::time::Instant::now);
                     content.push_str(text);
                     on_delta(text);
                     if content.len().saturating_sub(last_content_check) >= 512 {
@@ -614,6 +636,7 @@ pub(crate) fn chat_stream(
                 }
             }
             if let Some(r) = reasoning_of(delta) {
+                first_token_at.get_or_insert_with(std::time::Instant::now);
                 reasoning.push_str(r);
                 on_reasoning(r);
                 if reasoning.len().saturating_sub(last_reasoning_check) >= 512 {
@@ -624,6 +647,9 @@ pub(crate) fn chat_stream(
                 }
             }
             if let Some(tc) = delta.get("tool_calls").and_then(|t| t.as_arr()) {
+                if !tc.is_empty() {
+                    first_token_at.get_or_insert_with(std::time::Instant::now);
+                }
                 for part in tc {
                     let idx = part.get_num("index").unwrap_or(0.0) as usize;
                     let entry = calls
@@ -703,6 +729,7 @@ pub(crate) fn chat_stream(
                         .collect();
                     pairs.push(("tool_calls".into(), Value::arr(arr)));
                 }
+                apply_decode_rate_fallback(&mut timings, completion_tokens, first_token_at);
                 return Ok(ChatResult {
                     message: Value::obj(pairs),
                     prompt_tokens,
@@ -933,5 +960,24 @@ mod tests {
         // Distinct short non-loop text must not trigger
         assert!(!detect_repetition_tail("normal reply with unique words."));
         let _ = table;
+    }
+
+    #[test]
+    fn decode_rate_fallback_uses_first_token_and_respects_server_timings() {
+        let mut t = TurnTimings::default();
+        let t0 = std::time::Instant::now() - Duration::from_millis(500);
+        apply_decode_rate_fallback(&mut t, 50, Some(t0));
+        assert!(t.predicted_per_second > 50.0 && t.predicted_per_second < 120.0);
+        assert_eq!(t.predicted_n, 50);
+
+        // Server-reported rate must win over local fallback.
+        let mut srv_t = TurnTimings {
+            predicted_per_second: 93.1,
+            predicted_n: 161,
+            ..TurnTimings::default()
+        };
+        apply_decode_rate_fallback(&mut srv_t, 161, Some(t0));
+        assert!((srv_t.predicted_per_second - 93.1).abs() < 0.01);
+        assert_eq!(srv_t.predicted_n, 161);
     }
 }

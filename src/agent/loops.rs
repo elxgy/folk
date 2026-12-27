@@ -1456,6 +1456,7 @@ fn run_race_loop(
         );
         return run_auto_loop(cfg, initial, on_event, hooks);
     }
+    let race_started = std::time::Instant::now();
     let n = cfg.loop_cfg.max_passes.clamp(2, 4);
     let temps = [0.15_f64, 0.45_f64, 0.70_f64, 0.30_f64];
     let cancel = hooks.cancel.clone();
@@ -1522,160 +1523,216 @@ fn run_race_loop(
         format!("running {n} parallel worktree attempts…"),
     );
 
-    let results: Vec<(usize, String, String, Option<i32>)> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for idx in 0..n {
-            let wt_res = TempWorktree::create(&repo_root_canon, &base_dir, &format!("{idx}"));
-            let mut wcfg = cfg.clone();
-            wcfg.temperature = temps[idx % temps.len()];
-            wcfg.loop_cfg.mode = LoopMode::Off;
-            wcfg.depth = 1;
-            wcfg.session_dir = None;
-            let init = initial.clone();
-            let c_arc = cancel.clone();
-            let diff_bytes = base_tracked_diff.as_slice();
-            let untracked_ref = base_untracked.as_slice();
-            let root_ref = repo_root_canon.as_path();
-            let sub_ref = rel_subdir.as_deref();
-            handles.push(s.spawn(move || {
-                let wt = match wt_res {
-                    Ok(w) => w,
-                    Err(e) => return (idx, format!("worktree error: {e}"), String::new(), Some(1)),
-                };
-                if has_dirty_base {
-                    if !diff_bytes.is_empty() {
-                        let tmp_patch = wt.path.join(".folk-race-base.patch");
-                        if fs::write(&tmp_patch, diff_bytes).is_ok() {
-                            let _ = Command::new("git")
-                                .arg("-C")
-                                .arg(&wt.path)
-                                .args(["apply", "--allow-empty"])
-                                .arg(&tmp_patch)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            let _ = fs::remove_file(&tmp_patch);
+    let results: Vec<(usize, String, String, Option<i32>, usize, usize, f64)> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for idx in 0..n {
+                let wt_res = TempWorktree::create(&repo_root_canon, &base_dir, &format!("{idx}"));
+                let mut wcfg = cfg.clone();
+                wcfg.temperature = temps[idx % temps.len()];
+                wcfg.loop_cfg.mode = LoopMode::Off;
+                wcfg.depth = 1;
+                wcfg.session_dir = None;
+                let init = initial.clone();
+                let c_arc = cancel.clone();
+                let diff_bytes = base_tracked_diff.as_slice();
+                let untracked_ref = base_untracked.as_slice();
+                let root_ref = repo_root_canon.as_path();
+                let sub_ref = rel_subdir.as_deref();
+                handles.push(s.spawn(move || {
+                    let wt = match wt_res {
+                        Ok(w) => w,
+                        Err(e) => {
+                            return (
+                                idx,
+                                format!("worktree error: {e}"),
+                                String::new(),
+                                Some(1),
+                                0,
+                                0,
+                                0.0,
+                            )
                         }
-                    }
-                    for rel in untracked_ref {
-                        let src = root_ref.join(rel);
-                        let dst = wt.path.join(rel);
-                        if src.is_file() {
-                            if let Some(parent) = dst.parent() {
-                                let _ = fs::create_dir_all(parent);
+                    };
+                    if has_dirty_base {
+                        if !diff_bytes.is_empty() {
+                            let tmp_patch = wt.path.join(".folk-race-base.patch");
+                            if fs::write(&tmp_patch, diff_bytes).is_ok() {
+                                let _ = Command::new("git")
+                                    .arg("-C")
+                                    .arg(&wt.path)
+                                    .args(["apply", "--allow-empty"])
+                                    .arg(&tmp_patch)
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                                let _ = fs::remove_file(&tmp_patch);
                             }
-                            let _ = fs::copy(&src, &dst);
                         }
+                        for rel in untracked_ref {
+                            let src = root_ref.join(rel);
+                            let dst = wt.path.join(rel);
+                            if src.is_file() {
+                                if let Some(parent) = dst.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let _ = fs::copy(&src, &dst);
+                            }
+                        }
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(&wt.path)
+                            .args(["add", "-A"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(&wt.path)
+                            .args([
+                                "-c",
+                                "user.name=folk",
+                                "-c",
+                                "user.email=folk@localhost",
+                                "-c",
+                                "commit.gpgsign=false",
+                                "commit",
+                                "--no-verify",
+                                "-m",
+                                "folk-race-base",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
                     }
+                    wcfg.workdir = match sub_ref {
+                        Some(sub) => wt.path.join(sub),
+                        None => wt.path.clone(),
+                    };
+                    let cand_role = format!("candidate #{idx}");
+                    on_event(&AgentEvent::SubagentProgress {
+                        role: cand_role.clone(),
+                        detail: "started".to_string(),
+                    });
+                    let w_stats = std::sync::Mutex::new((0usize, 0usize, 0.0f64));
+                    let on_worker = |ev: &AgentEvent| match ev {
+                        AgentEvent::ToolCall { name, command, .. } => {
+                            on_event(&AgentEvent::SubagentProgress {
+                                role: cand_role.clone(),
+                                detail: format!("{name}: {}", one_line(command, 80)),
+                            });
+                        }
+                        AgentEvent::Turn {
+                            prompt_tokens,
+                            completion_tokens,
+                            timings,
+                            ..
+                        } => {
+                            if let Ok(mut g) = w_stats.lock() {
+                                g.0 = *prompt_tokens;
+                                g.1 = *completion_tokens;
+                                if timings.predicted_per_second.is_finite()
+                                    && timings.predicted_per_second > g.2
+                                {
+                                    g.2 = timings.predicted_per_second;
+                                }
+                            }
+                        }
+                        _ => {}
+                    };
+                    let (_, _, final_txt) = run_pass_with_stats(
+                        &wcfg,
+                        init,
+                        &on_worker,
+                        AgentHooks {
+                            cancel: c_arc.clone(),
+                            ..AgentHooks::default()
+                        },
+                    );
+                    // Mark new untracked files with intent-to-add so git diff HEAD includes them.
                     let _ = Command::new("git")
                         .arg("-C")
                         .arg(&wt.path)
-                        .args(["add", "-A"])
+                        .args(["add", "-N", "."])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                    let _ = Command::new("git")
+                    let diff = Command::new("git")
                         .arg("-C")
                         .arg(&wt.path)
-                        .args([
-                            "-c",
-                            "user.name=folk",
-                            "-c",
-                            "user.email=folk@localhost",
-                            "-c",
-                            "commit.gpgsign=false",
-                            "commit",
-                            "--no-verify",
-                            "-m",
-                            "folk-race-base",
-                        ])
+                        .args(["diff", "HEAD"])
                         .stdin(Stdio::null())
-                        .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status();
-                }
-                wcfg.workdir = match sub_ref {
-                    Some(sub) => wt.path.join(sub),
-                    None => wt.path.clone(),
-                };
-                let (_, _, final_txt) = run_pass_with_stats(
-                    &wcfg,
-                    init,
-                    &|_| {},
-                    AgentHooks {
-                        cancel: c_arc.clone(),
-                        ..AgentHooks::default()
-                    },
-                );
-                // Mark new untracked files with intent-to-add so git diff HEAD includes them.
-                let _ = Command::new("git")
-                    .arg("-C")
-                    .arg(&wt.path)
-                    .args(["add", "-N", "."])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                let diff = Command::new("git")
-                    .arg("-C")
-                    .arg(&wt.path)
-                    .args(["diff", "HEAD"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                    .unwrap_or_default();
-                let wt_changed: Vec<String> = Command::new("git")
-                    .arg("-C")
-                    .arg(&wt.path)
-                    .args(["diff", "--name-only", "HEAD"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()
-                    .map(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let check_specs = resolve_verify_specs(&wcfg, &wt_changed);
-                let check_code = if check_specs.is_empty() {
-                    None
-                } else {
-                    let mut first_fail: Option<i32> = None;
-                    for spec in check_specs {
-                        let mut ccfg = wcfg.clone();
-                        ccfg.workdir = spec.cwd;
-                        let (out, is_err) = run_bash_streaming(
-                            &ccfg,
-                            &spec.cmd,
-                            wcfg.tool_timeout_secs,
-                            c_arc.as_deref(),
-                            None,
-                            None,
-                        );
-                        let code = parse_exit_code(&out, is_err);
-                        if is_err || code != 0 {
-                            first_fail = Some(if code == 0 { 1 } else { code });
-                            break;
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                        .unwrap_or_default();
+                    let wt_changed: Vec<String> = Command::new("git")
+                        .arg("-C")
+                        .arg(&wt.path)
+                        .args(["diff", "--name-only", "HEAD"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let check_specs = resolve_verify_specs(&wcfg, &wt_changed);
+                    let check_code = if check_specs.is_empty() {
+                        None
+                    } else {
+                        on_event(&AgentEvent::SubagentProgress {
+                            role: cand_role.clone(),
+                            detail: "verifying…".to_string(),
+                        });
+                        let mut first_fail: Option<i32> = None;
+                        for spec in check_specs {
+                            let mut ccfg = wcfg.clone();
+                            ccfg.workdir = spec.cwd;
+                            let (out, is_err) = run_bash_streaming(
+                                &ccfg,
+                                &spec.cmd,
+                                wcfg.tool_timeout_secs,
+                                c_arc.as_deref(),
+                                None,
+                                None,
+                            );
+                            let code = parse_exit_code(&out, is_err);
+                            if is_err || code != 0 {
+                                first_fail = Some(if code == 0 { 1 } else { code });
+                                break;
+                            }
                         }
-                    }
-                    Some(first_fail.unwrap_or(0))
-                };
-                (idx, final_txt, diff, check_code)
-            }));
-        }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
+                        Some(first_fail.unwrap_or(0))
+                    };
+                    let done_detail = match check_code {
+                        Some(0) => "verified (pass)".to_string(),
+                        Some(c) => format!("check failed (exit {c})"),
+                        None => "done".to_string(),
+                    };
+                    on_event(&AgentEvent::SubagentProgress {
+                        role: cand_role,
+                        detail: done_detail,
+                    });
+                    let (w_in, w_out, w_tps) = *w_stats.lock().unwrap_or_else(|e| e.into_inner());
+                    (idx, final_txt, diff, check_code, w_in, w_out, w_tps)
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
 
     if is_cancelled(&cancel) {
         return Ok(());
@@ -1683,15 +1740,27 @@ fn run_race_loop(
     if results.is_empty() {
         return Err("all parallel race workers failed".to_string());
     }
-    let passing: Vec<&(usize, String, String, Option<i32>)> =
-        results.iter().filter(|(_, _, _, c)| *c == Some(0)).collect();
-    let pool: Vec<&(usize, String, String, Option<i32>)> = if !passing.is_empty() {
-        passing
-    } else {
-        results.iter().collect()
-    };
+    let passing: Vec<&(usize, String, String, Option<i32>, usize, usize, f64)> =
+        results.iter().filter(|r| r.3 == Some(0)).collect();
+    let pool: Vec<&(usize, String, String, Option<i32>, usize, usize, f64)> =
+        if !passing.is_empty() {
+            passing
+        } else {
+            results.iter().collect()
+        };
+    emit_loop(
+        on_event,
+        LoopMode::Race,
+        n,
+        n,
+        format!(
+            "judging {} candidate{}…",
+            pool.len(),
+            if pool.len() == 1 { "" } else { "s" }
+        ),
+    );
     let mut judge_prompt = format!("User goal:\n{goal}\n\nPick the best candidate index (use the exact candidate number listed) and briefly explain why. Reply starting with `WINNER: <idx>`.\n\n");
-    for (idx, ans, diff, code) in &pool {
+    for (idx, ans, diff, code, _, _, _) in &pool {
         let chk = match code {
             Some(0) => "check=PASS",
             Some(_) => "check=FAIL",
@@ -1727,9 +1796,20 @@ fn run_race_loop(
         .and_then(|r| r.trim().chars().next())
         .and_then(|c| c.to_digit(10))
         .map(|d| d as usize)
-        .and_then(|id| pool.iter().copied().find(|(i, _, _, _)| *i == id))
+        .and_then(|id| pool.iter().copied().find(|r| r.0 == id))
         .unwrap_or(pool[0]);
-    let (winner_idx, win_ans, win_diff, win_code) = picked;
+    let (winner_idx, win_ans, win_diff, win_code, _, _, _) = picked;
+    let judge_rationale = judge_reply
+        .split("WINNER:")
+        .nth(1)
+        .map(|tail| {
+            let trimmed = tail.trim();
+            let after_idx = trimmed
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '—' | '–' | '-' | ':' | '.'));
+            one_line(after_idx, 180)
+        })
+        .unwrap_or_default();
     let mut apply_err: Option<PathBuf> = None;
     if !win_diff.trim().is_empty() {
         let patch_path = base_dir.join(format!("race-candidate-{winner_idx}.patch"));
@@ -1778,7 +1858,7 @@ fn run_race_loop(
         }
     }
     let mut final_text = if win_ans.trim().is_empty() {
-        judge_reply
+        judge_reply.clone()
     } else {
         win_ans.clone()
     };
@@ -1787,14 +1867,6 @@ fn run_race_loop(
             "\n\n[warning: winning candidate #{winner_idx} patch could not be applied cleanly to the working tree; saved to {}]",
             saved_patch.display()
         ));
-    }
-    if cfg.session_dir.is_some() {
-        let mut saved = load_latest_messages(cfg, &initial);
-        saved.push(Value::obj(vec![
-            ("role".into(), Value::str("assistant")),
-            ("content".into(), Value::str(final_text.clone())),
-        ]));
-        let _ = write_transcript(cfg, &saved);
     }
     let chk_note = match win_code {
         Some(0) => " · verified".to_string(),
@@ -1806,6 +1878,29 @@ fn run_race_loop(
     } else {
         ""
     };
+    let race_summary = if judge_rationale.is_empty() {
+        format!("Parallel race ({n} candidates, selected #{winner_idx}{chk_note}{apply_note})")
+    } else {
+        format!(
+            "Parallel race ({n} candidates, selected #{winner_idx}{chk_note}{apply_note}): {judge_rationale}"
+        )
+    };
+    let ctx_now = if cfg.session_dir.is_some() {
+        let mut saved = load_latest_messages(cfg, &initial);
+        saved.push(Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("reasoning_content".into(), Value::str(race_summary)),
+            ("content".into(), Value::str(final_text.clone())),
+        ]));
+        let est = crate::agent::estimate_tokens(&saved);
+        let _ = write_transcript(cfg, &saved);
+        est
+    } else {
+        crate::agent::estimate_tokens(&initial)
+    };
+    let total_in: usize = results.iter().map(|r| r.4).sum();
+    let total_out: usize = results.iter().map(|r| r.5).sum();
+    let best_tps: f64 = results.iter().map(|r| r.6).fold(0.0, f64::max);
     emit_loop(
         on_event,
         LoopMode::Race,
@@ -1813,6 +1908,17 @@ fn run_race_loop(
         n,
         format!("selected candidate #{winner_idx}{chk_note}{apply_note}"),
     );
+    on_event(&AgentEvent::Turn {
+        n: 1,
+        context_tokens: ctx_now,
+        prompt_tokens: total_in,
+        completion_tokens: total_out,
+        elapsed_secs: race_started.elapsed().as_secs(),
+        timings: crate::agent::TurnTimings {
+            predicted_per_second: best_tps,
+            ..Default::default()
+        },
+    });
     on_event(&AgentEvent::Final { text: final_text });
     Ok(())
 }
@@ -2304,7 +2410,7 @@ mod tests {
         let (url, count, srv) = spawn_mock_replies(vec![
             text_reply("cand 0 ok"),
             text_reply("cand 1 ok"),
-            text_reply("WINNER: 0"),
+            text_reply("WINNER: 0 — cleaner patch"),
         ]);
         let cfg = Config {
             base_url: url,
@@ -2320,9 +2426,36 @@ mod tests {
             ..Config::default()
         };
         let msgs = crate::agent::initial_messages("t.json", "check state".into());
-        run_agent_with_loop(&cfg, msgs, &|_| {}, AgentHooks::default()).unwrap();
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let saw_cand_progress = std::sync::Mutex::new(false);
+        run_agent_with_loop(
+            &cfg,
+            msgs,
+            &|ev| match ev {
+                AgentEvent::SubagentProgress { role, .. } => {
+                    if role == "candidate #0" || role == "candidate #1" {
+                        *saw_cand_progress.lock().unwrap() = true;
+                    }
+                }
+                AgentEvent::Turn { .. } => events.lock().unwrap().push("turn"),
+                AgentEvent::Final { .. } => events.lock().unwrap().push("final"),
+                _ => {}
+            },
+            AgentHooks::default(),
+        )
+        .unwrap();
         srv.join().unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert!(*saw_cand_progress.lock().unwrap());
+        let evs = events.lock().unwrap().clone();
+        let turn_pos = evs.iter().position(|e| *e == "turn").expect("Turn emitted");
+        let final_pos = evs.iter().position(|e| *e == "final").expect("Final emitted");
+        assert!(turn_pos < final_pos, "Turn must precede Final");
+        let tx = fs::read_to_string(dir.join("transcript.json")).unwrap();
+        let last_msg = crate::json::parse(tx.lines().last().unwrap()).unwrap();
+        let rc = last_msg.get_str("reasoning_content").unwrap_or("");
+        assert!(rc.contains("selected #0"), "expected selected #0 in {rc}");
+        assert!(rc.contains("cleaner patch"), "expected rationale in {rc}");
         assert_eq!(fs::read_to_string(dir.join("base.txt")).unwrap(), "dirty-v2\n");
         assert_eq!(fs::read_to_string(dir.join("note.txt")).unwrap(), "keep-me\n");
         let _ = fs::remove_dir_all(&dir);

@@ -1735,12 +1735,17 @@ impl FolkApp {
                     }
 
                     Self::s_divider(ui);
-                    if !oracle_agents.is_empty() {
+                    let ro_agents: Vec<&agent::OpenCodeAgentInfo> =
+                        oracle_agents.iter().filter(|a| a.read_only).collect();
+                    let active_is_non_ro = !oracle_agent_val.is_empty()
+                        && !oracle_agents.is_empty()
+                        && !ro_agents.iter().any(|a| a.id == oracle_agent_val);
+                    if !ro_agents.is_empty() || !oracle_agents.is_empty() && !oracle_agent_val.is_empty() {
                         let mut agent_items: Vec<(String, String)> = vec![(
                             "Default".to_string(),
                             String::new(),
                         )];
-                        for a in &oracle_agents {
+                        for a in &ro_agents {
                             let lbl = if a.name.chars().all(|c| !c.is_uppercase()) {
                                 let mut chs = a.name.chars();
                                 match chs.next() {
@@ -1755,7 +1760,7 @@ impl FolkApp {
                             agent_items.push((lbl, a.id.clone()));
                         }
                         if !oracle_agent_val.is_empty()
-                            && !oracle_agents.iter().any(|a| a.id == oracle_agent_val)
+                            && !ro_agents.iter().any(|a| a.id == oracle_agent_val)
                         {
                             agent_items.push((oracle_agent_val.clone(), oracle_agent_val.clone()));
                         }
@@ -1763,10 +1768,15 @@ impl FolkApp {
                             .iter()
                             .map(|(lbl, id)| (lbl.as_str(), id.as_str()))
                             .collect();
+                        let agent_desc = if active_is_non_ro {
+                            "Selected agent may edit files — prefer Plan"
+                        } else {
+                            "Primary read-only OpenCode agent for consultations"
+                        };
                         let picked_agent = Self::s_row(
                             ui,
                             "Read-only agent",
-                            "Primary OpenCode agent used for consultations",
+                            agent_desc,
                             chip_cw,
                             |ui| {
                                 Self::s_chip_flow_right(
