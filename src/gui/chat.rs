@@ -2,7 +2,7 @@
 use super::persistence::{ensure_project, project_name, session_title, PresetEntry};
 use super::render::{render_error, render_live_markdown, render_message, render_work_group, MessageActions};
 use super::theme::*;
-use super::{AddProjectOrigin, FolkApp};
+use super::{AddProjectOrigin, FolkApp, LiveSubagent, SubagentState};
 use eframe::egui::{
     self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2,
 };
@@ -222,6 +222,210 @@ pub(crate) fn minimap_fisheye_width(distance: Option<usize>) -> f32 {
         Some(2) => 10.0,
         _ => 8.0,
     }
+}
+
+pub(crate) fn stable_thinking_tail(reasoning: &str, max_bytes: usize) -> &str {
+    let trimmed = reasoning.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut start = trimmed.len().saturating_sub(max_bytes);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    let slice = &trimmed[start..];
+    if let Some(nl) = slice.find('\n') {
+        let after = slice[nl + 1..].trim_start();
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    if let Some(ws) = slice.find(char::is_whitespace) {
+        let after = slice[ws..].trim_start();
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    slice.trim_start()
+}
+
+pub(crate) fn latest_thinking_headline(reasoning: &str) -> String {
+    let line = reasoning
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = line
+        .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>' | ' '))
+        .replace("**", "")
+        .replace('`', "");
+    collapse_ws(&cleaned)
+}
+
+fn render_live_subagents(ui: &mut egui::Ui, subagents: &[LiveSubagent], col_w: f32) {
+    if subagents.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    let card_w = (col_w - 2.0).max(160.0);
+    Frame::new()
+        .fill(theme().raised)
+        .stroke(Stroke::new(1.0, theme().hair))
+        .corner_radius(CornerRadius::same(theme().r_card))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            let inner_w = (card_w - 24.0).max(120.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            let done_cnt = subagents
+                .iter()
+                .filter(|s| s.status != SubagentState::Running)
+                .count();
+            let running_cnt = subagents.len().saturating_sub(done_cnt);
+            let title = if subagents.len() == 1 {
+                "Subagent"
+            } else {
+                "Subagents"
+            };
+            let summary = if subagents.len() == 1 {
+                match subagents[0].status {
+                    SubagentState::Running => "running".to_string(),
+                    SubagentState::Done => "done".to_string(),
+                    SubagentState::Error => "error".to_string(),
+                }
+            } else if running_cnt == 0 {
+                format!("{}/{} done", done_cnt, subagents.len())
+            } else {
+                format!("{}/{} done · {} running", done_cnt, subagents.len(), running_cnt)
+            };
+            let (hrect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
+            stroke_icon(
+                ui.painter(),
+                egui::pos2(hrect.min.x + 8.0, hrect.center().y),
+                15.0,
+                Ico::GitBranch,
+                theme().link,
+            );
+            ui.painter().text(
+                egui::pos2(hrect.min.x + 22.0, hrect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                fm(T_MICRO),
+                theme().ink,
+            );
+            ui.painter().text(
+                egui::pos2(hrect.max.x, hrect.center().y),
+                Align2::RIGHT_CENTER,
+                summary,
+                mono(T_MONO_CAPTION),
+                theme().faint,
+            );
+            ui.add_space(4.0);
+            for (idx, sub) in subagents.iter().enumerate() {
+                if idx > 0 {
+                    let (sep, _) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep, CornerRadius::ZERO, with_alpha(theme().hair, 180));
+                }
+                let subtitle = if !sub.detail.trim().is_empty() {
+                    sub.detail.as_str()
+                } else {
+                    sub.task.as_str()
+                };
+                let has_detail = !subtitle.trim().is_empty();
+                let row_h = if has_detail { 44.0 } else { 28.0 };
+                let (r, _) = ui.allocate_exact_size(Vec2::new(inner_w, row_h), Sense::hover());
+                let top_cy = r.min.y + 14.0;
+                let dot_col = match sub.status {
+                    SubagentState::Running => theme().link,
+                    SubagentState::Done => theme().ok,
+                    SubagentState::Error => theme().red,
+                };
+                ui.painter()
+                    .circle_filled(egui::pos2(r.min.x + 8.0, top_cy), 3.5, dot_col);
+                let elapsed = sub.finished_secs.unwrap_or_else(|| sub.started.elapsed().as_secs());
+                let meta = if sub.steps > 0 {
+                    format!(
+                        "{} step{} · {elapsed}s",
+                        sub.steps,
+                        if sub.steps == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("{elapsed}s")
+                };
+                let meta_w = FolkApp::text_w(ui, &meta, mono(T_MONO_CAPTION));
+                ui.painter().text(
+                    egui::pos2(r.max.x, top_cy),
+                    Align2::RIGHT_CENTER,
+                    &meta,
+                    mono(T_MONO_CAPTION),
+                    theme().faint,
+                );
+                let wt_w = if sub.worktree { 62.0 } else { 0.0 };
+                let role_max = (r.width() - 22.0 - meta_w - 12.0 - wt_w).max(40.0);
+                let role_shown = ellipsize(ui.ctx(), &sub.role, fm(T_SMALL), role_max);
+                let role_w = FolkApp::text_w(ui, &role_shown, fm(T_SMALL));
+                ui.painter().text(
+                    egui::pos2(r.min.x + 20.0, top_cy),
+                    Align2::LEFT_CENTER,
+                    &role_shown,
+                    fm(T_SMALL),
+                    theme().ink,
+                );
+                let mut header_end = r.min.x + 20.0 + role_w;
+                if sub.worktree {
+                    let pill = egui::Rect::from_min_size(
+                        egui::pos2(header_end + 8.0, top_cy - 9.0),
+                        Vec2::new(54.0, 18.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill,
+                        CornerRadius::same(theme().r_chip),
+                        theme().chip_subtle,
+                    );
+                    ui.painter().text(
+                        pill.center(),
+                        Align2::CENTER_CENTER,
+                        "worktree",
+                        f(T_CAPTION - 1.0),
+                        theme().muted,
+                    );
+                    header_end = pill.max.x;
+                }
+                if !sub.task.trim().is_empty() && sub.task.trim() != subtitle.trim() {
+                    let tx = header_end + 8.0;
+                    let tw = (r.max.x - meta_w - 12.0 - tx).max(0.0);
+                    if tw >= 48.0 {
+                        ui.painter().text(
+                            egui::pos2(tx, top_cy),
+                            Align2::LEFT_CENTER,
+                            ellipsize(ui.ctx(), &collapse_ws(&sub.task), f(T_CAPTION), tw),
+                            f(T_CAPTION),
+                            theme().faint,
+                        );
+                    }
+                }
+                if has_detail {
+                    let detail_max = (r.width() - 22.0).max(40.0);
+                    let shown_detail =
+                        ellipsize(ui.ctx(), &collapse_ws(subtitle), mono(T_MONO_CAPTION), detail_max);
+                    ui.painter().text(
+                        egui::pos2(r.min.x + 20.0, r.min.y + 33.0),
+                        Align2::LEFT_CENTER,
+                        shown_detail,
+                        mono(T_MONO_CAPTION),
+                        if sub.status == SubagentState::Error {
+                            theme().red
+                        } else {
+                            theme().muted
+                        },
+                    );
+                }
+            }
+        });
+    ui.add_space(4.0);
 }
 
 fn centered_lane<R>(
@@ -1972,7 +2176,9 @@ impl FolkApp {
         let was_focused = ui.memory(|m| m.has_focus(composer_id));
         let mut picked_slash: Option<String> = None;
         let mut slash_via_enter = false;
+        let mut slash_nav_moved = false;
         let mut picked_mention: Option<String> = None;
+        let mut mention_nav_moved = false;
         let mut popup_consumed_enter = false;
         let mut enter_submit = false;
         let mut queue_submit = false;
@@ -1986,9 +2192,11 @@ impl FolkApp {
                         } else {
                             sel - 1
                         };
+                        slash_nav_moved = true;
                     }
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                         self.slash_sel = (sel + 1) % slash_matches.len();
+                        slash_nav_moved = true;
                     }
                     let sel = self.slash_sel.min(slash_matches.len() - 1);
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
@@ -2009,9 +2217,11 @@ impl FolkApp {
                         } else {
                             sel - 1
                         };
+                        mention_nav_moved = true;
                     }
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                         self.mention_sel = (sel + 1) % mention_matches.len();
+                        mention_nav_moved = true;
                     }
                     let sel = self.mention_sel.min(mention_matches.len() - 1);
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
@@ -2030,125 +2240,6 @@ impl FolkApp {
                     }
                 });
             }
-        }
-        if !slash_matches.is_empty() {
-            let sel = self.slash_sel.min(slash_matches.len() - 1);
-            let _scard = Frame::new()
-                .fill(theme().raised)
-                .stroke(Stroke::new(1.0, theme().hair))
-                .corner_radius(CornerRadius::same(theme().r_card))
-                .inner_margin(Margin::same(5))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 28,
-                    spread: 0,
-                    color: theme().shadow,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .id_salt("slash-popup-scroll")
-                        .auto_shrink([false, true])
-                        .max_height(256.0)
-                        .show(ui, |ui| {
-                            for (idx, (cmd, desc)) in slash_matches.iter().enumerate() {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 34.0),
-                                    Sense::click(),
-                                );
-                                if idx == sel || resp.hovered() || resp.has_focus() {
-                                    ui.painter().rect(
-                                        r,
-                                        CornerRadius::same(theme().r_ctrl),
-                                        if idx == sel { theme().sel_side } else { theme().hover_side },
-                                        Stroke::NONE,
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if resp.has_focus() {
-                                    focus_ring(ui, r, theme().r_ctrl);
-                                }
-                                ui.painter().text(
-                                    egui::pos2(r.min.x + 10.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    cmd,
-                                    mono(T_MONO_MICRO),
-                                    theme().ink,
-                                );
-                                let desc_max = (r.width() - 144.0).max(40.0);
-                                ui.painter().text(
-                                    egui::pos2(r.min.x + 132.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    ellipsize(ui.ctx(), desc, f(T_MICRO), desc_max),
-                                    f(T_MICRO),
-                                    theme().muted,
-                                );
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    picked_slash = Some(cmd.clone());
-                                }
-                            }
-                        });
-                });
-            ui.add_space(6.0);
-        } else if !mention_matches.is_empty() {
-            let sel = self.mention_sel.min(mention_matches.len() - 1);
-            let _mcard = Frame::new()
-                .fill(theme().raised)
-                .stroke(Stroke::new(1.0, theme().hair))
-                .corner_radius(CornerRadius::same(theme().r_card))
-                .inner_margin(Margin::same(5))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 28,
-                    spread: 0,
-                    color: theme().shadow,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .id_salt("mention-popup-scroll")
-                        .auto_shrink([false, true])
-                        .max_height(256.0)
-                        .show(ui, |ui| {
-                            for (idx, rel) in mention_matches.iter().enumerate() {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 34.0),
-                                    Sense::click(),
-                                );
-                                if idx == sel || resp.hovered() || resp.has_focus() {
-                                    ui.painter().rect(
-                                        r,
-                                        CornerRadius::same(theme().r_ctrl),
-                                        if idx == sel { theme().sel_side } else { theme().hover_side },
-                                        Stroke::NONE,
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if resp.has_focus() {
-                                    focus_ring(ui, r, theme().r_ctrl);
-                                }
-                                stroke_icon(
-                                    ui.painter(),
-                                    egui::pos2(r.min.x + 15.0, r.center().y),
-                                    16.0,
-                                    Ico::FileText,
-                                    theme().muted,
-                                );
-                                let rmax = (r.width() - 40.0).max(40.0);
-                                ui.painter().text(
-                                    egui::pos2(r.min.x + 32.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    ellipsize(ui.ctx(), rel, mono(T_MONO_MICRO), rmax),
-                                    mono(T_MONO_MICRO),
-                                    if idx == sel || resp.hovered() || resp.has_focus() { theme().ink } else { theme().soft },
-                                );
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    picked_mention = Some(rel.clone());
-                                }
-                            }
-                        });
-                });
-            ui.add_space(6.0);
         }
 
         let mut composer_focused = false;
@@ -2566,6 +2657,207 @@ impl FolkApp {
             egui::StrokeKind::Inside,
         );
 
+        // Floating bounded /slash and @mention popovers anchored directly to the composer card.
+        if !slash_matches.is_empty() || !mention_matches.is_empty() {
+            let screen = ui.ctx().viewport_rect();
+            let popup_w = rect.width().clamp(240.0, (screen.width() - 32.0).max(240.0));
+            let inner_w = (popup_w - 12.0).max(160.0);
+            let space_above = (rect.min.y - screen.min.y - 64.0).max(0.0);
+            let space_below = (screen.max.y - rect.max.y - 16.0).max(0.0);
+            let open_above = space_above >= 180.0 || space_above >= space_below;
+            let (pos, pivot, max_h) = if open_above {
+                (
+                    egui::pos2(rect.min.x, rect.min.y - 6.0),
+                    Align2::LEFT_BOTTOM,
+                    space_above.clamp(120.0, 490.0),
+                )
+            } else {
+                (
+                    egui::pos2(rect.min.x, rect.max.y + 6.0),
+                    Align2::LEFT_TOP,
+                    space_below.clamp(120.0, 490.0),
+                )
+            };
+            if !slash_matches.is_empty() {
+                let sel = self.slash_sel.min(slash_matches.len() - 1);
+                let max_cmd_w = slash_matches
+                    .iter()
+                    .map(|(cmd, _)| Self::text_w(ui, cmd, mono(T_MONO_MICRO)))
+                    .fold(0.0_f32, f32::max);
+                let cmd_col_w = (max_cmd_w + 22.0).clamp(104.0, (inner_w * 0.40).max(104.0));
+                egui::Area::new(egui::Id::unique("composer-slash-popup"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .pivot(pivot)
+                    .fixed_pos(pos)
+                    .show(ui.ctx(), |ui| {
+                        Frame::new()
+                            .fill(theme().raised)
+                            .stroke(Stroke::new(1.0, theme().hair))
+                            .corner_radius(CornerRadius::same(theme().r_card))
+                            .inner_margin(Margin::same(5))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 12],
+                                blur: 28,
+                                spread: 0,
+                                color: theme().shadow,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("slash-popup-scroll")
+                                    .auto_shrink([false, true])
+                                    .max_height(max_h)
+                                    .scroll_bar_visibility(
+                                        egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                        for (idx, (cmd, desc)) in slash_matches.iter().enumerate() {
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(inner_w, 32.0),
+                                                Sense::click(),
+                                            );
+                                            if idx == sel && slash_nav_moved {
+                                                ui.scroll_to_rect(r, None);
+                                            }
+                                            if idx == sel || resp.hovered() || resp.has_focus() {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::same(theme().r_ctrl),
+                                                    if idx == sel {
+                                                        theme().sel_side
+                                                    } else {
+                                                        theme().hover_side
+                                                    },
+                                                );
+                                            }
+                                            if resp.has_focus() {
+                                                focus_ring(ui, r, theme().r_ctrl);
+                                            }
+                                            let shown_cmd = ellipsize(
+                                                ui.ctx(),
+                                                cmd,
+                                                mono(T_MONO_MICRO),
+                                                (cmd_col_w - 16.0).max(40.0),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(r.min.x + 10.0, r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                shown_cmd,
+                                                mono(T_MONO_MICRO),
+                                                theme().ink,
+                                            );
+                                            let desc_max = (inner_w - cmd_col_w - 12.0).max(40.0);
+                                            ui.painter().text(
+                                                egui::pos2(r.min.x + cmd_col_w, r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                ellipsize(ui.ctx(), desc, f(T_MICRO), desc_max),
+                                                f(T_MICRO),
+                                                theme().muted,
+                                            );
+                                            if resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                picked_slash = Some(cmd.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+            } else if !mention_matches.is_empty() {
+                let sel = self.mention_sel.min(mention_matches.len() - 1);
+                egui::Area::new(egui::Id::unique("composer-mention-popup"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .pivot(pivot)
+                    .fixed_pos(pos)
+                    .show(ui.ctx(), |ui| {
+                        Frame::new()
+                            .fill(theme().raised)
+                            .stroke(Stroke::new(1.0, theme().hair))
+                            .corner_radius(CornerRadius::same(theme().r_card))
+                            .inner_margin(Margin::same(5))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 12],
+                                blur: 28,
+                                spread: 0,
+                                color: theme().shadow,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("mention-popup-scroll")
+                                    .auto_shrink([false, true])
+                                    .max_height(max_h)
+                                    .scroll_bar_visibility(
+                                        egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                        for (idx, rel) in mention_matches.iter().enumerate() {
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(inner_w, 32.0),
+                                                Sense::click(),
+                                            );
+                                            if idx == sel && mention_nav_moved {
+                                                ui.scroll_to_rect(r, None);
+                                            }
+                                            if idx == sel || resp.hovered() || resp.has_focus() {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::same(theme().r_ctrl),
+                                                    if idx == sel {
+                                                        theme().sel_side
+                                                    } else {
+                                                        theme().hover_side
+                                                    },
+                                                );
+                                            }
+                                            if resp.has_focus() {
+                                                focus_ring(ui, r, theme().r_ctrl);
+                                            }
+                                            stroke_icon(
+                                                ui.painter(),
+                                                egui::pos2(r.min.x + 15.0, r.center().y),
+                                                16.0,
+                                                Ico::FileText,
+                                                theme().muted,
+                                            );
+                                            let rmax = (inner_w - 40.0).max(40.0);
+                                            ui.painter().text(
+                                                egui::pos2(r.min.x + 32.0, r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                ellipsize(ui.ctx(), rel, mono(T_MONO_MICRO), rmax),
+                                                mono(T_MONO_MICRO),
+                                                if idx == sel || resp.hovered() || resp.has_focus() {
+                                                    theme().ink
+                                                } else {
+                                                    theme().soft
+                                                },
+                                            );
+                                            if resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                picked_mention = Some(rel.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+            }
+        }
+
         if let Some(cmd) = picked_slash {
             if slash_via_enter && self.input.trim() == cmd {
                 self.input.clear();
@@ -2630,19 +2922,58 @@ impl FolkApp {
                 if wheel_up && pointer_in {
                     follow = false;
                 }
-                let is_running = self.active_is_running();
-                let active_live = self.cfg.session_dir.as_ref().and_then(|sd| {
-                    self.runs.get(sd).map(|r| {
-                        (
-                            r.started,
-                            r.partial.clone(),
-                            r.reasoning.clone(),
-                            r.live_tool_cmd.clone(),
-                            r.live_tool_out.clone(),
-                            r.live_subagent.clone(),
-                        )
+                let is_running = self.active_is_running() || self.demo_live_preview;
+                let active_live = self
+                    .cfg
+                    .session_dir
+                    .as_ref()
+                    .and_then(|sd| {
+                        self.runs.get(sd).map(|r| {
+                            (
+                                r.started,
+                                r.partial.clone(),
+                                r.reasoning.clone(),
+                                r.live_tool_cmd.clone(),
+                                r.live_tool_out.clone(),
+                                r.live_status.clone(),
+                                r.live_subagents.clone(),
+                            )
+                        })
                     })
-                });
+                    .or_else(|| {
+                        self.demo_live_preview.then(|| {
+                            (
+                                std::time::Instant::now() - std::time::Duration::from_secs(7),
+                                String::new(),
+                                "Inspecting composer slash popup bounds and checking how egui ScrollArea clamps selected rows when navigating with arrow keys.\nComparing live thinking tail slicing against T3 Code's single-line collapsible disclosure pattern to avoid token-by-token reflow flicker.".to_string(),
+                                None,
+                                String::new(),
+                                None,
+                                vec![
+                                    LiveSubagent {
+                                        role: "scout".to_string(),
+                                        task: "Audit chat.rs slash popup and ScrollArea bounds".to_string(),
+                                        worktree: false,
+                                        status: SubagentState::Done,
+                                        detail: "bash: rg -n slash-popup-scroll src/gui/chat.rs".to_string(),
+                                        steps: 4,
+                                        started: std::time::Instant::now(),
+                                        finished_secs: Some(3),
+                                    },
+                                    LiveSubagent {
+                                        role: "reviewer".to_string(),
+                                        task: "Verify subagent card layout in dark and light themes".to_string(),
+                                        worktree: true,
+                                        status: SubagentState::Running,
+                                        detail: "edit_file: src/gui/render.rs".to_string(),
+                                        steps: 2,
+                                        started: std::time::Instant::now() - std::time::Duration::from_secs(5),
+                                        finished_secs: None,
+                                    },
+                                ],
+                            )
+                        })
+                    });
                 let mut actions = MessageActions::default();
 
                 // Optional in-thread Ctrl+F bar
@@ -2813,6 +3144,8 @@ impl FolkApp {
                 } else {
                     (self.scroll_to_line_idx.take(), true)
                 };
+                let scroll_bottom_now = self.scroll_to_bottom_now;
+                self.scroll_to_bottom_now = false;
                 if scroll_target_idx.is_some() {
                     follow = false;
                 }
@@ -2882,6 +3215,7 @@ impl FolkApp {
                                             || s.starts_with("> ")
                                             || s.starts_with("thinking: ")
                                             || s.starts_with("@oracle ")
+                                            || s.starts_with("@subagent ")
                                             || s.starts_with("@loop ")
                                     };
                                     if is_work(&self.lines[i]) {
@@ -2900,6 +3234,7 @@ impl FolkApp {
                                                 start,
                                                 &mut self.expanded_tools,
                                                 &mut self.auto_expanded_tools,
+                                                &mut self.open_thoughts,
                                             )
                                         });
                                         extend_turn(cur_turn_slot, block_resp.response.rect);
@@ -2974,8 +3309,11 @@ impl FolkApp {
                                                 &mut first_you,
                                                 &mut actions,
                                                 &mut lookup,
-                                            );
+                                            )
                                         });
+                                        if row_resp.inner {
+                                            follow = false;
+                                        }
                                         extend_turn(cur_turn_slot, row_resp.response.rect);
                                         if is_find_active && !is_you {
                                             let bar = egui::Rect::from_min_size(
@@ -3001,14 +3339,22 @@ impl FolkApp {
                                         i += 1;
                                     }
                                 }
-                                if let Some((started, partial, reasoning, tool_cmd, tool_out, subagent)) =
-                                    active_live
+                                if let Some((
+                                    started,
+                                    partial,
+                                    reasoning,
+                                    tool_cmd,
+                                    tool_out,
+                                    live_status,
+                                    live_subagents,
+                                )) = active_live
                                 {
                                     let secs = started.elapsed().as_secs();
                                     if partial.is_empty()
                                         && reasoning.is_empty()
                                         && tool_cmd.is_none()
-                                        && subagent.is_none()
+                                        && live_status.is_none()
+                                        && live_subagents.is_empty()
                                     {
                                         ui.add_space(10.0);
                                         let (rrect, _) = ui.allocate_exact_size(
@@ -3029,58 +3375,122 @@ impl FolkApp {
                                         );
                                     }
                                     if !reasoning.is_empty() {
-                                        ui.add_space(8.0);
-                                        let (rrect, _) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 28.0),
-                                            Sense::hover(),
+                                        ui.add_space(6.0);
+                                        let open = self.live_thinking_open;
+                                        let (rrect, rresp) = ui.allocate_exact_size(
+                                            Vec2::new(col_w, 28.0),
+                                            Sense::click(),
+                                        );
+                                        let rresp = rresp
+                                            .on_hover_text(if open {
+                                                "Hide thinking"
+                                            } else {
+                                                "Show thinking"
+                                            })
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if rresp.hovered() || rresp.has_focus() {
+                                            ui.painter().rect_filled(
+                                                rrect,
+                                                CornerRadius::same(theme().r_ctrl),
+                                                theme().hover_bg,
+                                            );
+                                        }
+                                        if rresp.has_focus() {
+                                            focus_ring(ui, rrect, theme().r_ctrl);
+                                        }
+                                        stroke_icon(
+                                            ui.painter(),
+                                            egui::pos2(rrect.min.x + 8.0, rrect.center().y),
+                                            15.0,
+                                            if open { Ico::ChevDown } else { Ico::ChevRight },
+                                            theme().faint,
                                         );
                                         ui.painter().circle_filled(
-                                            egui::pos2(rrect.min.x + 8.0, rrect.center().y),
+                                            egui::pos2(rrect.min.x + 22.0, rrect.center().y),
                                             3.0,
                                             theme().link,
                                         );
+                                        let lbl = if secs > 0 {
+                                            format!("Thinking · {secs}s")
+                                        } else {
+                                            "Thinking".to_string()
+                                        };
+                                        let lbl_w = Self::text_w(ui, &lbl, f(T_SMALL));
                                         ui.painter().text(
-                                            egui::pos2(rrect.min.x + 22.0, rrect.center().y),
+                                            egui::pos2(rrect.min.x + 32.0, rrect.center().y),
                                             Align2::LEFT_CENTER,
-                                            "Thinking",
+                                            &lbl,
                                             f(T_SMALL),
-                                            theme().muted,
+                                            if rresp.hovered() || rresp.has_focus() {
+                                                theme().ink
+                                            } else {
+                                                theme().muted
+                                            },
                                         );
-                                        let chars: Vec<char> = reasoning.chars().collect();
-                                        let start = chars.len().saturating_sub(600);
-                                        let tail: String = chars[start..].iter().collect();
-                                        let inner_w = (col_w - 22.0).max(120.0);
-                                        let hr = Frame::new()
-                                            .inner_margin(Margin {
-                                                left: 22,
-                                                right: 0,
-                                                top: 0,
-                                                bottom: 0,
-                                            })
-                                            .show(ui, |ui| {
-                                                ui.set_width(inner_w);
-                                                ui.set_max_width(inner_w);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(tail.trim())
-                                                            .font(f(T_SMALL))
-                                                            .color(theme().muted),
-                                                    )
-                                                    .selectable(true)
-                                                    .wrap(),
+                                        if !open {
+                                            let headline = latest_thinking_headline(&reasoning);
+                                            if !headline.is_empty() {
+                                                let px = rrect.min.x + 32.0 + lbl_w + 10.0;
+                                                let pw = (rrect.max.x - px - 10.0).max(20.0);
+                                                ui.painter().text(
+                                                    egui::pos2(px, rrect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    ellipsize(ui.ctx(), &headline, f(T_SMALL), pw),
+                                                    f(T_SMALL),
+                                                    theme().faint,
                                                 );
-                                            });
-                                        let y0 = hr.response.rect.min.y;
-                                        let y1 = hr.response.rect.max.y;
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                egui::pos2(rrect.min.x + 8.0, y0),
-                                                Vec2::new(2.0, (y1 - y0).max(12.0)),
-                                            ),
-                                            CornerRadius::same(1),
-                                            theme().guide_line,
-                                        );
-                                        ui.add_space(6.0);
+                                            }
+                                        }
+                                        if rresp.clicked() {
+                                            self.live_thinking_open = !open;
+                                        }
+                                        if self.live_thinking_open {
+                                            let shown = stable_thinking_tail(&reasoning, 4000);
+                                            let inner_w = (col_w - 22.0).max(120.0);
+                                            let hr = Frame::new()
+                                                .inner_margin(Margin {
+                                                    left: 22,
+                                                    right: 0,
+                                                    top: 2,
+                                                    bottom: 4,
+                                                })
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w);
+                                                    ui.set_max_width(inner_w);
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("live-thinking-scroll")
+                                                        .max_height(200.0)
+                                                        .auto_shrink([false, true])
+                                                        .stick_to_bottom(true)
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(inner_w);
+                                                            ui.set_max_width(inner_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(shown)
+                                                                        .font(f(T_SMALL))
+                                                                        .color(theme().muted),
+                                                                )
+                                                                .selectable(true)
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                });
+                                            let y0 = hr.response.rect.min.y;
+                                            let y1 = hr.response.rect.max.y;
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(rrect.min.x + 8.0, y0),
+                                                    Vec2::new(2.0, (y1 - y0).max(12.0)),
+                                                ),
+                                                CornerRadius::same(1),
+                                                theme().guide_line,
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    if !live_subagents.is_empty() {
+                                        render_live_subagents(ui, &live_subagents, col_w);
                                     }
                                     if let Some(cmd) = tool_cmd {
                                         ui.add_space(6.0);
@@ -3148,7 +3558,7 @@ impl FolkApp {
                                             });
                                         ui.add_space(4.0);
                                     }
-                                    if let Some(sub) = subagent {
+                                    if let Some(status) = live_status {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
@@ -3158,17 +3568,22 @@ impl FolkApp {
                                             );
                                             ui.painter().circle_filled(dot.center(), 3.0, theme().warn);
                                             ui.label(
-                                                RichText::new(sub)
+                                                RichText::new(status)
                                                     .font(f(T_MICRO))
                                                     .color(theme().muted),
                                             );
                                         });
                                     }
-                                if !partial.is_empty() {
-                                    render_live_markdown(ui, &partial, col_w);
-                                }
+                                    if !partial.is_empty() {
+                                        render_live_markdown(ui, &partial, col_w);
+                                    }
                                 }
                                 ui.add_space(8.0);
+                                let (end_anchor, _) =
+                                    ui.allocate_exact_size(Vec2::new(col_w, 1.0), Sense::hover());
+                                if scroll_bottom_now {
+                                    ui.scroll_to_rect(end_anchor, Some(Align::BOTTOM));
+                                }
                                 32.0 + off
                             });
                         let left_gutter_px = lane_resp.inner;
@@ -3638,6 +4053,8 @@ impl FolkApp {
                         });
                     if want {
                         self.follow = true;
+                        self.scroll_to_bottom_now = true;
+                        ui.ctx().request_repaint();
                     }
                 }
             });

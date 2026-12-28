@@ -781,6 +781,7 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
     let turns = session_turn_summaries(dir);
     let mut turn_idx = 0usize;
     let mut oracle_calls: HashMap<String, String> = HashMap::new();
+    let mut delegate_calls: HashMap<String, String> = HashMap::new();
     for (msg_i, fields) in parsed.iter().enumerate() {
         let role = field_str(fields, "role").unwrap_or("");
         let content = field_str(fields, "content").unwrap_or("");
@@ -852,6 +853,10 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     .and_then(|cid| oracle_calls.remove(cid))
                 {
                     out.push(format!("@oracle {kind} · Oracle\n{cleaned}"));
+                } else if let Some(hdr) = field_str(fields, "tool_call_id")
+                    .and_then(|cid| delegate_calls.remove(cid))
+                {
+                    out.push(format!("@subagent {hdr}\n{}", truncate(cleaned, 6000)));
                 } else {
                     out.push(format!("> {}", truncate(cleaned, 2000)));
                 }
@@ -879,6 +884,33 @@ pub(crate) fn session_lines(dir: &Path) -> Vec<String> {
                     };
                     if let Some(cid) = call.get_str("id").filter(|s| !s.is_empty()) {
                         oracle_calls.insert(cid.to_string(), kind);
+                    }
+                } else if name == "delegate" {
+                    let hdr = match json::parse(args) {
+                        Ok(Value::Obj(fs)) => {
+                            if let Some((_, Value::Arr(tasks))) =
+                                fs.iter().find(|(k, _)| k == "tasks")
+                            {
+                                let roles: Vec<&str> = tasks
+                                    .iter()
+                                    .map(|item| item.get_str("role").unwrap_or("worker"))
+                                    .collect();
+                                format!("parallel ({}): {}", roles.len(), roles.join(", "))
+                            } else {
+                                let role = field_str(&fs, "role")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("worker");
+                                let task = field_str(&fs, "task").unwrap_or("");
+                                format!("{role}: {}", truncate(&collapse_ws(task), 100))
+                            }
+                        }
+                        _ => "worker".to_string(),
+                    };
+                    if let Some(cid) = call.get_str("id").filter(|s| !s.is_empty()) {
+                        delegate_calls.insert(cid.to_string(), hdr);
+                    } else {
+                        out.push(format!("@subagent {hdr}"));
                     }
                 } else if name == "edit_file" {
                     let path = match json::parse(args) {

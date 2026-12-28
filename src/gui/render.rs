@@ -39,12 +39,12 @@ pub(crate) fn render_message(
     first_you: &mut bool,
     actions: &mut MessageActions,
     thumb_lookup: &mut dyn FnMut(&str) -> Option<(std::path::PathBuf, egui::TextureId, [usize; 2])>,
-) {
+) -> bool {
     if let Some(rest) = line.strip_prefix("You: ") {
         let first = *first_you;
         *first_you = false;
         render_you(ui, rest, first, col_w, is_find_active, thumb_lookup, actions);
-        return;
+        return false;
     }
     if let Some(rest) = line.strip_prefix("@steer ") {
         ui.add_space(4.0);
@@ -64,11 +64,14 @@ pub(crate) fn render_message(
             );
         });
         ui.add_space(4.0);
-        return;
+        return false;
     }
     if let Some(rest) = line.strip_prefix("@oracle ") {
         render_oracle_entry(ui, rest, col_w);
-        return;
+        return false;
+    }
+    if let Some(rest) = line.strip_prefix("@subagent ") {
+        return render_subagent_entry(ui, rest, idx, col_w, open_thoughts);
     }
     if let Some(rest) = line.strip_prefix("@loop ") {
         ui.add_space(4.0);
@@ -87,11 +90,10 @@ pub(crate) fn render_message(
             );
         });
         ui.add_space(4.0);
-        return;
+        return false;
     }
     if let Some(rest) = line.strip_prefix("thinking: ") {
-        render_thought_chip(ui, rest, idx, open_thoughts);
-        return;
+        return render_thought_chip(ui, rest, idx, open_thoughts);
     }
     if let Some(rest) = line.strip_prefix("--- final ---\n") {
         let (regen, quote, branch) = render_final(ui, idx, rest, col_w, is_last_final && can_regen);
@@ -104,30 +106,31 @@ pub(crate) fn render_message(
         if branch {
             actions.branch_at_final = final_ordinal;
         }
-        return;
+        return false;
     }
     if line.starts_with("@turn ") {
         render_turn_summary(ui, line);
-        return;
+        return false;
     }
     if line.starts_with("[compacted:") {
         render_compacted(ui, line);
-        return;
+        return false;
     }
     if let Some(rest) = line.strip_prefix("@note ") {
         ui.add_space(8.0);
         ui.label(RichText::new(rest).font(f(T_MICRO)).color(theme().faint));
         ui.add_space(6.0);
-        return;
+        return false;
     }
     if let Some(rest) = line.strip_prefix("ERROR: ") {
         let (r, s) = render_error(ui, rest, col_w, false);
         actions.retry |= r;
         actions.open_settings |= s;
-        return;
+        return false;
     }
     ui.add_space(4.0);
     render_prose_paragraph(ui, line, col_w, 0.0);
+    false
 }
 
 // Shrink-to-fit, right-aligned raised bubble (selectable text, T3 --message-surface).
@@ -334,18 +337,221 @@ pub(crate) fn render_oracle_entry(ui: &mut egui::Ui, rest: &str, col_w: f32) {
     ui.add_space(4.0);
 }
 
+pub(crate) fn parse_subagent_sections(hdr: &str, body: &str) -> Vec<(String, String, bool)> {
+    let mut sections: Vec<(String, String, bool)> = Vec::new();
+    let mut cur_role: Option<String> = None;
+    let mut cur_lines: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("=== [") {
+            if let Some(close_br) = rest.find("] ") {
+                if let Some(role) = rest[close_br + 2..].strip_suffix(" ===") {
+                    if let Some(prev) = cur_role.take() {
+                        let txt = cur_lines.join("\n").trim().to_string();
+                        let failed = txt.starts_with("subagent failed:")
+                            || txt.starts_with("error:")
+                            || txt.contains("subagent thread panicked");
+                        sections.push((prev, txt, failed));
+                        cur_lines.clear();
+                    }
+                    cur_role = Some(role.trim().to_string());
+                    continue;
+                }
+            }
+        }
+        if cur_role.is_some() {
+            cur_lines.push(line);
+        }
+    }
+    if let Some(prev) = cur_role.take() {
+        let txt = cur_lines.join("\n").trim().to_string();
+        let failed = txt.starts_with("subagent failed:")
+            || txt.starts_with("error:")
+            || txt.contains("subagent thread panicked");
+        sections.push((prev, txt, failed));
+    }
+    if sections.is_empty() {
+        let role = hdr
+            .split_once(':')
+            .map(|(r, _)| r.trim())
+            .filter(|r| !r.is_empty())
+            .unwrap_or("subagent")
+            .to_string();
+        let txt = body.trim().to_string();
+        let failed = txt.starts_with("subagent failed:") || txt.starts_with("error:");
+        sections.push((role, txt, failed));
+    }
+    sections
+}
+
+pub(crate) fn render_subagent_entry(
+    ui: &mut egui::Ui,
+    rest: &str,
+    idx: usize,
+    col_w: f32,
+    open_items: &mut HashSet<usize>,
+) -> bool {
+    let (hdr, body) = match rest.split_once('\n') {
+        Some((h, b)) => (h.trim(), b),
+        None => (rest.trim(), ""),
+    };
+    let sections = parse_subagent_sections(hdr, body);
+    let mut toggled = false;
+    ui.add_space(4.0);
+    let card_w = (col_w - 2.0).max(160.0);
+    Frame::new()
+        .fill(theme().raised)
+        .stroke(Stroke::new(1.0, theme().hair))
+        .corner_radius(CornerRadius::same(theme().r_card))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            let inner_w = (card_w - 24.0).max(120.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            let title = if sections.len() == 1 {
+                "Subagent".to_string()
+            } else {
+                format!("Subagents · {}", sections.len())
+            };
+            let task_hint = if sections.len() == 1 {
+                hdr.split_once(':').map(|(_, t)| t.trim()).unwrap_or("")
+            } else {
+                ""
+            };
+            let (hrect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
+            stroke_icon(
+                ui.painter(),
+                egui::pos2(hrect.min.x + 8.0, hrect.center().y),
+                15.0,
+                Ico::GitBranch,
+                theme().muted,
+            );
+            ui.painter().text(
+                egui::pos2(hrect.min.x + 22.0, hrect.center().y),
+                Align2::LEFT_CENTER,
+                &title,
+                fm(T_MICRO),
+                theme().soft,
+            );
+            if !task_hint.is_empty() {
+                let tw = measure_text_w(ui, &title, fm(T_MICRO));
+                let hx = hrect.min.x + 22.0 + tw + 8.0;
+                let hw = (hrect.max.x - hx).max(20.0);
+                ui.painter().text(
+                    egui::pos2(hx, hrect.center().y),
+                    Align2::LEFT_CENTER,
+                    ellipsize(ui.ctx(), task_hint, f(T_CAPTION), hw),
+                    f(T_CAPTION),
+                    theme().faint,
+                );
+            }
+            ui.add_space(4.0);
+            for (si, (role, reply, failed)) in sections.iter().enumerate() {
+                let key = idx.wrapping_mul(4096).wrapping_add(si + 1);
+                let is_open = open_items.contains(&key);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(inner_w, 30.0), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(theme().r_ctrl),
+                        theme().hover_side,
+                    );
+                }
+                let dot_col = if *failed { theme().red } else { theme().ok };
+                ui.painter()
+                    .circle_filled(egui::pos2(r.min.x + 9.0, r.center().y), 3.5, dot_col);
+                let role_w = measure_text_w(ui, role, fm(T_SMALL)).min(inner_w * 0.35);
+                ui.painter().text(
+                    egui::pos2(r.min.x + 20.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    ellipsize(ui.ctx(), role, fm(T_SMALL), role_w + 4.0),
+                    fm(T_SMALL),
+                    theme().ink,
+                );
+                let px = r.min.x + 20.0 + role_w + 10.0;
+                let pw = (r.max.x - 24.0 - px).max(20.0);
+                let preview = collapse_ws(reply);
+                if !preview.is_empty() && !is_open {
+                    ui.painter().text(
+                        egui::pos2(px, r.center().y),
+                        Align2::LEFT_CENTER,
+                        ellipsize(ui.ctx(), &preview, f(T_MICRO), pw),
+                        f(T_MICRO),
+                        if *failed { theme().red } else { theme().muted },
+                    );
+                }
+                stroke_icon(
+                    ui.painter(),
+                    egui::pos2(r.max.x - 10.0, r.center().y),
+                    14.0,
+                    if is_open { Ico::ChevDown } else { Ico::ChevRight },
+                    theme().faint,
+                );
+                if resp.has_focus() {
+                    focus_ring(ui, r, theme().r_ctrl);
+                }
+                if resp.clicked() {
+                    toggled = true;
+                    if is_open {
+                        open_items.remove(&key);
+                    } else {
+                        open_items.insert(key);
+                    }
+                }
+                if is_open && !reply.is_empty() {
+                    let body_w = (inner_w - 22.0).max(100.0);
+                    let hr = Frame::new()
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 2,
+                            top: 3,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(body_w);
+                            ui.set_max_width(body_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(truncate(reply, 3000))
+                                        .font(f(T_SMALL))
+                                        .color(if *failed { theme().red } else { theme().soft }),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(r.min.x + 8.0, hr.response.rect.min.y),
+                            egui::pos2(r.min.x + 10.0, hr.response.rect.max.y),
+                        ),
+                        CornerRadius::same(1),
+                        theme().guide_line,
+                    );
+                }
+            }
+        });
+    ui.add_space(4.0);
+    toggled
+}
+
 /// Collapsed quiet work group combining contiguous thoughts, commands, tool outputs,
-/// and oracle consultations between user/final prose turns (matches T3 Code + Pi).
+/// subagent runs, and oracle consultations between user/final prose turns.
 pub(crate) fn render_work_group(
     ui: &mut egui::Ui,
     group: &[String],
     idx: usize,
     expanded: &mut HashSet<usize>,
     auto_expanded: &mut HashSet<usize>,
+    open_thoughts: &mut HashSet<usize>,
 ) -> bool {
     if group.len() == 1 {
         if let Some(rest) = group[0].strip_prefix("thinking: ") {
-            return render_thought_chip(ui, rest, idx, expanded);
+            return render_thought_chip(ui, rest, idx, open_thoughts);
+        }
+        if let Some(rest) = group[0].strip_prefix("@subagent ") {
+            return render_subagent_entry(ui, rest, idx, ui.available_width().max(160.0), open_thoughts);
         }
     }
     ui.add_space(6.0);
@@ -353,6 +559,7 @@ pub(crate) fn render_work_group(
     let mut non_bash_tool = false;
     let mut n_thoughts = 0usize;
     let mut n_oracle = 0usize;
+    let mut n_subagents = 0usize;
     let mut n_loops = 0usize;
     let mut failed: Option<String> = None;
     for l in group {
@@ -377,6 +584,13 @@ pub(crate) fn render_work_group(
             n_thoughts += 1;
         } else if l.starts_with("@oracle ") {
             n_oracle += 1;
+        } else if let Some(rest) = l.strip_prefix("@subagent ") {
+            let (hdr, body) = rest.split_once('\n').unwrap_or((rest, ""));
+            let secs = parse_subagent_sections(hdr, body);
+            n_subagents += secs.len().max(1);
+            if secs.iter().any(|(_, _, f)| *f) {
+                failed = Some("subagent error".to_string());
+            }
         } else if l.starts_with("@loop ") {
             n_loops += 1;
         } else if let Some(out) = l.strip_prefix("> ") {
@@ -434,6 +648,12 @@ pub(crate) fn render_work_group(
         let noun = if non_bash_tool { "tool" } else { "command" };
         parts.push(format!("{n_tools} {noun}{}", if n_tools == 1 { "" } else { "s" }));
     }
+    if n_subagents > 0 {
+        parts.push(format!(
+            "{n_subagents} subagent{}",
+            if n_subagents == 1 { "" } else { "s" }
+        ));
+    }
     if n_thoughts > 0 {
         parts.push(format!("{n_thoughts} thought{}", if n_thoughts == 1 { "" } else { "s" }));
     }
@@ -490,10 +710,10 @@ pub(crate) fn render_work_group(
     while i < group.len() {
         let l = &group[i];
         if let Some(thought) = l.strip_prefix("thinking: ") {
-            let shown_thought = truncate(&collapse_ws(thought), 3000);
-            let hr = Frame::new()
+            let sub_key = idx.wrapping_mul(1024).wrapping_add(i + 1);
+            let inner_toggled = Frame::new()
                 .inner_margin(Margin {
-                    left: 28,
+                    left: 20,
                     right: 0,
                     top: 0,
                     bottom: 0,
@@ -501,25 +721,27 @@ pub(crate) fn render_work_group(
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(shown_thought)
-                                .font(f(T_SMALL))
-                                .color(theme().muted),
-                        )
-                        .selectable(true)
-                        .wrap(),
-                    );
-                });
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + 16.0, hr.response.rect.min.y),
-                    egui::pos2(rect.min.x + 18.0, hr.response.rect.max.y),
-                ),
-                CornerRadius::same(1),
-                theme().guide_line,
-            );
-            ui.add_space(6.0);
+                    render_thought_chip(ui, thought, sub_key, open_thoughts)
+                })
+                .inner;
+            toggled |= inner_toggled;
+            i += 1;
+        } else if let Some(sub_txt) = l.strip_prefix("@subagent ") {
+            let sub_key = idx.wrapping_mul(1024).wrapping_add(i + 1);
+            let inner_toggled = Frame::new()
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    render_subagent_entry(ui, sub_txt, sub_key, inner_w, open_thoughts)
+                })
+                .inner;
+            toggled |= inner_toggled;
             i += 1;
         } else if let Some(loop_note) = l.strip_prefix("@loop ") {
             Frame::new()

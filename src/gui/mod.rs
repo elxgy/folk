@@ -141,6 +141,84 @@ pub(crate) type PendingQuestion = (
     String,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubagentState {
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LiveSubagent {
+    pub(crate) role: String,
+    pub(crate) task: String,
+    pub(crate) worktree: bool,
+    pub(crate) status: SubagentState,
+    pub(crate) detail: String,
+    pub(crate) steps: usize,
+    pub(crate) started: Instant,
+    pub(crate) finished_secs: Option<u64>,
+}
+
+pub(crate) fn apply_subagent_progress(list: &mut Vec<LiveSubagent>, role: &str, detail: &str) {
+    if let Some(rest) = detail.strip_prefix("started") {
+        let (worktree, task) = if let Some(after_wt) = rest.strip_prefix(" [worktree]: ") {
+            (true, after_wt.trim().to_string())
+        } else if let Some(after_colon) = rest.strip_prefix(": ") {
+            (false, after_colon.trim().to_string())
+        } else {
+            (false, rest.trim().to_string())
+        };
+        list.push(LiveSubagent {
+            role: role.to_string(),
+            task: task.clone(),
+            worktree,
+            status: SubagentState::Running,
+            detail: task,
+            steps: 0,
+            started: Instant::now(),
+            finished_secs: None,
+        });
+        return;
+    }
+    let idx = list
+        .iter()
+        .rposition(|s| s.role == role && s.status == SubagentState::Running)
+        .or_else(|| list.iter().rposition(|s| s.role == role));
+    let Some(i) = idx else {
+        let status = if detail == "done" {
+            SubagentState::Done
+        } else if detail.starts_with("error:") {
+            SubagentState::Error
+        } else {
+            SubagentState::Running
+        };
+        list.push(LiveSubagent {
+            role: role.to_string(),
+            task: String::new(),
+            worktree: false,
+            status,
+            detail: detail.to_string(),
+            steps: usize::from(status == SubagentState::Running),
+            started: Instant::now(),
+            finished_secs: if status == SubagentState::Running { None } else { Some(0) },
+        });
+        return;
+    };
+    let s = &mut list[i];
+    if detail == "done" {
+        s.status = SubagentState::Done;
+        s.finished_secs = Some(s.started.elapsed().as_secs());
+    } else if let Some(err) = detail.strip_prefix("error:") {
+        s.status = SubagentState::Error;
+        s.detail = err.trim().to_string();
+        s.finished_secs = Some(s.started.elapsed().as_secs());
+    } else {
+        s.steps += 1;
+        s.detail = detail.to_string();
+    }
+}
+
 pub(crate) struct ActiveRun {
     pub(crate) rx: Receiver<GuiEvent>,
     pub(crate) steer_tx: Sender<String>,
@@ -150,7 +228,9 @@ pub(crate) struct ActiveRun {
     pub(crate) reasoning: String,
     pub(crate) live_tool_cmd: Option<String>,
     pub(crate) live_tool_out: String,
-    pub(crate) live_subagent: Option<String>,
+    pub(crate) live_status: Option<String>,
+    pub(crate) live_subagents: Vec<LiveSubagent>,
+    pub(crate) active_delegate_header: Option<String>,
     pub(crate) turn_count: usize,
     pub(crate) tok_chars: usize,
     pub(crate) first_tok_at: Option<Instant>,
@@ -498,6 +578,8 @@ pub(crate) struct FolkApp {
     pub(crate) cfg: Config,
     pub(crate) lines: Vec<String>,
     pub(crate) follow: bool,
+    pub(crate) scroll_to_bottom_now: bool,
+    pub(crate) live_thinking_open: bool,
     pub(crate) open_thoughts: HashSet<usize>,
     pub(crate) expanded_tools: HashSet<usize>,
     pub(crate) auto_expanded_tools: HashSet<usize>,
@@ -556,6 +638,7 @@ pub(crate) struct FolkApp {
     pub(crate) demo_oracle_confirm: Option<OracleRequest>,
     pub(crate) demo_bash_confirm: Option<agent::DestructiveCommand>,
     pub(crate) demo_minimap_hover: Option<usize>,
+    pub(crate) demo_live_preview: bool,
     pub(crate) commit_modal_open: bool,
     pub(crate) commit_message: String,
     pub(crate) commit_unsigned: bool,
@@ -802,6 +885,7 @@ impl FolkApp {
             || demo_env("ORACLE_CONFIRM").is_some()
             || demo_env("BASH_CONFIRM").is_some()
             || demo_env("MINIMAP_HOVER").is_some()
+            || demo_env("LIVE_PREVIEW").is_some()
             || demo_env("COMMIT").is_some()
             || demo_env("TOAST").is_some()
             || demo_env("CONFIRM_DELETE").is_some()
@@ -845,6 +929,8 @@ impl FolkApp {
         let mut app = FolkApp {
             lines: initial_lines,
             follow: demo_env("NOSCROLL").is_none(),
+            scroll_to_bottom_now: demo_env("NOSCROLL").is_none(),
+            live_thinking_open: demo_env("THINKING_OPEN").map(|v| v == "1").unwrap_or(false),
             open_thoughts: HashSet::new(),
             expanded_tools: HashSet::new(),
             auto_expanded_tools: HashSet::new(),
@@ -904,6 +990,7 @@ impl FolkApp {
             demo_oracle_confirm: None,
             demo_bash_confirm: None,
             demo_minimap_hover: demo_env("MINIMAP_HOVER").and_then(|v| v.parse::<usize>().ok()),
+            demo_live_preview: demo_env("LIVE_PREVIEW").map(|v| v == "1").unwrap_or(false),
             commit_modal_open: false,
             commit_message: String::new(),
             commit_unsigned: true,
@@ -1552,7 +1639,7 @@ impl FolkApp {
                         detail,
                     }) => {
                         run.partial.clear();
-                        run.live_subagent =
+                        run.live_status =
                             Some(format!("Background pass {pass}/{total} ({mode}): {detail}"));
                         let line = format!("@loop {mode} · {pass}/{total} — {detail}");
                         run.lines_cache.push(line.clone());
@@ -1608,7 +1695,7 @@ impl FolkApp {
                                 }
                             }
                         }
-                        run.live_subagent = None;
+                        run.live_status = None;
                     }
                     GuiEvent::OraclePlanReady {
                         model,
@@ -1645,7 +1732,7 @@ impl FolkApp {
                                 }
                             }
                         }
-                        run.live_subagent = None;
+                        run.live_status = None;
                     }
                     GuiEvent::Agent(AgentEvent::Compaction { ok: _, detail }) => {
                         let line = format!("[compacted: {detail}]");
@@ -1667,15 +1754,22 @@ impl FolkApp {
                             run.reasoning.clear();
                         }
                         run.turn_count += 1;
-                        run.live_tool_cmd = Some(command.clone());
-                        run.live_tool_out.clear();
                         run.first_tok_at = None;
-                        let line = format!("$ {command}");
-                        run.lines_cache.push(line.clone());
-                        if is_active {
-                            self.lines.push(line);
-                        }
                         run.partial.clear();
+                        if name == "delegate" {
+                            run.live_tool_cmd = None;
+                            run.live_tool_out.clear();
+                            run.live_subagents.clear();
+                            run.active_delegate_header = Some(command.clone());
+                        } else {
+                            run.live_tool_cmd = Some(command.clone());
+                            run.live_tool_out.clear();
+                            let line = format!("$ {command}");
+                            run.lines_cache.push(line.clone());
+                            if is_active {
+                                self.lines.push(line);
+                            }
+                        }
                     }
                     GuiEvent::Agent(AgentEvent::ToolOutputChunk { chunk, .. }) => {
                         run.live_tool_out.push_str(&chunk);
@@ -1692,15 +1786,20 @@ impl FolkApp {
                     GuiEvent::Agent(AgentEvent::ToolResult { output, .. }) => {
                         run.live_tool_cmd = None;
                         run.live_tool_out.clear();
-                        run.live_subagent = None;
-                        let line = format!("> {}", truncate(&output, 2000));
+                        run.live_status = None;
+                        let line = if let Some(hdr) = run.active_delegate_header.take() {
+                            run.live_subagents.clear();
+                            format!("@subagent {hdr}\n{}", truncate(&output, 6000))
+                        } else {
+                            format!("> {}", truncate(&output, 2000))
+                        };
                         run.lines_cache.push(line.clone());
                         if is_active {
                             self.lines.push(line);
                         }
                     }
                     GuiEvent::Agent(AgentEvent::SubagentProgress { role, detail }) => {
-                        run.live_subagent = Some(format!("{role}: {detail}"));
+                        apply_subagent_progress(&mut run.live_subagents, &role, &detail);
                     }
                     GuiEvent::Agent(AgentEvent::Final { text }) => {
                         if !run.reasoning.trim().is_empty() {
@@ -1743,7 +1842,9 @@ impl FolkApp {
                         run.partial.clear();
                         run.live_tool_cmd = None;
                         run.live_tool_out.clear();
-                        run.live_subagent = None;
+                        run.live_status = None;
+                        run.live_subagents.clear();
+                        run.active_delegate_header = None;
                     }
                     GuiEvent::Agent(AgentEvent::Delta { text }) => {
                         run.first_tok_at.get_or_insert_with(Instant::now);
@@ -1956,7 +2057,9 @@ impl FolkApp {
             reasoning: String::new(),
             live_tool_cmd: None,
             live_tool_out: String::new(),
-            live_subagent: None,
+            live_status: None,
+            live_subagents: Vec::new(),
+            active_delegate_header: None,
             turn_count: 0,
             tok_chars: 0,
             first_tok_at: None,
@@ -2101,6 +2204,7 @@ impl FolkApp {
         }
         self.run_task_inner(prompt, false);
         self.follow = true;
+        self.scroll_to_bottom_now = true;
     }
 
     pub(crate) fn regenerate_last(&mut self) {
@@ -2116,6 +2220,7 @@ impl FolkApp {
         };
         self.lines = session_lines(&sd);
         self.follow = true;
+        self.scroll_to_bottom_now = true;
         self.start_run_for_session(&sd, prompt, false, true, Vec::new());
     }
 
@@ -2219,7 +2324,9 @@ impl FolkApp {
                         reasoning: String::new(),
                         live_tool_cmd: None,
                         live_tool_out: String::new(),
-                        live_subagent: Some(format!("Consulting oracle ({model_label})…")),
+                        live_status: Some(format!("Consulting oracle ({model_label})…")),
+                        live_subagents: Vec::new(),
+                        active_delegate_header: None,
                         turn_count: 0,
                         tok_chars: 0,
                         first_tok_at: None,
@@ -2300,7 +2407,9 @@ impl FolkApp {
                         reasoning: String::new(),
                         live_tool_cmd: None,
                         live_tool_out: String::new(),
-                        live_subagent: Some(format!("Planning with oracle ({model_label})…")),
+                        live_status: Some(format!("Planning with oracle ({model_label})…")),
+                        live_subagents: Vec::new(),
+                        active_delegate_header: None,
                         turn_count: 0,
                         tok_chars: 0,
                         first_tok_at: None,
@@ -2519,7 +2628,9 @@ impl FolkApp {
                     reasoning: String::new(),
                     live_tool_cmd: None,
                     live_tool_out: String::new(),
-                    live_subagent: Some("Compacting context…".to_string()),
+                    live_status: Some("Compacting context…".to_string()),
+                    live_subagents: Vec::new(),
+                    active_delegate_header: None,
                     turn_count: 0,
                     tok_chars: 0,
                     first_tok_at: None,
@@ -2672,6 +2783,7 @@ impl FolkApp {
             return;
         }
         self.follow = true;
+        self.scroll_to_bottom_now = true;
         self.run_task(task);
         self.want_focus = true;
     }
@@ -3079,6 +3191,7 @@ impl FolkApp {
         }
         self.open_thoughts.clear();
         self.follow = true;
+        self.scroll_to_bottom_now = true;
         self.expanded_tools.clear();
         self.thumb_cache.clear();
         self.lightbox_cache.clear();
@@ -5397,7 +5510,9 @@ mod tests {
                 reasoning: String::new(),
                 live_tool_cmd: None,
                 live_tool_out: String::new(),
-                live_subagent: None,
+                live_status: None,
+                live_subagents: Vec::new(),
+                active_delegate_header: None,
                 turn_count: 0,
                 tok_chars: 0,
                 first_tok_at: None,
@@ -5960,5 +6075,217 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn scroll_to_end_button_actually_scrolls_to_bottom() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!("folk-scroll-end-{}", std::process::id()));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = false;
+        app.right_panel_open = false;
+        app.lines = (0..25)
+            .flat_map(|i| {
+                vec![
+                    format!("You: question number {i}"),
+                    format!("--- final ---\nLong assistant answer {i}.\n\n{}", "Line of detail.\n".repeat(4)),
+                ]
+            })
+            .collect();
+        app.follow = false;
+        app.scroll_to_bottom_now = false;
+        app.scroll_to_line_idx = Some(0);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut pill_center: Option<egui::Pos2> = None;
+        for _ in 0..4 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            for s in &out.shapes {
+                if let egui::Shape::Text(ref t) = s.shape {
+                    if t.galley.text() == "Scroll to end" {
+                        pill_center = Some(s.shape.visual_bounding_rect().center());
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        let pos = pill_center.expect("Scroll to end button should be visible when scrolled up");
+        // Click the Scroll to end pill
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.follow, "clicking Scroll to end must re-enable follow");
+        // Run follow-up frames so scroll_to_rect commits and the pill disappears.
+        let mut pill_still_shown = false;
+        for _ in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            pill_still_shown = out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Scroll to end")
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            !pill_still_shown,
+            "Scroll to end pill should vanish after jumping to the bottom"
+        );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn slash_popup_bounds_highlight_strictly_inside_card() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!("folk-slash-bounds-{}", std::process::id()));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = false;
+        app.right_panel_open = false;
+        app.lines = vec!["You: hi".into(), "--- final ---\nhello".into()];
+        app.input = "/".into();
+        app.slash_sel = 0;
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut card_rect: Option<egui::Rect> = None;
+        let mut sel_rect: Option<egui::Rect> = None;
+        let mut saw_passes = false;
+        let sel_col = theme::theme().sel_side;
+        fn walk_shape(
+            sh: &egui::Shape,
+            raised: egui::Color32,
+            sel_col: egui::Color32,
+            card_rect: &mut Option<egui::Rect>,
+            sel_rect: &mut Option<egui::Rect>,
+            saw_passes: &mut bool,
+        ) {
+            match sh {
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk_shape(c, raised, sel_col, card_rect, sel_rect, saw_passes);
+                    }
+                }
+                egui::Shape::Rect(r) => {
+                    let b = r.rect;
+                    if r.fill == raised && b.height() > 140.0 && b.width() > 300.0 {
+                        *card_rect = Some(b);
+                    }
+                    if r.fill == sel_col && (b.height() - 32.0).abs() <= 2.0 {
+                        *sel_rect = Some(b);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    if t.galley.text() == "/passes" {
+                        *saw_passes = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for _ in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            card_rect = None;
+            sel_rect = None;
+            saw_passes = false;
+            for s in &out.shapes {
+                walk_shape(
+                    &s.shape,
+                    theme::theme().raised,
+                    sel_col,
+                    &mut card_rect,
+                    &mut sel_rect,
+                    &mut saw_passes,
+                );
+            }
+            out.textures_delta.clear();
+        }
+        assert!(saw_passes, "slash popup should render commands");
+        let card = card_rect.expect("slash popup card should render");
+        let sel = sel_rect.expect("selected slash command row should render");
+        assert!(
+            card.min.y >= 0.0 && card.max.y <= screen.max.y,
+            "slash popup card out of viewport: {card:?}"
+        );
+        assert!(
+            sel.min.x >= card.min.x
+                && sel.max.x <= card.max.x + 0.5
+                && sel.min.y >= card.min.y
+                && sel.max.y <= card.max.y + 0.5,
+            "slash highlight out of card bounds: sel={sel:?} card={card:?}"
+        );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn thinking_tail_snaps_cleanly_and_subagent_progress_tracks_parallel_roles() {
+        let long = (0..80)
+            .map(|i| format!("Step {i}: analyzing module layout and checking invariants."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = chat::stable_thinking_tail(&long, 500);
+        assert!(
+            tail.starts_with("Step "),
+            "tail should snap to a clean newline boundary, got: {:?}",
+            &tail[..tail.len().min(30)]
+        );
+        assert_eq!(
+            chat::latest_thinking_headline("First line\n\n- **Checking** `chat.rs` bounds\n"),
+            "Checking chat.rs bounds"
+        );
+
+        let mut subs = Vec::new();
+        apply_subagent_progress(&mut subs, "scout", "started: inspect gui");
+        apply_subagent_progress(&mut subs, "reviewer", "started [worktree]: check diffs");
+        apply_subagent_progress(&mut subs, "scout", "bash: rg -n slash src/gui/");
+        apply_subagent_progress(&mut subs, "reviewer", "edit_file: src/gui/chat.rs");
+        apply_subagent_progress(&mut subs, "scout", "done");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].role, "scout");
+        assert_eq!(subs[0].status, SubagentState::Done);
+        assert_eq!(subs[0].steps, 1);
+        assert!(!subs[0].worktree);
+        assert_eq!(subs[1].role, "reviewer");
+        assert_eq!(subs[1].status, SubagentState::Running);
+        assert_eq!(subs[1].steps, 1);
+        assert!(subs[1].worktree);
+
+        let sections = render::parse_subagent_sections(
+            "parallel (2): scout, reviewer",
+            "=== [1] scout ===\nFound 3 issues.\n\n=== [2] reviewer ===\nsubagent failed: timeout",
+        );
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0], ("scout".into(), "Found 3 issues.".into(), false));
+        assert_eq!(
+            sections[1],
+            ("reviewer".into(), "subagent failed: timeout".into(), true)
+        );
     }
 }
