@@ -390,7 +390,9 @@ fn main() -> Result<(), String> {
                 break;
             }
             let msgs = agent::load_or_init_messages_for_config(&tx_path, &cfg, line.to_string(), false, false);
-            agent::run_agent_with_loop(&cfg, msgs, &cli_events, agent::AgentHooks::default())?;
+            if let Err(e) = agent::run_agent_with_loop(&cfg, msgs, &cli_events, agent::AgentHooks::default()) {
+                eprintln!("folk: turn failed: {e}");
+            }
         }
         return Ok(());
     }

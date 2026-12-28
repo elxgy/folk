@@ -91,6 +91,9 @@ fn is_timeout_err(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 fn read_line_cancelable<R: BufRead>(
     reader: &mut R,
     buf: &mut String,
@@ -99,12 +102,19 @@ fn read_line_cancelable<R: BufRead>(
     deadline: Instant,
     timeout_msg: &str,
 ) -> Result<usize, String> {
+    let start_len = buf.len();
     loop {
         if let Some(reason) = stop_reason(cancel, abort) {
             return Err(reason.to_string());
         }
-        match reader.read_line(buf) {
-            Ok(n) => return Ok(n),
+        let mut take_reader = reader.take((MAX_LINE_BYTES.saturating_sub(buf.len() - start_len) + 1) as u64);
+        match take_reader.read_line(buf) {
+            Ok(n) => {
+                if buf.len() - start_len > MAX_LINE_BYTES {
+                    return Err("HTTP line exceeded 4 MiB limit".to_string());
+                }
+                return Ok(n);
+            }
             Err(e) if is_timeout_err(&e) => {
                 if let Some(reason) = stop_reason(cancel, abort) {
                     return Err(reason.to_string());
@@ -164,13 +174,18 @@ fn read_to_end_cancelable<R: Read>(
         if let Some(reason) = stop_reason(cancel, abort) {
             return Err(reason.to_string());
         }
-        if out.len() >= max_bytes {
-            return Ok(());
+        if out.len() > max_bytes {
+            return Err(format!("HTTP response exceeded {max_bytes} byte limit"));
         }
-        let want = chunk.len().min(max_bytes - out.len());
+        let want = chunk.len().min((max_bytes + 1) - out.len());
         match reader.read(&mut chunk[..want]) {
             Ok(0) => return Ok(()),
-            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if out.len() > max_bytes {
+                    return Err(format!("HTTP response exceeded {max_bytes} byte limit"));
+                }
+            }
             Err(e) if is_timeout_err(&e) => {
                 if let Some(reason) = stop_reason(cancel, abort) {
                     return Err(reason.to_string());
@@ -477,9 +492,15 @@ impl Client {
                 .set_read_timeout(Some(CANCEL_POLL_TIMEOUT))
                 .map_err(|e| e.to_string())?;
             let deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
-            read_to_end_cancelable(&mut stream, &mut raw, 64 * 1024 * 1024, Some(c), None, deadline, "read timed out")?;
+            read_to_end_cancelable(&mut stream, &mut raw, MAX_BODY_BYTES, Some(c), None, deadline, "read timed out")?;
         } else {
-            stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            stream
+                .take((MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| e.to_string())?;
+            if raw.len() > MAX_BODY_BYTES {
+                return Err(format!("HTTP response exceeded {MAX_BODY_BYTES} byte limit"));
+            }
         }
         parse_response(&raw)
     }

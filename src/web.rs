@@ -20,17 +20,25 @@ fn csrf_token() -> &'static str {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN.get_or_init(|| {
         let mut bytes = [0u8; 16];
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_ok() {
-                return bytes.iter().map(|b| format!("{b:02x}")).collect();
-            }
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        format!("{now:032x}{:08x}", std::process::id())
+        let mut f = fs::File::open("/dev/urandom")
+            .expect("folk web requires /dev/urandom for CSRF token entropy");
+        f.read_exact(&mut bytes)
+            .expect("folk web failed reading /dev/urandom for CSRF token");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     })
+}
+
+fn host_allowed(host: Option<&str>, port: u16) -> bool {
+    let Some(h) = host else {
+        return false;
+    };
+    let h = h.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{port}")
+        || h == format!("localhost:{port}")
+        || h == format!("[::1]:{port}")
+        || h == "127.0.0.1"
+        || h == "localhost"
+        || h == "[::1]"
 }
 
 fn origin_allowed(origin: Option<&str>, port: u16) -> bool {
@@ -183,7 +191,9 @@ impl RequestError {
     }
 }
 
-fn read_request(stream: &TcpStream) -> Result<(String, String, Option<String>, String), RequestError> {
+fn read_request(
+    stream: &TcpStream,
+) -> Result<(String, String, Option<String>, Option<String>, String), RequestError> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     reader
@@ -198,6 +208,7 @@ fn read_request(stream: &TcpStream) -> Result<(String, String, Option<String>, S
     let path = parts[1].to_string();
     let mut content_length: Option<usize> = None;
     let mut origin: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut chunked = false;
     loop {
         let mut line = String::new();
@@ -226,6 +237,8 @@ fn read_request(stream: &TcpStream) -> Result<(String, String, Option<String>, S
             content_length = Some(n);
         } else if name == "origin" {
             origin = Some(value.to_string());
+        } else if name == "host" {
+            host = Some(value.to_string());
         } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
             chunked = true;
         }
@@ -247,7 +260,7 @@ fn read_request(stream: &TcpStream) -> Result<(String, String, Option<String>, S
             .map_err(|e| RequestError::bad(format!("incomplete request body: {}", e)))?;
         body = String::from_utf8_lossy(&buf).into_owned();
     }
-    Ok((method, path, origin, body))
+    Ok((method, path, host, origin, body))
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -280,13 +293,16 @@ fn run_lock() -> &'static Mutex<()> {
 }
 
 fn handle_conn(stream: TcpStream, cfg: Config, session_dir: PathBuf, port: u16) -> Result<(), String> {
-    let (method, path, origin, body) = match read_request(&stream) {
+    let (method, path, host, origin, body) = match read_request(&stream) {
         Ok(req) => req,
         Err(e) => {
             let page = format!("<html><body>{}</body></html>", escape_html(&e.message));
             return respond(&stream, e.status, &page);
         }
     };
+    if !host_allowed(host.as_deref(), port) {
+        return respond(&stream, 403, "<html><body>forbidden host</body></html>");
+    }
     match (method.as_str(), path.as_str()) {
         ("GET", "/") => {
             let transcript = load_transcript(&session_dir);
@@ -456,10 +472,18 @@ mod tests {
         // Valid CSRF + localhost origin passes auth gate (returns 400 only because task is empty).
         let r3 = send(
             format!("POST /run HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nOrigin: http://localhost:9999\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
-            cfg,
+            cfg.clone(),
             dir.clone(),
         );
         assert!(r3.starts_with("HTTP/1.1 400"));
+
+        // DNS-rebinding Host header is rejected with 403 even on GET /.
+        let r4 = send(
+            "GET / HTTP/1.1\r\nHost: rebind.attacker.example:9999\r\n\r\n".into(),
+            cfg,
+            dir.clone(),
+        );
+        assert!(r4.starts_with("HTTP/1.1 403"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

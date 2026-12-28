@@ -520,6 +520,14 @@ pub fn expand_file_mentions(
     (prompt.to_string(), out)
 }
 
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace(['\r', '\n'], " ")
+}
+
 /// Build a JSON user message. Plain string when there are no images (preserving
 /// 100% compatibility); compact `folk_image` references when images are present
 /// so `transcript.json` never balloons with inline base64.
@@ -541,9 +549,9 @@ pub fn build_user_message(text: &str, attachments: &[Attachment]) -> Value {
             }
             full_text.push_str(&format!(
                 "<attached_file name=\"{}\" kind=\"{}\" path=\"{}\">\n{}\n</attached_file>",
-                att.name,
+                escape_xml_attr(&att.name),
                 att.badge_kind(),
-                att.saved_path.display(),
+                escape_xml_attr(&att.saved_path.display().to_string()),
                 body
             ));
         }
@@ -739,6 +747,7 @@ mod tests {
         assert_eq!(badges.len(), 2);
         assert_eq!(badges[0].0, "IMG");
         assert_eq!(badges[1].0, "FILE");
+        assert_eq!(escape_xml_attr("a\"b<c>&\nd"), "a&quot;b&lt;c&gt;&amp; d");
         let _ = fs::remove_dir_all(&dir);
     }
 }

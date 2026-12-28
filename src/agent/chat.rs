@@ -118,9 +118,16 @@ fn parse_timings(root: &Value, dst: &mut TurnTimings) {
 }
 
 /// Detect degenerate tail repetition loops (period 24..=96 chars repeated >= 8x
-/// immediately at the end with >= 4 distinct non-whitespace chars).
+/// immediately at the end with >= 4 distinct non-whitespace chars). ASCII digits
+/// are normalized to `'0'` so counting/drift loops ("line 41... line 42...")
+/// are caught alongside exact repeats.
 pub(crate) fn detect_repetition_tail(text: &str) -> bool {
-    let tail_chars: Vec<char> = text.chars().rev().take(900).collect();
+    let tail_chars: Vec<char> = text
+        .chars()
+        .rev()
+        .take(900)
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
     let n = tail_chars.len();
     if n < 24 * 8 {
         return false;
@@ -593,6 +600,8 @@ pub(crate) fn chat_stream(
         let repeat_abort = AtomicBool::new(false);
         let mut last_content_check = 0usize;
         let mut last_reasoning_check = 0usize;
+        let mut last_args_check = 0usize;
+        let mut total_args_bytes = 0usize;
         let mut on_data = |payload: &[u8]| {
             let Ok(v) = crate::json::parse(std::str::from_utf8(payload).unwrap_or("")) else {
                 return;
@@ -683,6 +692,13 @@ pub(crate) fn chat_stream(
                         }
                         if let Some(a) = f.get_str("arguments") {
                             args.push_str(a);
+                            total_args_bytes += a.len();
+                            if total_args_bytes.saturating_sub(last_args_check) >= 512 {
+                                last_args_check = total_args_bytes;
+                                if detect_repetition_tail(args) {
+                                    repeat_abort.store(true, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                 }
@@ -963,6 +979,11 @@ mod tests {
         assert!(detect_repetition_tail(&loop_text));
         let utf8_unit = "Analisando módulo café.rs linha 12. ";
         assert!(detect_repetition_tail(&utf8_unit.repeat(9)));
+        // Drift / counting loops with incrementing digits are also caught.
+        let drift: String = (10..22)
+            .map(|i| format!("Checking src/module.rs line {i} again. "))
+            .collect();
+        assert!(detect_repetition_tail(&drift));
 
         let table = "| col | val |\n|-----|-----|\n".repeat(12);
         let dashes = "----------------------------------------".repeat(8);

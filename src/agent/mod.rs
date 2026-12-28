@@ -90,7 +90,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Config {
@@ -179,28 +179,33 @@ impl Config {
             }
         }
         if let Some(v) = env_var("MAX_TURNS") {
-            if let Ok(n) = v.parse() {
-                c.max_turns = n;
+            match v.trim().parse::<usize>() {
+                Ok(n) => c.max_turns = n.max(1),
+                Err(_) => eprintln!("folk: ignoring invalid MAX_TURNS={v:?}"),
             }
         }
         if let Some(v) = env_var("TEMPERATURE") {
-            if let Ok(n) = v.parse() {
-                c.temperature = n;
+            match v.trim().parse::<f64>() {
+                Ok(n) if n.is_finite() && (0.0..=2.0).contains(&n) => c.temperature = n,
+                _ => eprintln!("folk: ignoring invalid TEMPERATURE={v:?}"),
             }
         }
         if let Some(v) = env_var("MAX_TOKENS") {
-            if let Ok(n) = v.parse() {
-                c.max_tokens = n;
+            match v.trim().parse::<usize>() {
+                Ok(n) if n > 0 => c.max_tokens = n,
+                _ => eprintln!("folk: ignoring invalid MAX_TOKENS={v:?}"),
             }
         }
         if let Some(v) = env_var("TOOL_TIMEOUT") {
-            if let Ok(n) = v.parse() {
-                c.tool_timeout_secs = n;
+            match v.trim().parse::<u64>() {
+                Ok(n) if n > 0 => c.tool_timeout_secs = n,
+                _ => eprintln!("folk: ignoring invalid TOOL_TIMEOUT={v:?}"),
             }
         }
         if let Some(v) = env_var("MAX_OUTPUT") {
-            if let Ok(n) = v.parse() {
-                c.max_output_chars = n;
+            match v.trim().parse::<usize>() {
+                Ok(n) if n > 0 => c.max_output_chars = n,
+                _ => eprintln!("folk: ignoring invalid MAX_OUTPUT={v:?}"),
             }
         }
         if let Some(v) = env_var("NO_COMPACT") {
@@ -372,6 +377,9 @@ fn run_subagent(
         .unwrap_or_else(|| "complete the task independently".to_string());
     let mut sub = cfg.clone();
     sub.depth = cfg.depth + 1;
+    // Cap subagents to a focused turn budget so a runaway child cannot burn
+    // 50 turns and die empty-handed; the trailer nudges wrap-up at turn N-2.
+    sub.max_turns = cfg.max_turns.clamp(1, 20);
     // reuse the parent's resolved context window instead of probing again
     sub.context_window = window;
     // Per-role reasoning effort: explicit override wins; otherwise downgrade
@@ -611,8 +619,16 @@ fn is_readonly_inspection_cmd(cmd: &str) -> bool {
     let low = trimmed.to_ascii_lowercase();
     for forbidden in [
         ">",
+        "$(",
+        "`",
+        "-delete",
+        "xargs",
         "sed -i",
         "rm ",
+        " rm",
+        ";rm",
+        "|rm",
+        "dd ",
         "mv ",
         "cp ",
         "mkdir ",
@@ -665,6 +681,38 @@ fn is_readonly_inspection_cmd(cmd: &str) -> bool {
     )
 }
 
+fn is_transient_chat_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("repetition loop") {
+        return false;
+    }
+    if let Some(rest) = err.strip_prefix("HTTP ") {
+        if let Some(code_str) = rest.split(':').next() {
+            if let Ok(code) = code_str.trim().parse::<u16>() {
+                return code == 429 || (500..600).contains(&code);
+            }
+        }
+    }
+    low.contains("connection refused")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("timed out")
+        || low.contains("unexpected eof")
+        || low.contains("server returned no sse events")
+}
+
+fn sleep_cancelable(dur: Duration, cancel: Option<&AtomicBool>) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+    cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
 /// Adaptive per-turn thinking effort with a hard floor of `"low"` (never `"none"`).
 pub(crate) fn effective_turn_effort(
     base_effort: &str,
@@ -710,13 +758,15 @@ pub fn run_agent_with_hooks(
     let client = parse_base_url(&cfg.base_url)
         .map_err(|e| format!("bad --base-url: {}", e))?
         .with_api_key(api_key);
-    let window = resolve_window_inner(&client, cfg);
+    let max_turns = cfg.max_turns.max(1);
+    let window = resolve_window_inner(&client, cfg).max(4096);
+    let safe_max_tokens = cfg.max_tokens.clamp(256, (window / 2).max(1024));
     let threshold = if cfg.compact_threshold > 0 {
-        cfg.compact_threshold
+        cfg.compact_threshold.clamp(1024, window.saturating_sub(1024).max(1024))
     } else if window > 20000 {
-        window - 16384
+        window - safe_max_tokens.min(16384)
     } else {
-        window * 3 / 4
+        (window * 3 / 4).max(1024)
     };
     let tool_schema_tokens = active_tool_schema_tokens(cfg.depth, include_oracle, include_ask_user);
 
@@ -724,6 +774,8 @@ pub fn run_agent_with_hooks(
     let started = Instant::now();
     let mut total_in = 0usize;
     let mut total_out = 0usize;
+    let mut subagent_in = 0usize;
+    let mut subagent_out = 0usize;
     let mut last_prompt_tokens = 0usize;
     let mut msgs_at_last_usage = 0usize;
     let mut last_written_sig: Option<(u64, usize)> = None;
@@ -739,10 +791,13 @@ pub fn run_agent_with_hooks(
     let mut recent_calls: Vec<(String, String, bool)> = Vec::new();
     let mut prev_turn_readonly = false;
     let mut prev_turn_had_error = false;
+    let mut retried_repetition = false;
     let emit_metric = |outcome: &str,
                        turns: usize,
                        total_in: usize,
                        total_out: usize,
+                       sub_in: usize,
+                       sub_out: usize,
                        edits: usize,
                        edit_fails: usize,
                        bash_calls: usize,
@@ -775,6 +830,8 @@ pub fn run_agent_with_hooks(
                 oracle_calls,
                 prompt_tokens: total_in,
                 completion_tokens: total_out,
+                subagent_prompt_tokens: sub_in,
+                subagent_completion_tokens: sub_out,
                 elapsed_secs: started.elapsed().as_secs(),
                 kv_hit_pct,
                 decode_tps,
@@ -783,13 +840,15 @@ pub fn run_agent_with_hooks(
         }
     };
 
-    for turn in 1..=cfg.max_turns {
+    for turn in 1..=max_turns {
         if stopped(&cancel) {
             emit_metric(
                 "cancelled",
                 turn.saturating_sub(1),
                 total_in,
                 total_out,
+                subagent_in,
+                subagent_out,
                 edits_count,
                 edit_fails,
                 bash_calls,
@@ -859,6 +918,8 @@ pub fn run_agent_with_hooks(
                             turn.saturating_sub(1),
                             total_in,
                             total_out,
+                            subagent_in,
+                            subagent_out,
                             edits_count,
                             edit_fails,
                             bash_calls,
@@ -896,25 +957,66 @@ pub fn run_agent_with_hooks(
         // stay warm; live plan status rides in the per-turn [harness: ...] trailer.
         let sent_len = messages.len();
         let mut turn_cfg = cfg.clone();
+        turn_cfg.max_tokens = safe_max_tokens;
         turn_cfg.reasoning_effort = effective_turn_effort(
             &cfg.reasoning_effort,
             turn,
             prev_turn_readonly,
             prev_turn_had_error,
         );
-        let on_delta = |t: &str| on_event(&AgentEvent::Delta { text: t.to_string() });
-        let on_reasoning = |t: &str| on_event(&AgentEvent::Reasoning { text: t.to_string() });
-        let res = match chat_with_tools(
-            &client,
-            &turn_cfg,
-            &messages,
-            true,
-            include_oracle,
-            include_ask_user,
-            cancel.as_deref(),
-            &on_delta,
-            &on_reasoning,
-        ) {
+        let streamed_any = AtomicBool::new(false);
+        let on_delta = |t: &str| {
+            if !t.is_empty() {
+                streamed_any.store(true, Ordering::Relaxed);
+            }
+            on_event(&AgentEvent::Delta { text: t.to_string() });
+        };
+        let on_reasoning = |t: &str| {
+            if !t.is_empty() {
+                streamed_any.store(true, Ordering::Relaxed);
+            }
+            on_event(&AgentEvent::Reasoning { text: t.to_string() });
+        };
+        let mut chat_res = None;
+        for retry_attempt in 0..=2usize {
+            streamed_any.store(false, Ordering::Relaxed);
+            let attempt_res = chat_with_tools(
+                &client,
+                &turn_cfg,
+                &messages,
+                true,
+                include_oracle,
+                include_ask_user,
+                cancel.as_deref(),
+                &on_delta,
+                &on_reasoning,
+            );
+            match attempt_res {
+                Err(ref e)
+                    if retry_attempt < 2
+                        && !streamed_any.load(Ordering::Relaxed)
+                        && is_transient_chat_err(e) =>
+                {
+                    let delay_secs = if retry_attempt == 0 { 1 } else { 3 };
+                    on_event(&AgentEvent::Compaction {
+                        ok: true,
+                        detail: format!(
+                            "transient server error ({}); retrying in {delay_secs}s…",
+                            one_line(e, 80)
+                        ),
+                    });
+                    if sleep_cancelable(Duration::from_secs(delay_secs), cancel.as_deref()) {
+                        chat_res = Some(Err(CANCELLED_ERR.to_string()));
+                        break;
+                    }
+                }
+                other => {
+                    chat_res = Some(other);
+                    break;
+                }
+            }
+        }
+        let res = match chat_res.unwrap() {
             Ok(r) => r,
             Err(e) if e == CANCELLED_ERR => {
                 emit_metric(
@@ -922,6 +1024,8 @@ pub fn run_agent_with_hooks(
                     turn,
                     total_in,
                     total_out,
+                    subagent_in,
+                    subagent_out,
                     edits_count,
                     edit_fails,
                     bash_calls,
@@ -934,12 +1038,26 @@ pub fn run_agent_with_hooks(
                 let _ = write_transcript(cfg, &messages);
                 return Ok(());
             }
+            Err(ref e) if e.contains("repetition loop") && !retried_repetition && turn < max_turns => {
+                retried_repetition = true;
+                on_event(&AgentEvent::Compaction {
+                    ok: true,
+                    detail: "repetition loop detected; nudging model to recover…".into(),
+                });
+                messages.push(user_message(
+                    "Your previous output started repeating in a loop and was cut short. Stop repeating and either run one specific tool call or write a concise final answer."
+                        .to_string(),
+                ));
+                continue;
+            }
             Err(e) => {
                 emit_metric(
                     "error",
                     turn,
                     total_in,
                     total_out,
+                    subagent_in,
+                    subagent_out,
                     edits_count,
                     edit_fails,
                     bash_calls,
@@ -992,7 +1110,7 @@ pub fn run_agent_with_hooks(
                     });
                     let mut finalize_cfg = cfg.clone();
                     finalize_cfg.reasoning_effort = "low".to_string();
-                    finalize_cfg.max_tokens = cfg.max_tokens.clamp(2048, 6144);
+                    finalize_cfg.max_tokens = safe_max_tokens.clamp(1024, 6144);
                     let nudge = if reasoning_trace.is_empty() {
                         "Your previous turn hit the token limit before writing a visible reply. Write the concise final answer directly."
                             .to_string()
@@ -1011,7 +1129,7 @@ pub fn run_agent_with_hooks(
                     };
                     let mut finalize_msgs = messages.clone();
                     finalize_msgs.push(user_message(nudge));
-                    if let Ok(r2) = chat_with_tools(
+                    match chat_with_tools(
                         &client,
                         &finalize_cfg,
                         &finalize_msgs,
@@ -1022,40 +1140,65 @@ pub fn run_agent_with_hooks(
                         &on_delta,
                         &on_reasoning,
                     ) {
-                        let recovered = r2.message.get_str("content").unwrap_or("").to_string();
-                        if !recovered.trim().is_empty() {
-                            total_in += r2.prompt_tokens;
-                            total_out += r2.completion_tokens;
-                            if r2.prompt_tokens > 0 {
-                                last_prompt_tokens = r2.prompt_tokens;
-                                msgs_at_last_usage = finalize_msgs.len();
+                        Ok(r2) => {
+                            let recovered = r2.message.get_str("content").unwrap_or("").to_string();
+                            if !recovered.trim().is_empty() {
+                                total_in += r2.prompt_tokens;
+                                total_out += r2.completion_tokens;
+                                if r2.prompt_tokens > 0 {
+                                    last_prompt_tokens = r2.prompt_tokens;
+                                    msgs_at_last_usage = finalize_msgs.len();
+                                }
+                                messages.push(r2.message);
+                                let ctx_now = effective_context_tokens(
+                                    &messages,
+                                    last_prompt_tokens,
+                                    msgs_at_last_usage,
+                                    tool_schema_tokens,
+                                );
+                                on_event(&AgentEvent::Turn {
+                                    n: turn,
+                                    context_tokens: ctx_now,
+                                    prompt_tokens: total_in,
+                                    completion_tokens: total_out,
+                                    elapsed_secs: started.elapsed().as_secs(),
+                                    timings: r2.timings.clone(),
+                                });
+                                if let Some(r) = r2.timings.cache_hit_ratio() {
+                                    last_kv_hit_pct = Some((r * 100.0).round() as usize);
+                                }
+                                if r2.timings.predicted_per_second > 0.0 {
+                                    last_decode_tps = r2.timings.predicted_per_second;
+                                }
+                                emit_metric(
+                                    "ok",
+                                    turn,
+                                    total_in,
+                                    total_out,
+                                    subagent_in,
+                                    subagent_out,
+                                    edits_count,
+                                    edit_fails,
+                                    bash_calls,
+                                    bash_blocked,
+                                    json_repairs,
+                                    oracle_calls,
+                                    last_kv_hit_pct,
+                                    last_decode_tps,
+                                );
+                                on_event(&AgentEvent::Final { text: recovered });
+                                let _ = write_transcript(cfg, &messages);
+                                return Ok(());
                             }
-                            messages.push(r2.message);
-                            let ctx_now = effective_context_tokens(
-                                &messages,
-                                last_prompt_tokens,
-                                msgs_at_last_usage,
-                                tool_schema_tokens,
-                            );
-                            on_event(&AgentEvent::Turn {
-                                n: turn,
-                                context_tokens: ctx_now,
-                                prompt_tokens: total_in,
-                                completion_tokens: total_out,
-                                elapsed_secs: started.elapsed().as_secs(),
-                                timings: r2.timings.clone(),
-                            });
-                            if let Some(r) = r2.timings.cache_hit_ratio() {
-                                last_kv_hit_pct = Some((r * 100.0).round() as usize);
-                            }
-                            if r2.timings.predicted_per_second > 0.0 {
-                                last_decode_tps = r2.timings.predicted_per_second;
-                            }
+                        }
+                        Err(e) if e == CANCELLED_ERR => {
                             emit_metric(
-                                "ok",
+                                "cancelled",
                                 turn,
                                 total_in,
                                 total_out,
+                                subagent_in,
+                                subagent_out,
                                 edits_count,
                                 edit_fails,
                                 bash_calls,
@@ -1065,9 +1208,29 @@ pub fn run_agent_with_hooks(
                                 last_kv_hit_pct,
                                 last_decode_tps,
                             );
-                            on_event(&AgentEvent::Final { text: recovered });
                             let _ = write_transcript(cfg, &messages);
                             return Ok(());
+                        }
+                        Err(e) => {
+                            emit_metric(
+                                "error",
+                                turn,
+                                total_in,
+                                total_out,
+                                subagent_in,
+                                subagent_out,
+                                edits_count,
+                                edit_fails,
+                                bash_calls,
+                                bash_blocked,
+                                json_repairs,
+                                oracle_calls,
+                                last_kv_hit_pct,
+                                last_decode_tps,
+                            );
+                            let _ = write_transcript(cfg, &messages);
+                            on_event(&AgentEvent::Error { message: e.clone() });
+                            return Err(e);
                         }
                     }
                     messages.push(res.message.clone());
@@ -1075,7 +1238,7 @@ pub fn run_agent_with_hooks(
                 let msg = if res.finish_reason == "length" {
                     format!(
                         "response hit max_tokens ({}) before finishing — raise max_tokens",
-                        cfg.max_tokens
+                        safe_max_tokens
                     )
                 } else {
                     "model returned an empty reply".to_string()
@@ -1085,6 +1248,8 @@ pub fn run_agent_with_hooks(
                     turn,
                     total_in,
                     total_out,
+                    subagent_in,
+                    subagent_out,
                     edits_count,
                     edit_fails,
                     bash_calls,
@@ -1119,6 +1284,8 @@ pub fn run_agent_with_hooks(
                 turn,
                 total_in,
                 total_out,
+                subagent_in,
+                subagent_out,
                 edits_count,
                 edit_fails,
                 bash_calls,
@@ -1599,8 +1766,8 @@ pub fn run_agent_with_hooks(
                                 .collect()
                         });
                         for (_, _, cin, cout) in &results {
-                            total_in += cin;
-                            total_out += cout;
+                            subagent_in += cin;
+                            subagent_out += cout;
                         }
                         (
                             results
@@ -1635,8 +1802,8 @@ pub fn run_agent_with_hooks(
                             cancel.clone(),
                             on_event,
                         );
-                        total_in += cin;
-                        total_out += cout;
+                        subagent_in += cin;
+                        subagent_out += cout;
                         (text, false)
                     }
                 };
@@ -1891,9 +2058,15 @@ pub fn run_agent_with_hooks(
         } else {
             String::new()
         };
+        let wrap_part = if turn + 1 == max_turns {
+            " | FINAL TURN: do not call tools; write your concise final answer now"
+        } else if turn + 2 == max_turns {
+            " | 2 turns left: finish reading and synthesize your final reply"
+        } else {
+            ""
+        };
         let mut trailer = format!(
-            "\n[harness: turn {turn}/{} | ctx ~{ctx_now}/{window} ({pct}%) | {elapsed}s{prune_part}]",
-            cfg.max_turns
+            "\n[harness: turn {turn}/{max_turns} | ctx ~{ctx_now}/{window} ({pct}%) | {elapsed}s{prune_part}{wrap_part}]",
         );
         let plan_line = plan_summary_line_inner(cfg);
         if !plan_line.is_empty() {
@@ -1944,12 +2117,14 @@ pub fn run_agent_with_hooks(
             timings: res.timings,
         });
     }
-    let msg = format!("max turns ({}) exceeded", cfg.max_turns);
+    let msg = format!("max turns ({max_turns}) exceeded");
     emit_metric(
         "max_turns",
-        cfg.max_turns,
+        max_turns,
         total_in,
         total_out,
+        subagent_in,
+        subagent_out,
         edits_count,
         edit_fails,
         bash_calls,
@@ -2691,5 +2866,17 @@ mod tests {
         assert_eq!(count_allow, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_and_transient_error_classifiers_work() {
+        assert!(is_readonly_inspection_cmd("ls -la && head -40 README.md"));
+        assert!(!is_readonly_inspection_cmd("find . -name '*.tmp' -delete"));
+        assert!(!is_readonly_inspection_cmd("rg foo | xargs rm"));
+        assert!(!is_readonly_inspection_cmd("echo $(rm -rf tmp)"));
+        assert!(is_transient_chat_err("HTTP 503: server loading"));
+        assert!(is_transient_chat_err("Connection refused (os error 111)"));
+        assert!(!is_transient_chat_err("HTTP 400: invalid request"));
+        assert!(!is_transient_chat_err("model entered a degenerate repetition loop"));
     }
 }

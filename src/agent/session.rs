@@ -116,7 +116,7 @@ pub fn resolve_window(client: &Client, cfg: &Config) -> usize {
             if let Some(n) = context_length_from_models(&v) { return n; }
         }
     }
-    131072
+    32768
 }
 
 #[cfg(test)]
@@ -185,6 +185,8 @@ mod tests {
                 oracle_calls: 0,
                 prompt_tokens: 1200,
                 completion_tokens: 340,
+                subagent_prompt_tokens: 0,
+                subagent_completion_tokens: 0,
                 elapsed_secs: 4,
                 kv_hit_pct: Some(92),
                 decode_tps: 112.4,
@@ -227,6 +229,8 @@ pub struct RunMetric {
     pub oracle_calls: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub subagent_prompt_tokens: usize,
+    pub subagent_completion_tokens: usize,
     pub elapsed_secs: u64,
     pub kv_hit_pct: Option<usize>,
     pub decode_tps: f64,
@@ -268,6 +272,18 @@ pub fn append_run_metric_to(path: &Path, m: &RunMetric) {
     }
     if let Some(kv) = m.kv_hit_pct {
         fields.push(("kv_hit_pct".into(), Value::num(kv as f64)));
+    }
+    if m.subagent_prompt_tokens > 0 {
+        fields.push((
+            "subagent_prompt_tokens".into(),
+            Value::num(m.subagent_prompt_tokens as f64),
+        ));
+    }
+    if m.subagent_completion_tokens > 0 {
+        fields.push((
+            "subagent_completion_tokens".into(),
+            Value::num(m.subagent_completion_tokens as f64),
+        ));
     }
     let line = format!("{}\n", Value::obj(fields).to_json());
     use std::io::Write;

@@ -154,6 +154,28 @@ fn handle_request(cfg: &Config, req: Value) -> Option<Value> {
                     if command.is_empty() {
                         return Some(error_response(&id, -32602, "missing 'command' argument"));
                     }
+                    if !cfg.allow_destructive {
+                        if let Some(reason) = crate::agent::detect_destructive_bash(command, &cfg.workdir) {
+                            return Some(result_response(
+                                &id,
+                                obj(vec![
+                                    (
+                                        "content",
+                                        Value::Arr(vec![obj(vec![
+                                            ("type", Value::Str("text".into())),
+                                            (
+                                                "text",
+                                                Value::Str(format!(
+                                                    "blocked destructive command over MCP ({reason}); start with --allow-destructive to permit"
+                                                )),
+                                            ),
+                                        ])]),
+                                    ),
+                                    ("isError", Value::Bool(true)),
+                                ]),
+                            ));
+                        }
+                    }
                     let timeout = args
                         .get_num("timeout")
                         .map(|n| (n as u64).clamp(1, 600))

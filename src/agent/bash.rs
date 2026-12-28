@@ -164,7 +164,7 @@ fn is_dangerous_rm_target(target: &str, workdir: &Path) -> bool {
     if matches!(t, "/" | "~" | "~/" | "$HOME" | "${HOME}" | "." | "./" | ".." | "../" | "*") {
         return true;
     }
-    if t.starts_with("~/") || t.starts_with("$HOME/") || t.starts_with("${HOME}/") {
+    if t.starts_with('~') || t.starts_with("$HOME/") || t.starts_with("${HOME}/") {
         return true;
     }
     if t.starts_with('/') {
@@ -184,9 +184,69 @@ fn is_dangerous_rm_target(target: &str, workdir: &Path) -> bool {
     t.starts_with("../")
 }
 
-/// Narrow safety tripwire for high-blast-radius shell commands only.
+fn extract_embedded_subshells(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '$' && chars.get(j + 1) == Some(&'(') {
+                    depth += 1;
+                    j += 2;
+                    continue;
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner: String = chars[start..j].iter().collect();
+                        if !inner.trim().is_empty() {
+                            out.push(inner);
+                        }
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if chars[i] == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '`' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[start..j].iter().collect();
+                if !inner.trim().is_empty() {
+                    out.push(inner);
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Advisory safety tripwire for high-blast-radius shell commands (not a sandbox).
 /// Normal commands inside the workspace always return `None`.
 pub fn detect_destructive_bash(cmd: &str, workdir: &Path) -> Option<String> {
+    detect_destructive_bash_inner(cmd, workdir, 0)
+}
+
+fn detect_destructive_bash_inner(cmd: &str, workdir: &Path, depth: u8) -> Option<String> {
+    if depth < 3 {
+        for sub in extract_embedded_subshells(cmd) {
+            if let Some(hit) = detect_destructive_bash_inner(&sub, workdir, depth + 1) {
+                return Some(hit);
+            }
+        }
+    }
     for seg in split_shell_segments(cmd) {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         let Some(&head) = tokens.first() else {
@@ -207,6 +267,9 @@ pub fn detect_destructive_bash(cmd: &str, workdir: &Path) -> Option<String> {
         }
         if head_base == "dd" && tokens.iter().any(|t| t.starts_with("if=")) {
             return Some("raw disk/block write (dd)".to_string());
+        }
+        if head_base == "find" && tokens.iter().any(|t| *t == "-delete") {
+            return Some("destructive find -delete".to_string());
         }
         if matches!(head_base, "chmod" | "chown")
             && tokens
@@ -690,6 +753,10 @@ mod tests {
         assert!(detect_destructive_bash("dd if=/dev/zero of=x", wd).is_some());
         assert!(detect_destructive_bash("chmod -R 777 .", wd).is_some());
         assert!(detect_destructive_bash("echo bad > /etc/hosts", wd).is_some());
+        assert!(detect_destructive_bash("echo $(sudo rm -rf /)", wd).is_some());
+        assert!(detect_destructive_bash("echo `git reset --hard`", wd).is_some());
+        assert!(detect_destructive_bash("find . -name '*.rs' -delete", wd).is_some());
+        assert!(detect_destructive_bash("rm -rf ~other/dir", wd).is_some());
 
         // Safe everyday commands inside workdir or /tmp subdirs stay unblocked.
         assert!(detect_destructive_bash("rg TODO src/", wd).is_none());

@@ -70,6 +70,41 @@ pub fn start(
 ) -> Result<(), String> {
     let state = state_dir();
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let lock_path = state.join("daemon.lock");
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _lock = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(_) => LockGuard(lock_path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Reclaim stale lock older than 15s (e.g. crashed starter).
+            let stale = fs::metadata(&lock_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs() >= 15)
+                .unwrap_or(false);
+            if stale {
+                let _ = fs::remove_file(&lock_path);
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                    .map_err(|_| "another daemon start is in progress".to_string())?;
+                LockGuard(lock_path)
+            } else {
+                return Err("another daemon start is already in progress".to_string());
+            }
+        }
+        Err(e) => return Err(format!("cannot acquire daemon lock: {e}")),
+    };
     // Refuse to start a second daemon while one is alive.
     if let Ok(existing) = read_json(&daemon_file()) {
         if let Some(pid) = existing.get_num("pid") {
@@ -136,7 +171,7 @@ pub fn start(
         .env("FOLK_ORACLE_MODEL", cfg.oracle.model.trim())
         .env("FOLK_ORACLE_AGENT", cfg.oracle.agent.trim())
         .env("FOLK_ORACLE_MAX_CALLS", cfg.oracle.max_calls.to_string());
-    child.arg(&task);
+    child.arg("--").arg(&task);
     child.process_group(0);
     child.stdin(Stdio::null());
     child.stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?));
@@ -330,8 +365,26 @@ pub fn child_run(args: &[String]) -> Result<(), String> {
                     cfg.loop_cfg.verify_cmd = v;
                 }
             }
+            "--task" => {
+                if let Some(v) = next(&mut i) {
+                    task = Some(v);
+                }
+            }
+            "--" => {
+                let rest = &args[i + 1..];
+                if !rest.is_empty() {
+                    task = Some(rest.join(" "));
+                }
+                break;
+            }
             _ if a.starts_with("--") => {}
-            _ => task = Some(a.clone()),
+            _ => match task {
+                Some(ref mut prev) => {
+                    prev.push(' ');
+                    prev.push_str(a);
+                }
+                None => task = Some(a.clone()),
+            },
         }
         i += 1;
     }
