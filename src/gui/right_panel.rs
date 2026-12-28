@@ -11,6 +11,7 @@ use folk::json::{self, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ChangedFile {
@@ -1076,7 +1077,11 @@ impl FolkApp {
             }
         }
 
+        const COMPLETED_PLAN_GRACE_SECS: u64 = 15;
         if !self.has_plan() {
+            if let Some(sd) = self.cfg.session_dir.as_ref() {
+                self.plan_completed_at.remove(sd);
+            }
             return;
         }
         let steps = self.plan_steps();
@@ -1085,20 +1090,62 @@ impl FolkApp {
             .iter()
             .filter(|s| s.get_str("status") == Some("completed"))
             .count();
+        let all_done = total > 0 && done == total;
+        let is_running = self.active_is_running();
+        let mut clear_plan_now = false;
+        if let Some(sd) = self.cfg.session_dir.clone() {
+            if all_done && !is_running {
+                let disk_age_expired = fs::metadata(sd.join("plan.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() >= COMPLETED_PLAN_GRACE_SECS)
+                    .unwrap_or(false);
+                if disk_age_expired && !self.plan_completed_at.contains_key(&sd) {
+                    clear_plan_now = true;
+                } else {
+                    let first_seen = *self
+                        .plan_completed_at
+                        .entry(sd.clone())
+                        .or_insert_with(Instant::now);
+                    let elapsed = first_seen.elapsed();
+                    if elapsed.as_secs() >= COMPLETED_PLAN_GRACE_SECS {
+                        clear_plan_now = true;
+                    } else {
+                        let rem = Duration::from_secs(COMPLETED_PLAN_GRACE_SECS)
+                            .saturating_sub(elapsed);
+                        ui.ctx()
+                            .request_repaint_after(rem.min(Duration::from_secs(1)));
+                    }
+                }
+            } else {
+                self.plan_completed_at.remove(&sd);
+            }
+        }
+        if clear_plan_now {
+            self.clear_active_plan();
+            return;
+        }
         ui.add_space(4.0);
-        let (hrect, hresp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
-        let hresp = hresp
+        let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+        let hy = hrect.center().y;
+        let clear_w = if all_done && !is_running { 28.0 } else { 0.0 };
+        let header_hit = egui::Rect::from_min_max(
+            hrect.min,
+            egui::pos2(hrect.max.x - clear_w, hrect.max.y),
+        );
+        let hresp = ui
+            .interact(header_hit, ui.make_persistent_id("rp-tasks-hdr"), Sense::click())
             .on_hover_text(if self.tasks_collapsed {
                 "Expand tasks"
             } else {
                 "Collapse tasks"
             })
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let hy = hrect.center().y;
         let active_th = hresp.hovered() || hresp.has_focus();
         if active_th {
             ui.painter().rect(
-                hrect,
+                header_hit,
                 CornerRadius::same(theme().r_ctrl),
                 theme().hover_side,
                 Stroke::NONE,
@@ -1112,11 +1159,10 @@ impl FolkApp {
             fm(T_SMALL),
             if active_th { theme().ink } else { theme().muted },
         );
-        let toggle_zone =
-            egui::Rect::from_center_size(egui::pos2(hrect.max.x - 18.0, hy), Vec2::splat(32.0));
+        let chev_x = header_hit.max.x - 16.0;
         stroke_icon(
             ui.painter(),
-            toggle_zone.center(),
+            egui::pos2(chev_x, hy),
             18.0,
             if self.tasks_collapsed {
                 Ico::ChevRight
@@ -1130,17 +1176,52 @@ impl FolkApp {
             },
         );
         if hresp.has_focus() {
-            focus_ring(ui, hrect, theme().r_ctrl);
+            focus_ring(ui, header_hit, theme().r_ctrl);
         }
         ui.painter().text(
-            egui::pos2(hrect.max.x - 42.0, hy),
+            egui::pos2(chev_x - 22.0, hy),
             Align2::RIGHT_CENTER,
             format!("{} / {}", done, total),
             fm(T_MICRO),
-            if done == total { theme().ok } else { theme().muted },
+            if all_done { theme().ok } else { theme().muted },
         );
         if hresp.clicked() {
             self.tasks_collapsed = !self.tasks_collapsed;
+        }
+        if all_done && !is_running {
+            let clr_r = egui::Rect::from_center_size(
+                egui::pos2(hrect.max.x - 13.0, hy),
+                Vec2::splat(24.0),
+            );
+            let clr_resp = ui
+                .interact(clr_r, ui.make_persistent_id("rp-tasks-clear"), Sense::click())
+                .on_hover_text("Clear completed tasks")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if clr_resp.hovered() || clr_resp.has_focus() {
+                ui.painter().rect_filled(
+                    clr_r,
+                    CornerRadius::same(theme().r_chip),
+                    theme().hover_side,
+                );
+            }
+            if clr_resp.has_focus() {
+                focus_ring(ui, clr_r, theme().r_chip);
+            }
+            stroke_icon(
+                ui.painter(),
+                clr_r.center(),
+                14.0,
+                Ico::X,
+                if clr_resp.hovered() || clr_resp.has_focus() {
+                    theme().ink
+                } else {
+                    theme().faint
+                },
+            );
+            if clr_resp.clicked() {
+                self.clear_active_plan();
+                return;
+            }
         }
         let draw_task_row = |ui: &mut egui::Ui, idx: usize, goal: &str, status: &str, row_w: f32| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::hover());
@@ -1239,6 +1320,14 @@ impl FolkApp {
 
     fn has_plan(&mut self) -> bool {
         !self.plan_steps().is_empty()
+    }
+
+    fn clear_active_plan(&mut self) {
+        if let Some(sd) = self.cfg.session_dir.clone() {
+            let _ = fs::remove_file(sd.join("plan.json"));
+            self.plan_completed_at.remove(&sd);
+            self.io_cache.remove(&format!("plan:{:?}", Some(sd)));
+        }
     }
 
     fn rp_files(&mut self, ui: &mut egui::Ui, h: f32) {

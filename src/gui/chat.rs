@@ -1716,15 +1716,19 @@ impl FolkApp {
                         });
                     }
                     ui.add_space(10.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                        if Self::s_button(ui, "oracle-approve", "Approve", None, true) {
-                            approve = true;
-                        }
-                        if Self::s_button(ui, "oracle-deny", "Decline", None, false) {
-                            deny = true;
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 34.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                            if Self::s_button(ui, "oracle-approve", "Approve", None, true) {
+                                approve = true;
+                            }
+                            if Self::s_button(ui, "oracle-deny", "Decline", None, false) {
+                                deny = true;
+                            }
+                        },
+                    );
                 });
             ui.add_space(8.0);
             if approve || deny {
@@ -1809,15 +1813,19 @@ impl FolkApp {
                             );
                         });
                     ui.add_space(10.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                        if Self::s_button_destructive(ui, "bash-run", "Run command") {
-                            approve = true;
-                        }
-                        if Self::s_button(ui, "bash-deny", "Decline", None, false) {
-                            deny = true;
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 34.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                            if Self::s_button_destructive(ui, "bash-run", "Run command") {
+                                approve = true;
+                            }
+                            if Self::s_button(ui, "bash-deny", "Decline", None, false) {
+                                deny = true;
+                            }
+                        },
+                    );
                 });
             ui.add_space(8.0);
             if approve || deny {
@@ -1858,7 +1866,8 @@ impl FolkApp {
                 .corner_radius(CornerRadius::same(theme().r_card))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_width((col_w - 30.0).max(160.0));
+                    let inner_w = (col_w - 30.0).max(160.0);
+                    ui.set_width(inner_w);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&req.header).font(fm(T_MICRO)).color(theme().muted));
                         if req.multi_select {
@@ -2015,17 +2024,21 @@ impl FolkApp {
                     {
                         submit_q = Some(Ok(picked.join(", ")));
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                        ui.add_enabled_ui(can_send, |ui| {
-                            if Self::s_button(ui, "ask-submit", "Submit", None, true) && can_send {
-                                submit_q = Some(Ok(picked.join(", ")));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 34.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                            ui.add_enabled_ui(can_send, |ui| {
+                                if Self::s_button(ui, "ask-submit", "Submit", None, true) && can_send {
+                                    submit_q = Some(Ok(picked.join(", ")));
+                                }
+                            });
+                            if Self::s_button(ui, "ask-skip", "Skip", None, false) {
+                                submit_q = Some(Err("User skipped the question.".to_string()));
                             }
-                        });
-                        if Self::s_button(ui, "ask-skip", "Skip", None, false) {
-                            submit_q = Some(Err("User skipped the question.".to_string()));
-                        }
-                    });
+                        },
+                    );
                 });
             ui.add_space(8.0);
         }
@@ -2182,6 +2195,29 @@ impl FolkApp {
         let mut popup_consumed_enter = false;
         let mut enter_submit = false;
         let mut queue_submit = false;
+        fn consume_exact_key(
+            i: &mut egui::InputState,
+            modifiers: egui::Modifiers,
+            logical_key: egui::Key,
+        ) -> bool {
+            let mut hit = false;
+            i.events.retain(|e| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } = e
+                {
+                    if *key == logical_key && m.matches_exact(modifiers) {
+                        hit = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            hit
+        }
         if was_focused {
             if !slash_matches.is_empty() {
                 let sel = self.slash_sel.min(slash_matches.len() - 1);
@@ -2202,7 +2238,7 @@ impl FolkApp {
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
                         picked_slash = Some(slash_matches[sel].0.clone());
                         popup_consumed_enter = true;
-                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    } else if consume_exact_key(i, egui::Modifiers::NONE, egui::Key::Enter) {
                         picked_slash = Some(slash_matches[sel].0.clone());
                         slash_via_enter = true;
                         popup_consumed_enter = true;
@@ -2225,7 +2261,7 @@ impl FolkApp {
                     }
                     let sel = self.mention_sel.min(mention_matches.len() - 1);
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || consume_exact_key(i, egui::Modifiers::NONE, egui::Key::Enter)
                     {
                         picked_mention = Some(mention_matches[sel].clone());
                         popup_consumed_enter = true;
@@ -2233,9 +2269,10 @@ impl FolkApp {
                 });
             } else if has_payload {
                 ui.ctx().input_mut(|i| {
-                    if is_running && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter) {
+                    if is_running && consume_exact_key(i, egui::Modifiers::COMMAND, egui::Key::Enter)
+                    {
                         queue_submit = true;
-                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    } else if consume_exact_key(i, egui::Modifiers::NONE, egui::Key::Enter) {
                         enter_submit = true;
                     }
                 });
@@ -2374,6 +2411,10 @@ impl FolkApp {
                                     ui.add(
                                         egui::TextEdit::multiline(&mut self.input)
                                             .id(composer_id)
+                                            .return_key(egui::KeyboardShortcut::new(
+                                                egui::Modifiers::SHIFT,
+                                                egui::Key::Enter,
+                                            ))
                                             .desired_rows(1)
                                             .desired_width(te_w)
                                             .hint_text(hint)

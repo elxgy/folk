@@ -23,6 +23,23 @@ pub fn save_plan(cfg: &Config, steps: &Value) -> Result<(), String> {
     fs::write(&path, steps.to_json()).map_err(|e| e.to_string())
 }
 
+/// Remove `plan.json` when every step in it is already `completed`.
+pub fn clear_completed_plan(cfg: &Config) -> bool {
+    let Some(path) = plan_path(cfg) else {
+        return false;
+    };
+    let plan = load_plan(cfg);
+    let steps = plan.as_arr().unwrap_or(&[]);
+    if steps.is_empty() {
+        return false;
+    }
+    if steps.iter().all(|s| s.get_str("status") == Some("completed")) {
+        let _ = fs::remove_file(&path);
+        return true;
+    }
+    false
+}
+
 /// One compact line for the system prompt: the full plan lives on disk and in
 /// the UI; the model only ever sees statuses plus short goals, so a long plan
 /// costs ~1 token per step instead of re-injecting the whole todo list.

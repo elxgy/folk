@@ -191,35 +191,43 @@ impl FolkApp {
     ) {
         Self::s_divider(ui);
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+        let (row, _) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::hover());
+        let lbl_w = Self::text_w(ui, label, fm(T_MICRO));
+        let pill_w = (28.0 + lbl_w + 14.0).min((row.width() - 20.0).max(80.0));
+        let pill = egui::Rect::from_min_size(
+            egui::pos2(row.min.x - 6.0, row.center().y - 14.0),
+            Vec2::new(pill_w, 28.0),
+        );
+        let resp = ui
+            .interact(pill, ui.make_persistent_id(("s-adv-fold", salt)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let active = resp.hovered() || resp.has_focus();
         if active {
             ui.painter().rect_filled(
-                egui::Rect::from_min_max(r.min, egui::pos2(r.max.x - 20.0, r.max.y)),
-                CornerRadius::same(theme().r_chip),
-                theme().hover_side,
+                pill,
+                CornerRadius::same(theme().r_ctrl),
+                theme().hover_tint,
             );
         }
         let col = if active || *open { theme().ink } else { theme().muted };
         stroke_icon(
             ui.painter(),
-            egui::pos2(r.min.x + 8.0, r.center().y),
+            egui::pos2(pill.min.x + 12.0, pill.center().y),
             15.0,
             if *open { Ico::ChevDown } else { Ico::ChevRight },
             col,
         );
         ui.painter().text(
-            egui::pos2(r.min.x + 22.0, r.center().y),
+            egui::pos2(pill.min.x + 26.0, pill.center().y),
             Align2::LEFT_CENTER,
             label,
             fm(T_MICRO),
             col,
         );
         if resp.has_focus() {
-            focus_ring(ui, r, theme().r_chip);
+            focus_ring(ui, pill, theme().r_ctrl);
         }
-        let _ = salt;
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if resp.clicked() {
             *open = !*open;
         }
         if *open {

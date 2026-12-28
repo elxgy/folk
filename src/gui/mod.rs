@@ -730,6 +730,7 @@ pub(crate) struct FolkApp {
     pub(crate) active_theme: Theme,
     pub(crate) sidebar_w: f32,
     pub(crate) tasks_collapsed: bool,
+    pub(crate) plan_completed_at: HashMap<PathBuf, Instant>,
     pub(crate) right_panel_left: f32,
     pub(crate) open_file: Option<FileView>,
     pub(crate) files_filter: String,
@@ -1077,6 +1078,7 @@ impl FolkApp {
             active_theme,
             sidebar_w,
             tasks_collapsed: false,
+            plan_completed_at: HashMap::new(),
             right_panel_left: f32::INFINITY,
             open_file: None,
             files_filter: String::new(),
@@ -6287,5 +6289,119 @@ mod tests {
             sections[1],
             ("reviewer".into(), "subagent failed: timeout".into(), true)
         );
+    }
+
+    #[test]
+    fn confirm_command_banner_stays_compact_and_shift_enter_adds_newline() {
+        let mut cfg = Config::default();
+        cfg.workdir = std::env::temp_dir().join(format!("folk-banner-se-{}", std::process::id()));
+        let _ = fs::create_dir_all(&cfg.workdir);
+        let mut app = FolkApp::new(cfg);
+        app.sidebar_open = false;
+        app.right_panel_open = false;
+        app.lines = vec!["You: push repo".into(), "--- final ---\nReady.".into()];
+        app.demo_bash_confirm = Some(agent::DestructiveCommand {
+            command: "git push -u origin main".into(),
+            reason: "remote git push".into(),
+        });
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut confirm_y: Option<f32> = None;
+        let mut run_btn_y: Option<f32> = None;
+        for _ in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            confirm_y = None;
+            run_btn_y = None;
+            for s in &out.shapes {
+                if let egui::Shape::Text(ref t) = s.shape {
+                    let txt = t.galley.text();
+                    if txt == "Confirm command" {
+                        confirm_y = Some(s.shape.visual_bounding_rect().min.y);
+                    } else if txt == "Run command" {
+                        run_btn_y = Some(s.shape.visual_bounding_rect().max.y);
+                    }
+                }
+            }
+            out.textures_delta.clear();
+        }
+        let cy = confirm_y.expect("Confirm command heading must be visible");
+        let by = run_btn_y.expect("Run command button must be visible");
+        assert!(
+            cy >= 0.0 && by <= screen.max.y && (by - cy) < 220.0,
+            "Confirm command card blew up vertically: head_y={cy}, btn_y={by}"
+        );
+
+        // Shift+Enter in focused composer inserts a newline without submitting.
+        app.demo_bash_confirm = None;
+        app.input = "line one".into();
+        app.want_focus = true;
+        for _ in 0..2 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.dock(ui);
+                app.transcript(ui);
+            });
+            out.textures_delta.clear();
+        }
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.dock(ui);
+            app.transcript(ui);
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.input.contains('\n'),
+            "Shift+Enter should insert newline in composer, got {:?}",
+            app.input
+        );
+        let _ = fs::remove_dir_all(&app.cfg.workdir);
+    }
+
+    #[test]
+    fn completed_plan_clears_automatically_on_new_turn() {
+        let sd = std::env::temp_dir().join(format!("folk-plan-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sd);
+        fs::create_dir_all(&sd).unwrap();
+        let mut cfg = Config::default();
+        cfg.session_dir = Some(sd.clone());
+        let done_steps = Value::arr(vec![
+            Value::obj(vec![
+                ("id".into(), Value::str("1")),
+                ("goal".into(), Value::str("Finish audit")),
+                ("status".into(), Value::str("completed")),
+            ]),
+        ]);
+        agent::save_plan(&cfg, &done_steps).unwrap();
+        assert!(sd.join("plan.json").is_file());
+        assert!(agent::clear_completed_plan(&cfg));
+        assert!(!sd.join("plan.json").exists());
+
+        // Incomplete plans must NOT be cleared.
+        let active_steps = Value::arr(vec![
+            Value::obj(vec![
+                ("id".into(), Value::str("1")),
+                ("goal".into(), Value::str("Still running")),
+                ("status".into(), Value::str("in_progress")),
+            ]),
+        ]);
+        agent::save_plan(&cfg, &active_steps).unwrap();
+        assert!(!agent::clear_completed_plan(&cfg));
+        assert!(sd.join("plan.json").is_file());
+        let _ = fs::remove_dir_all(&sd);
     }
 }

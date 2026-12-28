@@ -41,7 +41,9 @@ pub use oracle::{
     parse_oracle_plan_steps, probe_opencode, run_oracle, split_oracle_model_variant,
     OpenCodeAgentInfo, OpenCodeCatalog, OpenCodeModelInfo, OracleConfig, OracleRequest,
 };
-pub use plan::{load_plan, load_roles, plan_path, plan_summary_line, save_plan};
+pub use plan::{
+    clear_completed_plan, load_plan, load_roles, plan_path, plan_summary_line, save_plan,
+};
 pub use prompt::{
     estimate_tokens, estimate_wire_tokens, initial_messages, load_or_init_messages,
     load_or_init_messages_for_config, load_or_init_messages_with_attachments,
@@ -758,6 +760,9 @@ pub fn run_agent_with_hooks(
     let client = parse_base_url(&cfg.base_url)
         .map_err(|e| format!("bad --base-url: {}", e))?
         .with_api_key(api_key);
+    if cfg.depth == 0 {
+        clear_completed_plan(cfg);
+    }
     let max_turns = cfg.max_turns.max(1);
     let window = resolve_window_inner(&client, cfg).max(4096);
     let safe_max_tokens = cfg.max_tokens.clamp(256, (window / 2).max(1024));
