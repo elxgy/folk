@@ -84,7 +84,7 @@ fn parse_gui_args(persist: bool) -> Config {
         std::process::exit(0);
     }
 
-    // Precedence: defaults → settings.json → FOLK_* / MINAG_* env vars → CLI flags.
+    // Precedence: defaults → settings.json → FOLK_* env vars → CLI flags.
     let settings = load_settings();
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cfg = resolve_gui_config(&args, &settings, &cwd, |k| env::var(k).ok());

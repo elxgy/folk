@@ -533,13 +533,7 @@ pub fn widgets_path() -> PathBuf {
 
 pub fn load_custom_widgets() -> Vec<Value> {
     let primary = widgets_path();
-    let raw = fs::read_to_string(&primary).ok().or_else(|| {
-        if primary.exists() {
-            return None;
-        }
-        crate::agent::legacy_minag_dir()
-            .and_then(|d| fs::read_to_string(d.join("widgets.json")).ok())
-    });
+    let raw = fs::read_to_string(&primary).ok();
     raw.and_then(|r| crate::json::parse(&r).ok())
         .and_then(|v| v.get("custom").cloned())
         .and_then(|c| c.as_arr().map(|a| a.to_vec()))

@@ -393,7 +393,7 @@ pub(crate) fn load_png_texture(
 }
 
 /// Pure settings/env/CLI precedence resolver:
-/// `defaults → settings.json → FOLK_* / MINAG_* env vars → CLI flags`.
+/// `defaults → settings.json → FOLK_* env vars → CLI flags`.
 pub(crate) fn resolve_gui_config(
     args: &[String],
     settings: &GuiSettings,
@@ -401,7 +401,7 @@ pub(crate) fn resolve_gui_config(
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Config {
     let env_fm = |suffix: &str| -> Option<String> {
-        env_get(&format!("FOLK_{suffix}")).or_else(|| env_get(&format!("MINAG_{suffix}")))
+        env_get(&format!("FOLK_{suffix}"))
     };
     let default_workdir = if !settings.workdir.trim().is_empty()
         && PathBuf::from(settings.workdir.trim()).is_dir()
@@ -439,7 +439,7 @@ pub(crate) fn resolve_gui_config(
         },
         ..Config::default()
     };
-    // Layer 3: FOLK_* (fallback MINAG_*) env overrides
+    // Layer 3: FOLK_* env overrides
     if let Some(v) = env_fm("LOOP_MODE") {
         if let Some(m) = agent::LoopMode::parse_opt(&v) {
             cfg.loop_cfg.mode = m;
@@ -839,9 +839,7 @@ impl FolkApp {
         }
         ensure_project(&mut projects, &default_project);
         let demo_env = |suffix: &str| -> Option<String> {
-            env::var(format!("FOLK_UI_DEMO_{suffix}"))
-                .ok()
-                .or_else(|| env::var(format!("MINAG_UI_DEMO_{suffix}")).ok())
+            env::var(format!("FOLK_UI_DEMO_{suffix}")).ok()
         };
         let ui_scale = gui_settings.ui_scale.clamp(0.85, 1.5);
         let chat_max_w = gui_settings.chat_max_w.clamp(680.0, 1200.0);
@@ -5276,7 +5274,7 @@ mod tests {
         let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
+        cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
         let app = FolkApp::new(cfg);
         assert!(!app.server_ok);
         assert_eq!(app.server_model, "Qwen4-35B-A3B");
@@ -5299,7 +5297,7 @@ mod tests {
         let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
+        cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
         let mut app = FolkApp::new(cfg);
         let now = Instant::now();
         app.apply_probe(ProbeDone {
@@ -5340,7 +5338,7 @@ mod tests {
     fn workspace_panel_responsive_geometry() {
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
+        cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
         let mut app = FolkApp::new(cfg);
         app.sidebar_open = true;
         app.sidebar_w = 320.0;
@@ -5361,7 +5359,7 @@ mod tests {
 
     #[test]
     fn project_path_validation_states() {
-        let base = std::env::temp_dir().join(format!("minag-path-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("folk-path-test-{}", std::process::id()));
         let a = base.join("proj-a");
         let b = base.join("proj-b");
         let sub = a.join("sub");
@@ -5406,7 +5404,7 @@ mod tests {
 
     #[test]
     fn project_suggestions_prefix_and_parent() {
-        let base = std::env::temp_dir().join(format!("minag-sug-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("folk-sug-test-{}", std::process::id()));
         let alpha = base.join("alpha");
         let beta = base.join("beta");
         let hidden = base.join(".hidden");
@@ -5433,7 +5431,7 @@ mod tests {
     }
 
     #[test]
-    fn minag_env_overrides_settings_and_cli_overrides_env() {
+    fn folk_env_overrides_settings_and_cli_overrides_env() {
         let s = GuiSettings {
             base_url: "http://settings:8082/v1".into(),
             model: "settings-model".into(),
@@ -5470,11 +5468,8 @@ mod tests {
         };
         let env_map = |k: &str| match k {
             "FOLK_BASE_URL" => Some("http://folk-env:8084/v1".to_string()),
-            "MINAG_BASE_URL" => Some("http://env:8083/v1".to_string()),
-            "MINAG_MODEL" => Some("env-model".to_string()),
-            "MINAG_API_KEY" => Some("sk-env".to_string()),
-            "MINAG_COMPACT" => Some("off".to_string()),
-            "MINAG_MAX_TOKENS" => Some("12000".to_string()),
+            "FOLK_API_KEY" => Some("sk-env".to_string()),
+            "FOLK_COMPACT" => Some("off".to_string()),
             _ => None,
         };
         let args = vec![
@@ -5496,9 +5491,9 @@ mod tests {
         let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
+        cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
         let mut app = FolkApp::new(cfg);
-        let sd = std::env::temp_dir().join("minag-fake-run-session");
+        let sd = std::env::temp_dir().join("folk-fake-run-session");
         let (_tx, rx) = std::sync::mpsc::channel();
         let (stx, _srx) = std::sync::mpsc::channel();
         app.runs.insert(
@@ -5574,7 +5569,7 @@ mod tests {
         let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Config::default();
         cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = std::env::temp_dir().join("minag-gui-test-workdir");
+        cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
         let mut app = FolkApp::new(cfg);
         assert!(app.run_slash_command("/help"));
         assert!(app.lines.last().unwrap().contains("/compact"));

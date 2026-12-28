@@ -53,7 +53,7 @@ pub use prompt::{
 };
 pub use repomap::build_repo_map;
 pub use session::{
-    append_run_metric, append_run_metric_to, env_var, folk_home_dir, legacy_minag_dir,
+    append_run_metric, append_run_metric_to, env_var, folk_home_dir,
     new_session_dir, resolve_window, RunMetric,
 };
 pub use tools::{
@@ -156,7 +156,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Defaults + `FOLK_*` environment overrides (falling back to `MINAG_*`).
+    /// Defaults + `FOLK_*` environment overrides.
     pub fn from_env() -> Self {
         let mut c = Config::default();
         if let Some(v) = env_var("BASE_URL") {
@@ -2301,7 +2301,7 @@ mod tests {
             }
         });
         let session = std::env::temp_dir().join(format!(
-            "minag-e2e-harness-{}-{}",
+            "folk-e2e-harness-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2483,7 +2483,7 @@ mod tests {
                 write_sse(&mut s, &evs);
             }
         });
-        let session = std::env::temp_dir().join(format!("minag-kv-plan-{}", std::process::id()));
+        let session = std::env::temp_dir().join(format!("folk-kv-plan-{}", std::process::id()));
         let cfg = Config {
             base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
             workdir: std::env::temp_dir(),

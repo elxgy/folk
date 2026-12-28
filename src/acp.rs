@@ -315,12 +315,6 @@ fn load_persisted_session(session_id: &str) -> Option<PathBuf> {
     if dir.join("transcript.json").is_file() {
         return Some(dir);
     }
-    if let Some(legacy) = crate::agent::legacy_minag_dir() {
-        let ldir = legacy.join("sessions").join(session_id);
-        if ldir.join("transcript.json").is_file() {
-            return Some(ldir);
-        }
-    }
     None
 }
 

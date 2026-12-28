@@ -4,7 +4,6 @@
 
 # Local state / machine-specific
 /.folk/
-/.minag/
 /*.log
 
 # Packaging outputs

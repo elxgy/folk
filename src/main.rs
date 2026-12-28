@@ -36,7 +36,7 @@ Options:
   -h, --help             This help
 
 Env: FOLK_API_KEY sends Authorization: Bearer <key> on local/gateway servers.
-     FOLK_HOME sets the state directory (default ~/.folk; legacy MINAG_* env vars still accepted).
+     FOLK_HOME sets the state directory (default ~/.folk).
 
 Subcommands:
   folk snapshot checkpoint [--label TEXT] [--session DIR] [--workdir DIR]

@@ -43,7 +43,7 @@ fn pid_alive(pid: u32) -> bool {
         .first()
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
-        .map(|n| n.contains("folk") || n.contains("minag"))
+        .map(|n| n.contains("folk"))
         .unwrap_or(false);
     exe_ok && parts.iter().any(|a| *a == "--daemon-child")
 }

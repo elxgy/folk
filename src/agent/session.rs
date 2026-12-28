@@ -8,24 +8,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Read `FOLK_<suffix>` first, falling back to `MINAG_<suffix>` for legacy callers.
+/// Read the `FOLK_<suffix>` environment variable.
 pub fn env_var(suffix: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(format!("FOLK_{suffix}")) {
-        return Some(v);
-    }
-    std::env::var(format!("MINAG_{suffix}")).ok()
+    std::env::var(format!("FOLK_{suffix}")).ok()
 }
 
-/// Primary state directory: `FOLK_HOME`, else `MINAG_HOME`, else `~/.folk`.
+/// State directory: `FOLK_HOME`, else `~/.folk`.
 /// Under `#[cfg(test)]`, defaults to a PID-scoped temp dir so tests never touch `$HOME`.
 pub fn folk_home_dir() -> PathBuf {
     if let Ok(v) = std::env::var("FOLK_HOME") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(v) = std::env::var("MINAG_HOME") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -39,27 +30,6 @@ pub fn folk_home_dir() -> PathBuf {
     {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         PathBuf::from(home).join(".folk")
-    }
-}
-
-/// Read-only legacy `~/.minag` fallback, disabled whenever `FOLK_HOME` or `MINAG_HOME`
-/// is explicitly set so tests and isolated runs never leak into the user's real state.
-pub fn legacy_minag_dir() -> Option<PathBuf> {
-    let has_explicit = ["FOLK_HOME", "MINAG_HOME"].iter().any(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    });
-    if has_explicit {
-        return None;
-    }
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".minag");
-    if p.is_dir() && p != folk_home_dir() {
-        Some(p)
-    } else {
-        None
     }
 }
 

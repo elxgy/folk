@@ -182,16 +182,7 @@ pub(crate) fn load_settings() -> GuiSettings {
         stashed_prompts: Vec::new(),
     };
     let primary_path = settings_file();
-    let raw_opt = fs::read_to_string(&primary_path).ok().or_else(|| {
-        #[cfg(not(test))]
-        {
-            if !primary_path.exists() {
-                return agent::legacy_minag_dir()
-                    .and_then(|d| fs::read_to_string(d.join("settings.json")).ok());
-            }
-        }
-        None
-    });
+    let raw_opt = fs::read_to_string(&primary_path).ok();
     if let Some(raw) = raw_opt {
         if let Ok(Value::Obj(fields)) = json::parse(&raw) {
             for (k, v) in fields {
@@ -541,7 +532,7 @@ pub(crate) fn save_settings(s: &GuiSettings) -> Result<(), String> {
     let preserve_from = if path.exists() {
         Some(path.clone())
     } else {
-        agent::legacy_minag_dir().map(|d| d.join("settings.json"))
+        None
     };
     if let Some(src) = preserve_from {
         if let Ok(raw) = fs::read_to_string(src) {
@@ -1188,23 +1179,6 @@ pub(crate) fn load_sessions(active: Option<&Path>) -> Vec<(PathBuf, String, Stri
             }
         }
     }
-    #[cfg(not(test))]
-    if let Some(legacy) = agent::legacy_minag_dir() {
-        if let Ok(rd) = fs::read_dir(legacy.join("sessions")) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    let is_new = p
-                        .file_name()
-                        .map(|n| seen_names.insert(n.to_os_string()))
-                        .unwrap_or(false);
-                    if is_new {
-                        entries.push((p.clone(), session_activity(&p)));
-                    }
-                }
-            }
-        }
-    }
     entries.retain(|(p, _)| p.join("transcript.json").exists() || Some(p.as_path()) == active);
     entries.sort_by(|a, b| b.1.cmp(&a.1));
     entries
@@ -1291,7 +1265,7 @@ mod tests {
     #[test]
     fn session_lines_replays_tools_compaction_and_turn_summaries() {
         let dir = std::env::temp_dir().join(format!(
-            "minag-session-lines-{}-{}",
+            "folk-session-lines-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1339,7 +1313,7 @@ mod tests {
     #[test]
     fn rewind_transcript_removes_last_answer_only() {
         let dir = std::env::temp_dir().join(format!(
-            "minag-rewind-{}-{}",
+            "folk-rewind-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1473,7 +1447,7 @@ mod tests {
     #[test]
     fn ensure_project_dedupes_symlinks_and_branch_session_forks_cleanly() {
         let base = std::env::temp_dir().join(format!(
-            "minag-sym-branch-{}-{}",
+            "folk-sym-branch-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

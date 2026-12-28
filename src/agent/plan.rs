@@ -72,13 +72,7 @@ pub fn plan_summary_line(cfg: &Config) -> String {
 /// Subagent roles, structure-only, configurable via `~/.folk/agents.json`.
 pub fn load_roles() -> Vec<(String, String)> {
     let path = crate::agent::folk_home_dir().join("agents.json");
-    let raw = fs::read_to_string(&path).ok().or_else(|| {
-        if path.exists() {
-            return None;
-        }
-        crate::agent::legacy_minag_dir()
-            .and_then(|d| fs::read_to_string(d.join("agents.json")).ok())
-    });
+    let raw = fs::read_to_string(&path).ok();
     if let Some(t) = raw {
         if let Ok(v) = crate::json::parse(&t) {
             if let Some(arr) = v.get("roles").and_then(|r| r.as_arr()) {

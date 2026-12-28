@@ -895,16 +895,7 @@ pub(crate) fn all_themes() -> Vec<ThemeInfo> {
     let mut list = built_in_themes();
     let builtins_ref = list.clone();
     let primary_dir = themes_dir();
-    #[cfg_attr(test, allow(unused_mut))]
-    let mut custom = load_custom_themes_from_dir(&primary_dir, &builtins_ref);
-    #[cfg(not(test))]
-    if let Some(legacy) = folk::agent::legacy_minag_dir() {
-        for c in load_custom_themes_from_dir(&legacy.join("themes"), &builtins_ref) {
-            if !custom.iter().any(|x| x.id == c.id) {
-                custom.push(c);
-            }
-        }
-    }
+    let custom = load_custom_themes_from_dir(&primary_dir, &builtins_ref);
     for c in custom {
         if let Some(existing) = list.iter_mut().find(|x| x.id == c.id) {
             *existing = c;
