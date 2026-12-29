@@ -33,6 +33,9 @@ Custom themes: drop JSON into `~/.folk/themes/*.json` (std-only loader via
 `subtitle`, `base` (default `storm-slate`), `appearance`, `colors`, or separate
 `dark` / `light` override objects with `#RRGGBB` / `#RRGGBBAA` hex values, plus
 per-theme radii (`r_chip`, `r_ctrl`, `r_card`, `r_modal`).
+The built-ins share a radius scale based on T3’s compact controls. Chips and
+small icons use 4 points, tabs and controls use 6, cards and menus use 8, and
+large surfaces such as dialogs and the composer use 12.
 
 ## Silver Stamp icon
 
