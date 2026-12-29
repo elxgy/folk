@@ -159,7 +159,6 @@ impl FolkApp {
             self.settings.project_verify_field.clear();
             self.settings.project_custom_verify = false;
         }
-        self.settings.reset_scroll = true;
     }
 
     pub(crate) fn open_project_settings(&mut self, project_path: &str) {
@@ -190,12 +189,8 @@ impl FolkApp {
         self.settings.search_api_key_field = self.cfg.search_api_key.clone();
         self.settings.workdir_field = self.default_project.clone();
         self.settings.search.clear();
-        self.settings.jump = None;
-        self.settings.jump_need_scroll = false;
         self.settings.oracle_revealed = false;
-        self.settings.reset_scroll = true;
         self.oracle.picker_open = false;
-        self.oracle.picker_anchor = None;
         self.oracle.filter.clear();
         self.settings.open = true;
         if self.cfg.oracle.mode != "off" && !self.oracle.probed_once && !self.oracle.probe_pending {
@@ -209,7 +204,6 @@ impl FolkApp {
         self.add_project.open = true;
         self.add_project.field.clear();
         self.add_project.error.clear();
-        self.add_project.focus = true;
         self.add_project.sel = None;
         self.add_project.tried_submit = false;
         self.add_project.suggest_key.clear();
@@ -373,8 +367,6 @@ impl FolkApp {
         self.add_project.error.clear();
         self.add_project.tried_submit = false;
         self.add_project.sel = None;
-        self.add_project.focus = true;
-        self.add_project.cursor_end = true;
         self.add_project.suggest_key.clear();
     }
 
@@ -510,25 +502,21 @@ impl FolkApp {
             ProjectPathState::Empty => {
                 self.add_project.tried_submit = true;
                 self.add_project.error = "Enter a folder path to add.".to_string();
-                self.add_project.focus = true;
                 return;
             }
             ProjectPathState::NotFound { raw } => {
                 self.add_project.tried_submit = true;
                 self.add_project.error = format!("Folder not found: {raw}");
-                self.add_project.focus = true;
                 return;
             }
             ProjectPathState::File { raw } => {
                 self.add_project.tried_submit = true;
                 self.add_project.error = format!("That's a file, not a folder: {raw}");
-                self.add_project.focus = true;
                 return;
             }
             ProjectPathState::Error { msg } => {
                 self.add_project.tried_submit = true;
                 self.add_project.error = msg;
-                self.add_project.focus = true;
                 return;
             }
         };

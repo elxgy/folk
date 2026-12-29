@@ -1,131 +1,8 @@
-// Unified calm syntax-highlighted code blocks and cached language tokenizer.
-use super::markdown::hash_str;
-use crate::gui::theme::*;
-use crate::gui::ui_kit;
-use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{self, Align, CornerRadius, Frame, Margin, RichText, Vec2};
+// Cached syntax tokenizer and GPUI StyledText code highlighting.
+use crate::gui::theme::{SynTok, Theme};
+use gpui::{HighlightStyle, StyledText};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
-// Selectable syntax-highlighted code fence rendered as a single calm rounded card
-// with a borderless integrated top strip (language label + hover-bright ghost Copy button).
-pub(crate) fn render_code_fence(ui: &mut egui::Ui, col_w: f32, body: &str, lang: &str) {
-    render_code_fence_indexed(ui, col_w, body, lang, 0);
-}
-
-pub(crate) fn render_code_fence_indexed(
-    ui: &mut egui::Ui,
-    col_w: f32,
-    body: &str,
-    lang: &str,
-    fence_idx: usize,
-) {
-    ui.add_space(8.0);
-    let content_w = (col_w - 2.0).max(80.0);
-    let inner_w = (content_w - 28.0).max(20.0);
-    let t = theme();
-    let salt = hash_str(lang, body).wrapping_add(fence_idx as u64 * 0x9e37_79b9);
-    let copied_id = ui.make_persistent_id(("code-fence-copied", salt));
-    let now = Instant::now();
-    let copied_at = ui.data(|d| d.get_temp::<Instant>(copied_id));
-    let showing_copied = copied_at
-        .map(|ts| now.saturating_duration_since(ts) < Duration::from_millis(1500))
-        .unwrap_or(false);
-    if let Some(ts) = copied_at {
-        if showing_copied {
-            let rem = Duration::from_millis(1500).saturating_sub(now.saturating_duration_since(ts));
-            ui.ctx()
-                .request_repaint_after(rem + Duration::from_millis(30));
-        }
-    }
-    let prev_rect_id = ui.make_persistent_id(("code-fence-rect", salt));
-    let prev_rect: Option<egui::Rect> = ui.data(|d| d.get_temp(prev_rect_id));
-    let block_hovered = prev_rect
-        .and_then(|r| ui.ctx().pointer_hover_pos().map(|p| r.contains(p)))
-        .unwrap_or(false);
-    let copy_btn_id = ui.make_persistent_id(("uk-copy", ("code-copy", salt)));
-    let copy_focused = ui.memory(|m| m.has_focus(copy_btn_id));
-    let copy_alpha = if block_hovered || copy_focused || showing_copied {
-        1.0
-    } else {
-        0.72
-    };
-    let card_resp = Frame::new()
-        .fill(t.code_bg)
-        .corner_radius(CornerRadius::same(t.r_ctrl))
-        .inner_margin(Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_max_width(col_w);
-            ui.set_width(content_w);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.add_space(4.0);
-            // Borderless integrated 26px top strip
-            ui.allocate_ui_with_layout(
-                Vec2::new(content_w, 26.0),
-                egui::Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    ui.add_space(14.0);
-                    let label = if lang.is_empty() { "text" } else { lang };
-                    ui.label(
-                        RichText::new(label)
-                            .font(f(T_CAPTION))
-                            .color(t.muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        ui.multiply_opacity(copy_alpha);
-                        if ui_kit::copy_button(ui, ("code-copy", salt), showing_copied) {
-                            ui.ctx().copy_text(body.to_string());
-                            ui.data_mut(|d| d.insert_temp(copied_id, Instant::now()));
-                            ui.ctx()
-                                .request_repaint_after(Duration::from_millis(1550));
-                        }
-                    });
-                },
-            );
-            ui.add_space(4.0);
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = inner_w;
-            let row_h = ui.ctx().fonts_mut(|fv| fv.row_height(&mono(T_MONO)));
-            let line_h = Some(row_h * 1.12);
-            let lines: Vec<&str> = body.lines().collect();
-            for (li, l) in lines.iter().enumerate() {
-                if li > 0 {
-                    job.append(
-                        "\n",
-                        0.0,
-                        TextFormat {
-                            font_id: mono(T_MONO),
-                            color: t.soft,
-                            line_height: line_h,
-                            ..Default::default()
-                        },
-                    );
-                }
-                for (seg, tok) in hl_segments(l, lang) {
-                    job.append(
-                        &seg,
-                        0.0,
-                        TextFormat {
-                            font_id: mono(T_MONO),
-                            color: tok.color(t),
-                            line_height: line_h,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                ui.add(egui::Label::new(job).selectable(true).wrap());
-                ui.add_space(14.0);
-            });
-            ui.add_space(12.0);
-        });
-    ui.data_mut(|d| d.insert_temp(prev_rect_id, card_resp.response.rect));
-    ui.add_space(8.0);
-}
+use std::ops::Range;
 
 thread_local! {
     static HL_CACHE: std::cell::RefCell<HashMap<String, Vec<(String, SynTok)>>> =
@@ -146,6 +23,61 @@ pub(crate) fn hl_segments(line: &str, lang: &str) -> Vec<(String, SynTok)> {
         m.insert(key, out.clone());
     });
     out
+}
+
+pub(crate) fn styled_code_line(line: &str, lang: &str, t: Theme) -> StyledText {
+    styled_segments(&hl_segments(line, lang), t)
+}
+
+pub(crate) fn styled_segments(segs: &[(String, SynTok)], t: Theme) -> StyledText {
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for (seg, tok) in segs {
+        let start = text.len();
+        text.push_str(seg);
+        let end = text.len();
+        if end > start && *tok != SynTok::Plain {
+            highlights.push((
+                start..end,
+                HighlightStyle {
+                    color: Some(tok.color(t)),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    if text.is_empty() {
+        return StyledText::new(" ");
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
+
+pub(crate) fn styled_code_block(body: &str, lang: &str, t: Theme) -> StyledText {
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for (li, line) in body.lines().enumerate() {
+        if li > 0 {
+            text.push('\n');
+        }
+        for (seg, tok) in hl_segments(line, lang) {
+            let start = text.len();
+            text.push_str(&seg);
+            let end = text.len();
+            if end > start && tok != SynTok::Plain {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(tok.color(t)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+    }
+    if text.is_empty() {
+        return StyledText::new(" ");
+    }
+    StyledText::new(text).with_highlights(highlights)
 }
 
 pub(crate) fn hl_segments_raw(line: &str, lang: &str) -> Vec<(String, SynTok)> {

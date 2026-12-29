@@ -1,25 +1,21 @@
-// Visual tokens, live multi-theme engine, type ramp, and re-exports.
-pub(crate) mod fonts;
+// Visual tokens, live multi-theme engine, GPUI Hsla helpers, and type ramp.
+#![allow(dead_code)]
+pub(crate) mod fmt;
 pub(crate) mod icons;
 pub(crate) mod loader;
 pub(crate) mod palettes;
 
-pub(crate) use fonts::*;
+pub(crate) use fmt::*;
 pub(crate) use icons::*;
 pub(crate) use loader::*;
 pub(crate) use palettes::*;
-// Re-export UI paint/state primitives moved to `ui_kit` so `use super::theme::*` keeps working cleanly.
-pub(crate) use super::ui_kit::{
-    focus_ring, focus_ring_color, modal_shadow, paint_checkbox, paint_context_ring,
-    paint_monogram_tile, paint_radio, popup_shadow, reset_text_edit_state,
-    set_text_edit_cursor_end, sync_area_size_discard, text_input_frame, toast_shadow,
-};
 
-use eframe::egui::Color32;
-pub(crate) use eframe::egui::FontId;
+use gpui::{Hsla, Rgba};
 use std::cell::Cell;
 
 pub(crate) const DEFAULT_THEME_ID: &str = "storm-slate";
+pub(crate) const UI_FONT: &str = "Noto Sans";
+pub(crate) const MONO_FONT: &str = "Noto Sans Mono";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Appearance {
@@ -54,91 +50,116 @@ impl Appearance {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Theme {
     // Surfaces
-    pub(crate) bg: Color32,
-    pub(crate) side: Color32,
-    pub(crate) raised: Color32,
-    pub(crate) message: Color32,
-    pub(crate) surface_ctrl: Color32,
-    pub(crate) code_bg: Color32,
-    pub(crate) code_header: Color32,
-    pub(crate) code_border: Color32,
-    pub(crate) err_bg: Color32,
-    pub(crate) err_border: Color32,
+    pub(crate) bg: Hsla,
+    pub(crate) side: Hsla,
+    pub(crate) raised: Hsla,
+    pub(crate) message: Hsla,
+    pub(crate) surface_ctrl: Hsla,
+    pub(crate) code_bg: Hsla,
+    pub(crate) code_header: Hsla,
+    pub(crate) code_border: Hsla,
+    pub(crate) err_bg: Hsla,
+    pub(crate) err_border: Hsla,
     // Ink
-    pub(crate) ink: Color32,
-    pub(crate) soft: Color32,
-    pub(crate) muted: Color32,
-    pub(crate) faint: Color32,
+    pub(crate) ink: Hsla,
+    pub(crate) soft: Hsla,
+    pub(crate) muted: Hsla,
+    pub(crate) faint: Hsla,
     // Hairlines & interaction
-    pub(crate) hair: Color32,
-    pub(crate) input_border: Color32,
-    pub(crate) hover_side: Color32,
-    pub(crate) press_side: Color32,
-    pub(crate) sel_side: Color32,
-    pub(crate) hover_strong: Color32,
-    pub(crate) hover_bg: Color32,
-    pub(crate) select: Color32,
-    pub(crate) guide_line: Color32,
-    pub(crate) draft_tint: Color32,
-    pub(crate) hover_tint: Color32,
-    pub(crate) chip_subtle: Color32,
+    pub(crate) hair: Hsla,
+    pub(crate) input_border: Hsla,
+    pub(crate) hover_side: Hsla,
+    pub(crate) press_side: Hsla,
+    pub(crate) sel_side: Hsla,
+    pub(crate) hover_strong: Hsla,
+    pub(crate) hover_bg: Hsla,
+    pub(crate) select: Hsla,
+    pub(crate) guide_line: Hsla,
+    pub(crate) draft_tint: Hsla,
+    pub(crate) hover_tint: Hsla,
+    pub(crate) chip_subtle: Hsla,
     // Brand & accents
-    pub(crate) link: Color32,
-    pub(crate) send_hover: Color32,
-    pub(crate) primary_fg: Color32,
-    pub(crate) link_prose: Color32,
-    pub(crate) badge_accent: Color32,
+    pub(crate) link: Hsla,
+    pub(crate) send_hover: Hsla,
+    pub(crate) primary_fg: Hsla,
+    pub(crate) link_prose: Hsla,
+    pub(crate) badge_accent: Hsla,
     // Semantics
-    pub(crate) ok: Color32,
-    pub(crate) warn: Color32,
-    pub(crate) red: Color32,
-    pub(crate) destructive: Color32,
-    pub(crate) destructive_hover: Color32,
-    pub(crate) destructive_fg: Color32,
-    pub(crate) diff_mod: Color32,
+    pub(crate) ok: Hsla,
+    pub(crate) warn: Hsla,
+    pub(crate) red: Hsla,
+    pub(crate) destructive: Hsla,
+    pub(crate) destructive_hover: Hsla,
+    pub(crate) destructive_fg: Hsla,
+    pub(crate) diff_mod: Hsla,
     // Diff & find tints
-    pub(crate) diff_add_bg: Color32,
-    pub(crate) diff_add_gutter: Color32,
-    pub(crate) diff_del_bg: Color32,
-    pub(crate) diff_del_gutter: Color32,
-    pub(crate) diff_hunk_bg: Color32,
-    pub(crate) find_bg: Color32,
-    pub(crate) find_active: Color32,
-    pub(crate) find_row_bg: Color32,
-    pub(crate) sel_line_bg: Color32,
+    pub(crate) diff_add_bg: Hsla,
+    pub(crate) diff_add_gutter: Hsla,
+    pub(crate) diff_del_bg: Hsla,
+    pub(crate) diff_del_gutter: Hsla,
+    pub(crate) diff_hunk_bg: Hsla,
+    pub(crate) find_bg: Hsla,
+    pub(crate) find_active: Hsla,
+    pub(crate) find_row_bg: Hsla,
+    pub(crate) sel_line_bg: Hsla,
     // Chrome & overlays
-    pub(crate) top_sheen: Color32,
-    pub(crate) track: Color32,
-    pub(crate) tick: Color32,
-    pub(crate) scrim: Color32,
-    pub(crate) shadow: Color32,
+    pub(crate) top_sheen: Hsla,
+    pub(crate) track: Hsla,
+    pub(crate) tick: Hsla,
+    pub(crate) scrim: Hsla,
+    pub(crate) shadow: Hsla,
     // Syntax tokens
-    pub(crate) syn_k: Color32,
-    pub(crate) syn_s: Color32,
-    pub(crate) syn_n: Color32,
-    pub(crate) syn_f: Color32,
+    pub(crate) syn_k: Hsla,
+    pub(crate) syn_s: Hsla,
+    pub(crate) syn_n: Hsla,
+    pub(crate) syn_f: Hsla,
     // Silver Stamp vector mark
-    pub(crate) mark_bg: Color32,
-    pub(crate) mark_border: Color32,
-    pub(crate) mark_fg: Color32,
-    pub(crate) mark_accent: Color32,
+    pub(crate) mark_bg: Hsla,
+    pub(crate) mark_border: Hsla,
+    pub(crate) mark_fg: Hsla,
+    pub(crate) mark_accent: Hsla,
     // Mode & radii
     pub(crate) is_light: bool,
-    pub(crate) r_chip: u8,
-    pub(crate) r_ctrl: u8,
-    pub(crate) r_card: u8,
-    pub(crate) r_modal: u8,
+    pub(crate) r_chip: f32,
+    pub(crate) r_ctrl: f32,
+    pub(crate) r_card: f32,
+    pub(crate) r_modal: f32,
 }
 
 impl Theme {
-    pub(crate) fn pill_fill(self, alpha: u8) -> Color32 {
+    pub(crate) fn pill_fill(self, alpha: u8) -> Hsla {
         with_alpha(self.ink, alpha)
     }
 }
 
-pub(crate) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
-    let [r, g, b, _] = c.to_srgba_unmultiplied();
-    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+pub(crate) fn rgb(hex: u32) -> Hsla {
+    gpui::rgb(hex).into()
+}
+
+pub(crate) fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Hsla {
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a as f32 / 255.0,
+    }
+    .into()
+}
+
+pub(crate) fn rgba_hex(hex: u32, a: u8) -> Hsla {
+    rgba_u8(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+        a,
+    )
+}
+
+pub(crate) fn with_alpha(c: Hsla, alpha: u8) -> Hsla {
+    Hsla {
+        a: alpha as f32 / 255.0,
+        ..c
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +176,7 @@ pub(crate) enum SynTok {
 }
 
 impl SynTok {
-    pub(crate) fn color(self, t: Theme) -> Color32 {
+    pub(crate) fn color(self, t: Theme) -> Hsla {
         match self {
             SynTok::Plain => t.soft,
             SynTok::Comment => t.faint,
@@ -197,7 +218,6 @@ impl ThemeInfo {
     }
 }
 
-
 thread_local! {
     static ACTIVE_THEME: Cell<Theme> = Cell::new(theme_storm_slate_dark());
 }
@@ -210,15 +230,15 @@ pub(crate) fn set_active_theme(t: Theme) {
     ACTIVE_THEME.with(|slot| slot.set(t));
 }
 
-// --- Type ramp (crisp desktop density inspired by T3 Code) ---
-pub(crate) const T_CAPTION: f32 = 12.0;
-pub(crate) const T_MONO_CAPTION: f32 = 12.0;
-pub(crate) const T_MONOGRAM: f32 = 13.0;
-pub(crate) const T_MICRO: f32 = 13.5;
-pub(crate) const T_SMALL: f32 = 14.5;
-pub(crate) const T_UI: f32 = 15.5;
-pub(crate) const T_PROSE: f32 = 16.0;
-pub(crate) const T_MONO: f32 = 14.0;
-pub(crate) const T_MONO_MICRO: f32 = 13.0;
-pub(crate) const T_MONO_INLINE: f32 = 14.5;
-pub(crate) const T_TITLE: f32 = 20.0;
+// Crisp desktop type ramp matching T3 Code density.
+pub(crate) const T_CAPTION: f32 = 11.5;
+pub(crate) const T_MONO_CAPTION: f32 = 11.5;
+pub(crate) const T_MONOGRAM: f32 = 12.0;
+pub(crate) const T_MICRO: f32 = 12.5;
+pub(crate) const T_SMALL: f32 = 13.5;
+pub(crate) const T_UI: f32 = 14.5;
+pub(crate) const T_PROSE: f32 = 15.0;
+pub(crate) const T_MONO: f32 = 13.0;
+pub(crate) const T_MONO_MICRO: f32 = 12.0;
+pub(crate) const T_MONO_INLINE: f32 = 13.5;
+pub(crate) const T_TITLE: f32 = 18.0;

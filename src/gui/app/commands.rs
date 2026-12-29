@@ -150,6 +150,7 @@ impl FolkApp {
                     include_diff: false,
                     model_label: model_label.clone(),
                 };
+                let wake = self.wake.clone();
                 thread::spawn(move || {
                     let t0 = Instant::now();
                     let result = agent::run_oracle(&cfg, &req, Some(&cancel));
@@ -170,6 +171,7 @@ impl FolkApp {
                         elapsed_secs: t0.elapsed().as_secs(),
                     });
                     let _ = tx.send(GuiEvent::Done);
+                    wake.notify();
                 });
                 true
             }
@@ -229,6 +231,7 @@ impl FolkApp {
                 cfg.session_dir = Some(sd.clone());
                 let task = rest.to_string();
                 let sd_bg = sd.clone();
+                let wake = self.wake.clone();
                 thread::spawn(move || {
                     let t0 = Instant::now();
                     let map = agent::build_repo_map(&cfg.workdir, None, None, 35);
@@ -273,6 +276,7 @@ impl FolkApp {
                         elapsed_secs: t0.elapsed().as_secs(),
                     });
                     let _ = tx.send(GuiEvent::Done);
+                    wake.notify();
                 });
                 true
             }
@@ -459,6 +463,7 @@ impl FolkApp {
                 } else {
                     Some(rest.to_string())
                 };
+                let wake = self.wake.clone();
                 thread::spawn(move || {
                     let res = match parse_base_url(&cfg.base_url) {
                         Ok(mut client) => {
@@ -496,6 +501,7 @@ impl FolkApp {
                     };
                     let _ = tx.send(GuiEvent::Compacted(res));
                     let _ = tx.send(GuiEvent::Done);
+                    wake.notify();
                 });
                 true
             }

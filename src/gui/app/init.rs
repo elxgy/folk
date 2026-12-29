@@ -1,10 +1,9 @@
-// Configuration precedence, FolkApp initialization, demo hooks, and egui theme/style setup.
+// Configuration precedence, FolkApp initialization, demo hooks, and theme application.
 use super::*;
 use crate::gui::file_viewer::load_diff_view;
 use crate::gui::persistence::*;
 use crate::gui::right_panel::{fetch_git_status, ChangedFile};
 use crate::gui::theme::*;
-use eframe::egui::{self, CornerRadius, Stroke};
 use folk::agent::{self, Config, OracleRequest, TurnTimings, UserQuestionOption, UserQuestionRequest};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -415,7 +414,7 @@ impl FolkApp {
             sessions,
             unread_sessions: HashSet::new(),
             runs: HashMap::new(),
-            egui_ctx: None,
+            wake: RepaintWake::new(),
             any_modal_open: false,
             was_focused: true,
             last_window_title: String::new(),
@@ -428,14 +427,11 @@ impl FolkApp {
                 want_focus: false,
                 reset_undo: false,
                 cursor_end: false,
-                last_dock_h: None,
                 popup_dismissed_for: None,
                 slash_sel: 0,
                 mention_sel: 0,
                 pending_attachments: Vec::new(),
                 clipboard_paste_seq: 0,
-                last_paste_event: None,
-                v_key_pressed_seen: false,
                 attach_tx,
                 attach_rx,
                 attach_ready_tx,
@@ -443,10 +439,7 @@ impl FolkApp {
                 stashed_prompts: gui_settings.stashed_prompts,
                 stash_popup_open: false,
                 loop_menu_open: false,
-                loop_menu_anchor: None,
-                loop_menu_card_top: None,
                 model_menu_open: false,
-                model_menu_anchor: None,
                 last_prompt: None,
                 drafts: HashMap::new(),
                 drafts_dirty: false,
@@ -480,9 +473,10 @@ impl FolkApp {
             rp: RightPanelState {
                 open: right_panel_open,
                 width: right_panel_w,
-                left: f32::INFINITY,
                 dirty: false,
                 tab: RpTab::Overview,
+                add_widget_menu_open: false,
+                open_widget_menu: None,
                 widgets_unseen: false,
                 tasks_collapsed: false,
                 plan_completed_at: HashMap::new(),
@@ -549,11 +543,8 @@ impl FolkApp {
                 theme_id,
                 appearance: raw_appearance,
                 active_theme,
-                fonts_ready: false,
-                styles_done: false,
             },
             caches: UiCaches {
-                minimap: (0, 0, Vec::new()),
                 session_cwd: HashMap::new(),
                 custom_commands: None,
                 project_file: HashMap::new(),
@@ -561,8 +552,6 @@ impl FolkApp {
                 search: HashMap::new(),
                 io: HashMap::new(),
                 dir: HashMap::new(),
-                thumb: HashMap::new(),
-                lightbox: HashMap::new(),
             },
             settings: SettingsUiState {
                 open: demo_env("SETTINGS").is_some() || demo_settings_tab.is_some(),
@@ -583,15 +572,7 @@ impl FolkApp {
                 project_custom_verify: false,
                 advanced_open: HashSet::new(),
                 search: String::new(),
-                focus_search: false,
-                jump: demo_env("SETTINGS_JUMP")
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| (s, Instant::now())),
-                jump_need_scroll: demo_env("SETTINGS_JUMP")
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false),
                 oracle_revealed: false,
-                reset_scroll: false,
             },
             oracle: OracleUiState {
                 model_field: cfg.oracle.model.clone(),
@@ -605,9 +586,7 @@ impl FolkApp {
                 catalog: None,
                 probe_error: None,
                 picker_open: false,
-                picker_anchor: None,
                 filter: String::new(),
-                focus_search: false,
             },
             widget_editor: WidgetEditorState {
                 open: demo_env("NEWWIDGET").is_some(),
@@ -621,7 +600,6 @@ impl FolkApp {
                 command: String::new(),
                 refresh_secs: 0,
                 error: String::new(),
-                focus: false,
                 test_tx: nw_test_tx,
                 test_rx: nw_test_rx,
                 test_pending: false,
@@ -633,7 +611,6 @@ impl FolkApp {
                 message: String::new(),
                 unsigned: true,
                 selected: HashSet::new(),
-                focus: false,
                 draft_pending: false,
                 draft_tx: commit_draft_tx,
                 draft_rx: commit_draft_rx,
@@ -643,8 +620,6 @@ impl FolkApp {
                 origin: AddProjectOrigin::Sidebar,
                 field: String::new(),
                 error: String::new(),
-                focus: false,
-                cursor_end: false,
                 sel: None,
                 tried_submit: false,
                 suggest_key: String::new(),
@@ -654,27 +629,20 @@ impl FolkApp {
                 open: false,
                 query: String::new(),
                 sel: 0,
-                focus: false,
             },
             picker: ProjectPickerState {
                 open: false,
-                anchor: None,
                 query: String::new(),
                 sel: 0,
-                focus: false,
             },
             thread_find: ThreadFindState {
                 open: false,
                 query: String::new(),
-                focus: false,
                 idx: 0,
-                scroll_to: false,
-                scroll_to_line_idx: None,
             },
             dialogs: DialogsState {
                 rename_target: None,
                 rename_text: String::new(),
-                rename_focus: false,
                 confirm_delete: None,
                 confirm_undo: None,
                 confirm_revert: None,
@@ -689,8 +657,6 @@ impl FolkApp {
                 question: None,
                 oracle_confirm: None,
                 bash_confirm: None,
-                minimap_hover: demo_env("MINIMAP_HOVER").and_then(|v| v.parse::<usize>().ok()),
-                live_preview: demo_env("LIVE_PREVIEW").map(|v| v == "1").unwrap_or(false),
             },
             cfg,
         };
@@ -730,10 +696,6 @@ impl FolkApp {
         }
         if demo_env("PALETTE").map(|v| v == "1").unwrap_or(false) {
             app.palette.open = true;
-            app.palette.focus = true;
-        }
-        if app.widget_editor.open {
-            app.widget_editor.focus = true;
         }
         if demo_env("ADD_PROJECT").map(|v| v == "1").unwrap_or(false) {
             app.open_add_project(AddProjectOrigin::Sidebar);
@@ -746,11 +708,9 @@ impl FolkApp {
         }
         if demo_env("ORACLE_PICKER").map(|v| v == "1").unwrap_or(false) {
             app.oracle.picker_open = true;
-            app.oracle.focus_search = true;
         }
         if demo_env("PICKER").map(|v| v == "1").unwrap_or(false) {
             app.picker.open = true;
-            app.picker.focus = true;
         }
         if let Some(proj_demo) = demo_env("SETTINGS_PROJECT") {
             let trimmed = proj_demo.trim();
@@ -767,31 +727,6 @@ impl FolkApp {
         }
         if demo_env("SETTINGS_ADV").map(|v| v == "1").unwrap_or(false) {
             app.settings.advanced_open.insert("server-adv".to_string());
-        }
-        if let Some((ref jt, _)) = app.settings.jump.clone() {
-            if matches!(
-                jt.as_str(),
-                "API key"
-                    | "Max tokens"
-                    | "Max turns"
-                    | "Temperature"
-                    | "Auto-compact"
-                    | "Compact threshold"
-            ) {
-                app.settings.advanced_open.insert("server-adv".to_string());
-            } else if app.settings.tab == 1
-                && matches!(
-                    jt.as_str(),
-                    "Static check"
-                        | "Pass mode"
-                        | "Reasoning effort"
-                        | "AGENTS.md"
-                        | "folk.json"
-                )
-                && app.settings.project.is_none()
-            {
-                app.select_settings_project(Some(wd_key.clone()));
-            }
         }
         if demo_env("ATTACH").map(|v| v == "1").unwrap_or(false) {
             app.composer.pending_attachments.push(agent::Attachment {
@@ -889,7 +824,6 @@ impl FolkApp {
             if !q.trim().is_empty() {
                 app.thread_find.open = true;
                 app.thread_find.query = q;
-                app.thread_find.scroll_to = true;
             }
         }
         if demo_env("TELEMETRY").map(|v| v == "1").unwrap_or(false) {
@@ -981,20 +915,8 @@ impl FolkApp {
         app
     }
 
-    pub(crate) fn init_ctx(&mut self, ctx: &egui::Context) {
-        self.egui_ctx = Some(ctx.clone());
-        if !self.theme_ui.fonts_ready {
-            ensure_fonts(ctx);
-            self.theme_ui.fonts_ready = true;
-        }
-        self.style(ctx);
-        ctx.set_zoom_factor(self.theme_ui.ui_scale);
-        self.theme_ui.styles_done = true;
-    }
-
     pub(crate) fn apply_theme(
         &mut self,
-        ctx: &egui::Context,
         id: &str,
         appearance: Appearance,
         persist: bool,
@@ -1007,98 +929,9 @@ impl FolkApp {
         if let Some(fv) = self.open_file.as_mut() {
             fv.wrapped_cache = None;
         }
-        self.style(ctx);
         if persist {
             self.save_settings_live();
         }
-        ctx.request_repaint();
-    }
-
-    pub(crate) fn style(&self, ctx: &egui::Context) {
-        let t = self.theme_ui.active_theme;
-        set_active_theme(t);
-        ctx.set_theme(if t.is_light {
-            egui::ThemePreference::Light
-        } else {
-            egui::ThemePreference::Dark
-        });
-        let mut v = if t.is_light {
-            egui::Visuals::light()
-        } else {
-            egui::Visuals::dark()
-        };
-        v.override_text_color = None;
-        v.panel_fill = t.bg;
-        v.window_fill = t.raised;
-        v.window_stroke = Stroke::new(1.0, t.hair);
-        v.window_corner_radius = CornerRadius::same(t.r_modal);
-        v.menu_corner_radius = CornerRadius::same(t.r_card);
-        v.popup_shadow = popup_shadow(t);
-        v.window_shadow = modal_shadow(t);
-        v.faint_bg_color = t.side;
-        v.extreme_bg_color = t.code_bg;
-        v.text_edit_bg_color = Some(t.bg);
-        v.code.bg_color = t.code_bg;
-        v.code.stroke = Stroke::NONE;
-        v.selection.bg_fill = t.select;
-        v.selection.stroke = Stroke::new(1.0, t.ink);
-        v.text_cursor.stroke = Stroke::new(2.0, t.link);
-        v.hyperlink_color = t.link;
-        v.warn_fg_color = t.warn;
-        v.error_fg_color = t.red;
-        v.weak_text_color = Some(t.faint);
-        v.interact_cursor = Some(egui::CursorIcon::PointingHand);
-        let rc = CornerRadius::same(t.r_ctrl);
-        v.widgets.noninteractive.bg_fill = t.raised;
-        v.widgets.noninteractive.weak_bg_fill = t.raised;
-        v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.ink);
-        v.widgets.noninteractive.corner_radius = rc;
-        v.widgets.inactive.bg_fill = t.surface_ctrl;
-        v.widgets.inactive.weak_bg_fill = t.raised;
-        v.widgets.inactive.bg_stroke = Stroke::NONE;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.soft);
-        v.widgets.inactive.corner_radius = rc;
-        v.widgets.hovered.bg_fill = t.hover_side;
-        v.widgets.hovered.weak_bg_fill = t.hover_side;
-        v.widgets.hovered.bg_stroke = Stroke::NONE;
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, t.ink);
-        v.widgets.hovered.corner_radius = rc;
-        v.widgets.active.bg_fill = t.press_side;
-        v.widgets.active.weak_bg_fill = t.press_side;
-        v.widgets.active.bg_stroke = Stroke::NONE;
-        v.widgets.active.fg_stroke = Stroke::new(1.0, t.ink);
-        v.widgets.active.corner_radius = rc;
-        v.widgets.open.bg_fill = t.sel_side;
-        v.widgets.open.weak_bg_fill = t.sel_side;
-        v.widgets.open.bg_stroke = Stroke::NONE;
-        v.widgets.open.fg_stroke = Stroke::new(1.0, t.ink);
-        v.widgets.open.corner_radius = rc;
-        ctx.options_mut(|o| {
-            o.max_passes = std::num::NonZeroUsize::new(3).unwrap();
-        });
-        ctx.all_styles_mut(|s| {
-            s.visuals = v.clone();
-            s.text_styles.insert(egui::TextStyle::Small, f(T_CAPTION));
-            s.text_styles.insert(egui::TextStyle::Body, f(T_MICRO));
-            s.text_styles.insert(egui::TextStyle::Monospace, mono(T_MONO));
-            s.text_styles.insert(egui::TextStyle::Button, fm(T_SMALL));
-            s.text_styles.insert(egui::TextStyle::Heading, fb(T_TITLE));
-            s.spacing.tooltip_width = 320.0;
-            s.spacing.menu_margin = egui::Margin::symmetric(10, 6);
-            s.interaction.tooltip_delay = 0.30;
-            s.interaction.tooltip_grace_time = 0.35;
-            let mut sc = egui::style::ScrollStyle::floating();
-            sc.bar_width = 6.0;
-            sc.floating_width = 4.0;
-            sc.bar_inner_margin = 3.0;
-            sc.bar_outer_margin = 4.0;
-            sc.handle_min_length = 28.0;
-            sc.active_background_opacity = 0.0;
-            sc.interact_background_opacity = 0.0;
-            sc.active_handle_opacity = 0.36;
-            sc.interact_handle_opacity = 0.58;
-            s.spacing.scroll = sc;
-        });
+        self.wake.notify();
     }
 }

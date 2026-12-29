@@ -1,253 +1,635 @@
-// Resizable left sidebar shell: borderless T3-Code brand header, search + new thread row, conversations, and quiet footer.
-mod conversations;
-mod rows;
+// Left navigation sidebar: multi-project workspace tree, thread search, running spinners,
+// unread indicators, hover Rename/Delete actions, Add Project, and Settings footer.
+use crate::gui::app::{AddProjectOrigin, FolkApp};
+use crate::gui::persistence::{project_name, session_cwd, session_title};
+use crate::gui::root::FolkRoot;
+use crate::gui::theme::{
+    collapse_ws, folk_mark, icon, with_alpha, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL, UI_FONT,
+};
+use crate::gui::ui_kit::{arc_spinner, icon_btn, monogram_tile};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-pub(crate) use conversations::match_excerpt;
+const THREADS_PER_PROJECT_CAP: usize = 6;
 
-use crate::gui::persistence::project_name;
-use crate::gui::theme::*;
-use crate::gui::ui_kit::{focus_ring, icon_button, search_bar};
-use crate::gui::{AddProjectOrigin, FolkApp};
-use eframe::egui::{self, Align2, CornerRadius, Frame, Margin, Sense, Stroke, Vec2};
+impl FolkRoot {
+    pub(crate) fn render_sidebar(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let width = self.app.side.width.clamp(240.0, 420.0);
+        let phase = self.spinner_phase();
+        let find_q = self.app.side.find_text.trim().to_lowercase();
+        let active_sd = self.app.cfg.session_dir.clone();
+        let active_draft = self.app.side.active_draft;
+        let projects = self.app.projects.clone();
 
-impl FolkApp {
-    pub(crate) const FOOTER_H: f32 = 38.0;
-
-    pub(crate) fn sidebar(&mut self, ui: &mut egui::Ui) {
-        let viewport = ui.ctx().viewport_rect();
-        let resize_id = ui.make_persistent_id("left-sidebar-resize");
-        let max_side = (viewport.width() * 0.45).clamp(200.0, 420.0);
-        let min_side = 240.0_f32.min(max_side);
-        let mut width = self.side.width.clamp(min_side, max_side);
-        let mut reset_double_clicked = false;
-        if let Some(prev) = ui.read_response(resize_id) {
-            if prev.double_clicked() {
-                width = 320.0_f32.clamp(min_side, max_side);
-                self.side.width = width;
-                self.side.dirty = true;
-                reset_double_clicked = true;
-            } else if prev.dragged() || prev.drag_stopped() {
-                // Prefer current-frame pointer_latest_pos for zero-lag resizing.
-                if let Some(pos) = ui
-                    .ctx()
-                    .pointer_latest_pos()
-                    .or_else(|| prev.interact_pointer_pos())
-                {
-                    let next = (pos.x - viewport.min.x).clamp(min_side, max_side);
-                    width = next;
-                    self.side.width = next;
-                    self.side.dirty = true;
+        // Group sessions by canonical project path (filtering by find_q).
+        let mut by_proj: HashMap<String, Vec<(PathBuf, String, String)>> = HashMap::new();
+        for (sd, title, mtime) in &self.app.sessions {
+            let proj = session_cwd(sd)
+                .map(|c| FolkApp::canonical_project_key(Path::new(&c)))
+                .unwrap_or_else(|| self.app.default_project.clone());
+            if !find_q.is_empty() {
+                let p_low = project_name(Some(&proj)).to_lowercase();
+                let t_low = title.to_lowercase();
+                if !t_low.contains(&find_q) && !p_low.contains(&find_q) {
+                    continue;
                 }
             }
+            by_proj
+                .entry(proj)
+                .or_default()
+                .push((sd.clone(), title.clone(), mtime.clone()));
         }
-        let resp = egui::Panel::left("side")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(width)
-            .frame(Frame::new().fill(theme().side).inner_margin(Margin {
-                left: 12,
-                right: 12,
-                top: 0,
-                bottom: 10,
-            }))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                // 56px borderless top brand header matching T3 Code.
-                let t = theme();
-                let (bh_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
-                let mark_rect = egui::Rect::from_center_size(
-                    egui::pos2(bh_rect.min.x + 14.0, bh_rect.center().y),
-                    Vec2::splat(20.0),
-                );
-                paint_folk_mark(ui.painter(), mark_rect, t);
-                ui.painter().text(
-                    egui::pos2(bh_rect.min.x + 32.0, bh_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "folk",
-                    fb(T_SMALL),
-                    t.ink,
-                );
-                ui.add_space(4.0);
-                self.sidebar_search_row(ui);
-                ui.add_space(8.0);
-                self.sidebar_conversations(ui);
-                let avail = ui.available_height();
-                let reserve = Self::FOOTER_H + 6.0;
-                if avail > reserve {
-                    ui.add_space(avail - reserve);
-                }
-                ui.add_space(6.0);
-                self.sidebar_footer(ui);
-            });
-        let panel_rect = resp.response.rect;
-        let grab_rect = egui::Rect::from_min_max(
-            egui::pos2(panel_rect.max.x - 4.0, panel_rect.min.y),
-            egui::pos2(panel_rect.max.x + 4.0, panel_rect.max.y),
-        );
-        let hresp = ui.interact(grab_rect, resize_id, Sense::click_and_drag());
-        if hresp.hovered() || hresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        if hresp.double_clicked() && !reset_double_clicked {
-            self.side.width = 320.0;
-            self.side.dirty = true;
-            ui.ctx().request_discard("sidebar-reset");
-        } else if hresp.dragged() || hresp.drag_stopped() {
-            if let Some(pos) = ui
-                .ctx()
-                .pointer_latest_pos()
-                .or_else(|| hresp.interact_pointer_pos())
-            {
-                let next = (pos.x - viewport.min.x).clamp(240.0, 420.0);
-                if (next - width).abs() > 0.25 {
-                    self.side.width = next;
-                    self.side.dirty = true;
-                    ui.ctx().request_discard("sidebar-resize");
-                }
-            }
-        }
-        let border_x = panel_rect.max.x - 0.5;
-        let (stroke_w, stroke_col) = if !self.any_modal_open && hresp.dragged() {
-            (2.0, with_alpha(theme().link, 190))
-        } else if !self.any_modal_open && hresp.hovered() {
-            (2.0, theme().hover_strong)
-        } else {
-            (1.0, theme().hair)
-        };
-        // Paint divider on Background layer so it stays strictly behind modal-scrim (Order::Middle).
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Background, resize_id))
-            .line_segment(
-                [
-                    egui::pos2(border_x, panel_rect.min.y),
-                    egui::pos2(border_x, panel_rect.max.y),
-                ],
-                Stroke::new(stroke_w, stroke_col),
-            );
-    }
 
-    fn sidebar_search_row(&mut self, ui: &mut egui::Ui) {
-        let total_w = ui.available_width();
-        let row_h = 34.0;
-        let btn_w = 34.0;
-        let search_w = (total_w - btn_w - 6.0).max(100.0);
-        let has_projects = !self.projects.is_empty();
-        let target_name = project_name(Some(&self.cfg.workdir.display().to_string()));
-        let tip = if has_projects {
-            format!("New thread in {} (Ctrl+N)", target_name)
-        } else {
-            "Add a project first".to_string()
-        };
-        let mut focus_req = false;
-        let mut new_thread_clicked = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-            let _ = search_bar(
-                ui,
-                "side-search",
-                &mut self.side.find_text,
-                "Search",
-                search_w,
-                row_h,
-                &mut focus_req,
-                None,
-                false,
-            );
-            if icon_button(
-                ui,
-                "side-new-thread",
-                Ico::SquarePen,
-                btn_w,
-                18.0,
-                false,
-                false,
-                true,
-                &tip,
-            ) {
-                new_thread_clicked = true;
-            }
-        });
-        if new_thread_clicked {
-            if has_projects {
-                let p = std::fs::canonicalize(&self.cfg.workdir)
-                    .unwrap_or_else(|_| self.cfg.workdir.clone())
-                    .display()
-                    .to_string();
-                let _ = self.open_new_thread(&p);
-            } else {
-                self.open_add_project(AddProjectOrigin::Sidebar);
-            }
-        }
-    }
-
-    fn sidebar_footer(&mut self, ui: &mut egui::Ui) {
-        let foot_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(foot_w, 34.0), Sense::hover());
-        let resp = ui
-            .interact(
-                rect,
-                ui.make_persistent_id("settings-footer"),
-                Sense::click(),
+        // Top 52px brand + collapse bar (matching T3 SidebarChrome)
+        let top_bar = div()
+            .h(px(52.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(folk_mark(t, 22.0))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink)
+                            .child("folk"),
+                    ),
             )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let hovered = resp.hovered() || resp.has_focus();
-        let active = self.settings.open;
-        let fill = if active {
-            Some(theme().sel_side)
-        } else if hovered {
-            Some(theme().hover_side)
-        } else {
-            None
-        };
-        if let Some(fill) = fill {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme().r_ctrl), fill);
-        }
-        let cy = rect.center().y;
-        let fg = if hovered || active {
-            theme().ink
-        } else {
-            theme().muted
-        };
-        stroke_icon(
-            ui.painter(),
-            egui::pos2(rect.min.x + 18.0, cy),
-            18.0,
-            Ico::Gear,
-            fg,
-        );
-        ui.painter().text(
-            egui::pos2(rect.min.x + 36.0, cy),
-            Align2::LEFT_CENTER,
-            "Settings",
-            f(T_SMALL),
-            fg,
-        );
-        if resp.has_focus() {
-            focus_ring(ui, rect, theme().r_ctrl);
-        }
-        if resp.clicked() {
-            if self.settings.open {
-                self.close_settings();
-            } else {
-                self.open_settings();
+            .child(
+                icon_btn("sb-hide", Ico::Sidebar, 28.0, 15.0, false, false, t).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.app.side.open = false;
+                        this.app.side.dirty = true;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        // Search + New thread row (matching T3 SidebarThreadHeader, flush with top bar)
+        let has_find = !self.app.side.find_text.is_empty();
+        let search_row = div()
+            .px(px(12.0))
+            .pb(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(t.r_ctrl))
+                    .bg(t.bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(Ico::Search, 13.5, t.faint))
+                    .child(div().flex_1().min_w_0().child(self.sidebar_search.clone()))
+                    .when(has_find, |d| {
+                        d.child(
+                            div()
+                                .id("sb-find-clear")
+                                .size(px(18.0))
+                                .rounded(px(t.r_chip))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover_side))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app.side.find_text.clear();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon(Ico::X, 11.0, t.muted)),
+                        )
+                    }),
+            )
+            .child(
+                icon_btn("sb-new-thread", Ico::SquarePen, 28.0, 15.0, false, false, t)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.app.projects.is_empty() {
+                                this.app.open_add_project(AddProjectOrigin::Sidebar);
+                            } else {
+                                let p = FolkApp::canonical_project_key(&this.app.cfg.workdir);
+                                let _ = this.app.open_new_thread(&p);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            );
+
+        // Project list body
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .pb(px(12.0));
+
+        for (pi, proj) in projects.iter().enumerate() {
+            let pname = project_name(Some(proj));
+            let expanded = !find_q.is_empty() || self.app.side.expanded_projects.contains(proj);
+            let sessions = by_proj.get(proj).cloned().unwrap_or_default();
+            // Only list non-empty unsent drafts in the sidebar (matching T3 SidebarDraftBlock).
+            let drafts: Vec<_> = self
+                .app
+                .side
+                .pending_drafts
+                .iter()
+                .filter(|d| d.project == *proj && !d.text.trim().is_empty())
+                .filter(|d| {
+                    find_q.is_empty()
+                        || d.text.to_lowercase().contains(&find_q)
+                        || pname.to_lowercase().contains(&find_q)
+                })
+                .cloned()
+                .collect();
+
+            if !find_q.is_empty() && sessions.is_empty() && drafts.is_empty() {
+                continue;
             }
+
+            let any_running = sessions.iter().any(|(sd, _, _)| self.app.runs.contains_key(sd));
+            let any_unread = sessions
+                .iter()
+                .any(|(sd, _, _)| self.app.unread_sessions.contains(sd));
+            let hidden_count = if !expanded { sessions.len() } else { 0 };
+
+            let proj_toggle = proj.clone();
+            let proj_new = proj.clone();
+            let proj_cfg = proj.clone();
+            let pg_grp = SharedString::from(format!("sb-pg-{pi}"));
+
+            let header = div()
+                .id(SharedString::from(format!("sb-proj-{pi}")))
+                .group(pg_grp.clone())
+                .h(px(30.0))
+                .px(px(7.0))
+                .rounded(px(t.r_ctrl))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.hover_side))
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.app.side.expanded_projects.contains(&proj_toggle) {
+                            this.app.side.expanded_projects.remove(&proj_toggle);
+                        } else {
+                            this.app.side.expanded_projects.insert(proj_toggle.clone());
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(monogram_tile(&pname, 18.0, t))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(T_SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.soft)
+                        .child(SharedString::from(pname)),
+                )
+                .when(!expanded && (any_running || any_unread), |d| {
+                    d.child(if any_running {
+                        arc_spinner(11.0, 1.5, phase, t.link).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.0))
+                            .rounded(px(99.0))
+                            .bg(t.link)
+                            .into_any_element()
+                    })
+                })
+                .when(hidden_count > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(t.faint)
+                            .group_hover(pg_grp.clone(), |s| s.w(px(0.0)).overflow_hidden())
+                            .child(SharedString::from(hidden_count.to_string())),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.0))
+                        .w(px(0.0))
+                        .overflow_hidden()
+                        .group_hover(pg_grp, |s| s.w(px(45.0)))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sb-pnew-{pi}")))
+                                .size(px(22.0))
+                                .rounded(px(t.r_chip))
+                                .hover(|s| s.bg(t.hover_strong))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.app.open_new_thread(&proj_new);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon(Ico::Plus, 13.0, t.muted)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sb-pcfg-{pi}")))
+                                .size(px(22.0))
+                                .rounded(px(t.r_chip))
+                                .hover(|s| s.bg(t.hover_strong))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.app.open_project_settings(&proj_cfg);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon(Ico::Gear, 12.5, t.muted)),
+                        ),
+                )
+                .child(icon(
+                    if expanded { Ico::ChevDown } else { Ico::ChevRight },
+                    12.0,
+                    t.faint,
+                ));
+
+            let mut section = div().flex().flex_col().gap(px(2.0)).child(header);
+
+            if expanded {
+                let mut rows = div().pl(px(10.0)).flex().flex_col().gap(px(1.0));
+                // Non-empty unsent drafts for this project
+                for d in &drafts {
+                    let did = d.id;
+                    let is_act = active_draft == Some(did) && active_sd.is_none();
+                    let label = collapse_ws(&d.text);
+                    let dgrp = SharedString::from(format!("sb-dg-{did}"));
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("sb-draft-{did}")))
+                            .group(dgrp.clone())
+                            .h(px(29.0))
+                            .px(px(8.0))
+                            .rounded(px(t.r_ctrl))
+                            .cursor_pointer()
+                            .bg(if is_act { t.sel_side } else { gpui::transparent_black() })
+                            .hover(|s| s.bg(if is_act { t.sel_side } else { t.hover_side }))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.app.save_current_input();
+                                    this.app.activate_draft_inner(did);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(
+                                Ico::SquarePen,
+                                12.0,
+                                if is_act { t.ink } else { t.link },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(T_SMALL))
+                                    .font_weight(if is_act {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_act { t.ink } else { t.soft })
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("sb-draft-del-{did}")))
+                                    .size(px(20.0))
+                                    .rounded(px(t.r_chip))
+                                    .hover(|s| s.bg(t.hover_strong))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.0)
+                                    .group_hover(dgrp, |s| s.opacity(1.0))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.app.discard_draft(did);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icon(Ico::X, 11.0, t.muted)),
+                            ),
+                    );
+                }
+
+                // Saved sessions
+                let show_all = !find_q.is_empty() || self.app.side.show_all_projects.contains(proj);
+                let visible_count = if show_all {
+                    sessions.len()
+                } else {
+                    sessions.len().min(THREADS_PER_PROJECT_CAP)
+                };
+                for (si, (sd, raw_title, mtime_str)) in
+                    sessions.iter().take(visible_count).enumerate()
+                {
+                    let is_act = active_sd.as_ref() == Some(sd);
+                    let is_run = self.app.runs.contains_key(sd);
+                    let is_unread = self.app.unread_sessions.contains(sd);
+                    let title = if raw_title.trim().is_empty() {
+                        session_title(sd).unwrap_or_else(|| "Untitled thread".to_string())
+                    } else {
+                        raw_title.clone()
+                    };
+                    let time_short = mtime_str.clone();
+                    let sd_open = sd.clone();
+                    let sd_ren = sd.clone();
+                    let sd_del = sd.clone();
+                    let title_ren = title.clone();
+                    let grp = SharedString::from(format!("sb-sg-{pi}-{si}"));
+
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("sb-s-{pi}-{si}")))
+                            .group(grp.clone())
+                            .h(px(29.0))
+                            .px(px(8.0))
+                            .rounded(px(t.r_ctrl))
+                            .cursor_pointer()
+                            .bg(if is_act { t.sel_side } else { gpui::transparent_black() })
+                            .hover(|s| s.bg(if is_act { t.sel_side } else { t.hover_side }))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.app.open_session(&sd_open);
+                                    cx.notify();
+                                }),
+                            )
+                            .when(is_run || is_unread, |d| {
+                                d.child(if is_run {
+                                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
+                                } else {
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded(px(99.0))
+                                        .bg(t.link)
+                                        .into_any_element()
+                                })
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(T_SMALL))
+                                    .font_weight(if is_act || is_unread {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_act {
+                                        t.ink
+                                    } else if is_unread || is_run {
+                                        t.soft
+                                    } else {
+                                        t.muted
+                                    })
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(t.faint)
+                                            .group_hover(grp.clone(), |s| s.w(px(0.0)).overflow_hidden())
+                                            .child(SharedString::from(time_short)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(1.0))
+                                            .w(px(0.0))
+                                            .overflow_hidden()
+                                            .group_hover(grp, |s| s.w(px(44.0)))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("sb-ren-{pi}-{si}")))
+                                                    .size(px(20.0))
+                                                    .rounded(px(t.r_chip))
+                                                    .hover(|s| s.bg(t.hover_strong))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.app.dialogs.rename_target =
+                                                                Some(sd_ren.clone());
+                                                            this.app.dialogs.rename_text =
+                                                                title_ren.clone();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(icon(Ico::Pencil, 11.5, t.muted)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("sb-del-{pi}-{si}")))
+                                                    .size(px(20.0))
+                                                    .rounded(px(t.r_chip))
+                                                    .hover(|s| s.bg(t.err_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.app.dialogs.confirm_delete =
+                                                                Some(sd_del.clone());
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(icon(Ico::Trash, 11.5, t.red)),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+
+                if sessions.len() > THREADS_PER_PROJECT_CAP && find_q.is_empty() {
+                    let proj_more = proj.clone();
+                    let extra = sessions.len() - THREADS_PER_PROJECT_CAP;
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("sb-more-{pi}")))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(t.r_chip))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.hover_side))
+                            .flex()
+                            .items_center()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.app.side.show_all_projects.contains(&proj_more) {
+                                        this.app.side.show_all_projects.remove(&proj_more);
+                                    } else {
+                                        this.app.side.show_all_projects.insert(proj_more.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(t.faint)
+                                    .child(SharedString::from(if show_all {
+                                        "Show less".to_string()
+                                    } else {
+                                        format!("Show {extra} more")
+                                    })),
+                            ),
+                    );
+                }
+                section = section.child(rows);
+            }
+            list = list.child(section);
         }
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+        // Bottom footer: Add project + Settings
+        let footer = div()
+            .border_t_1()
+            .border_color(with_alpha(t.hair, 150))
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("sb-add-proj")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(t.r_ctrl))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover_side))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.app.open_add_project(AddProjectOrigin::Sidebar);
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Ico::FolderPlus, 14.0, t.muted))
+                    .child(
+                        div()
+                            .text_size(px(T_MICRO))
+                            .text_color(t.soft)
+                            .child("Add project"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sb-settings")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(t.r_ctrl))
+                    .cursor_pointer()
+                    .bg(if self.app.settings.open {
+                        t.sel_side
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(t.hover_side))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.app.settings.open {
+                                this.app.close_settings();
+                            } else {
+                                this.app.open_settings();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Ico::Gear, 14.0, t.muted))
+                    .child(
+                        div()
+                            .text_size(px(T_MICRO))
+                            .text_color(t.soft)
+                            .child("Settings"),
+                    ),
+            );
 
-    #[test]
-    fn match_excerpt_handles_unicode_safely() {
-        let hay = "prefix café — résumé über needle suffix";
-        let ex = match_excerpt(hay, "needle").expect("should find needle");
-        assert!(ex.contains("needle"));
-        assert!(match_excerpt("Straße und café", "ß").is_some());
-        assert!(match_excerpt("hello world", "absent").is_none());
+        div()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(t.side)
+            .font_family(UI_FONT)
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(search_row)
+            .child(
+                div()
+                    .id("sb-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_sidebar)
+                    .child(list),
+            )
+            .child(footer)
+            .into_any_element()
     }
 }

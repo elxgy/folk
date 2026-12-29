@@ -5,8 +5,8 @@ edition = "2021"
 
 # The agent core (lib + CLI) is std-only on purpose: hand-rolled JSON and
 # HTTP, no serde/reqwest/tokio — builds offline, no dependency risk.
-# folk-gui (egui/eframe 0.38) is the only binary with dependencies; every
-# surface shares the same agent loop through the library.
+# folk-gui (GPUI 0.3) is the only binary with dependencies; every surface
+# shares the same agent loop through the library.
 [lib]
 name = "folk"
 path = "src/lib.rs"
@@ -22,9 +22,22 @@ required-features = ["gui"]
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui", "dep:image"]
+gui = [
+    "dep:anyhow",
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:image",
+    "dep:unicode-segmentation",
+]
 
 [dependencies]
-eframe = { version = "0.38.1", optional = true }
-egui = { version = "0.38.1", optional = true }
+anyhow = { version = "1.0", optional = true }
+gpui = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+unicode-segmentation = { version = "1.12", optional = true }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "test-support"] }
+gpui_renderer_wgpu = { version = "0.3.0", features = ["test-support"] }

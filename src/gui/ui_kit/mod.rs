@@ -1,11 +1,8 @@
-// Reusable T3-Code-inspired UI kit primitives shared across every Folk GUI surface.
-pub(crate) mod buttons;
-pub(crate) mod chips;
-pub(crate) mod chrome;
-pub(crate) mod inputs;
+// Shared T3-inspired GPUI control library: TextInput (single & multiline + image paste),
+// borderless buttons, icon buttons, tabs, badges, arc spinner, modals, and popovers.
+#![allow(dead_code)]
+pub(crate) mod controls;
+pub(crate) mod text_input;
 
-pub(crate) use super::theme::measure_text_w as text_w;
-pub(crate) use buttons::*;
-pub(crate) use chips::*;
-pub(crate) use chrome::*;
-pub(crate) use inputs::*;
+pub(crate) use controls::*;
+pub(crate) use text_input::*;

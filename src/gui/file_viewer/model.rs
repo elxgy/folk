@@ -1,4 +1,5 @@
 // Virtualized file viewer data model, bounded UTF-8/git-diff loading, syntax/diff line layout, and search indexing.
+#![allow(dead_code)]
 use crate::gui::render::hl_segments;
 use crate::gui::theme::{fmt_size, SynTok};
 use std::collections::HashSet;

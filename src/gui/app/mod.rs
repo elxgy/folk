@@ -1,4 +1,4 @@
-// Core FolkApp state, event/domain types, and shared filesystem/image helpers.
+// Core FolkApp state, event/domain types, and shared filesystem helpers.
 pub(crate) mod commands;
 pub(crate) mod events;
 pub(crate) mod init;
@@ -8,12 +8,15 @@ pub(crate) mod runner;
 pub(crate) mod sessions;
 pub(crate) mod state;
 pub(crate) mod update;
+pub(crate) mod wake;
 pub(crate) mod workspace_ops;
 
 #[allow(unused_imports)]
 pub(crate) use events::apply_subagent_progress;
+#[allow(unused_imports)]
 pub(crate) use init::resolve_gui_config;
 pub(crate) use state::*;
+pub(crate) use wake::RepaintWake;
 
 use crate::gui::file_viewer::FileView;
 use crate::gui::persistence::PresetEntry;
@@ -21,7 +24,6 @@ use crate::gui::persistence::PresetEntry;
 use crate::gui::right_panel::{self, GitStatusSnapshot};
 #[allow(unused_imports)]
 use crate::gui::theme::{Appearance, Theme, ThemeInfo};
-use eframe::egui;
 use folk::agent::{
     self, AgentEvent, Config, OracleRequest, TurnTimings, UserQuestionRequest,
 };
@@ -44,6 +46,7 @@ pub(crate) enum RpTab {
     Changes,
 }
 
+#[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ThoughtKey {
     Top(usize),
@@ -60,6 +63,7 @@ pub(crate) struct ProbeDone {
     pub(crate) result: Result<(Vec<agent::ModelInfo>, usize), String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct ProjectDraft {
     pub(crate) id: u64,
@@ -88,6 +92,7 @@ pub(crate) enum PaletteAction {
     ToggleSidebar,
     ToggleRightPanel,
     ToggleChangesView,
+    OpenTerminal,
     FindInThread,
     BranchThread,
     ToggleStash,
@@ -108,6 +113,7 @@ pub(crate) enum PaletteAction {
     SwitchProject(String),
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct ProjectSuggestion {
     pub(crate) is_parent: bool,
@@ -314,52 +320,6 @@ pub(crate) fn resolve_attachment_path(
     None
 }
 
-pub(crate) fn load_png_texture(
-    ctx: &egui::Context,
-    cache: &mut HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
-    path: &Path,
-    max_dim: u32,
-) -> Option<(egui::TextureId, [usize; 2])> {
-    if let Some(entry) = cache.get(path) {
-        return entry.as_ref().map(|(h, sz)| (h.id(), *sz));
-    }
-    let loaded = (|| {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
-            return None;
-        }
-        let bytes = fs::read(path).ok()?;
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return None;
-        }
-        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
-        let (orig_w, orig_h) = (img.width(), img.height());
-        if orig_w == 0 || orig_h == 0 {
-            return None;
-        }
-        let scaled = if orig_w > max_dim || orig_h > max_dim {
-            img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgba = scaled.to_rgba8();
-        let ci = egui::ColorImage::from_rgba_unmultiplied(
-            [rgba.width() as usize, rgba.height() as usize],
-            rgba.as_raw(),
-        );
-        let handle = ctx.load_texture(
-            format!("img:{}:{}", path.display(), max_dim),
-            ci,
-            egui::TextureOptions::LINEAR,
-        );
-        Some((handle, [orig_w as usize, orig_h as usize]))
-    })();
-    let ret = loaded.as_ref().map(|(h, sz)| (h.id(), *sz));
-    cache.insert(path.to_path_buf(), loaded);
-    ret
-}
-
-
 pub(crate) struct FolkApp {
     // Core conversation & transcript state
     pub(crate) cfg: Config,
@@ -381,8 +341,8 @@ pub(crate) struct FolkApp {
     pub(crate) unread_sessions: HashSet<PathBuf>,
     pub(crate) runs: HashMap<PathBuf, ActiveRun>,
 
-    // Top-level frame chrome
-    pub(crate) egui_ctx: Option<egui::Context>,
+    // Top-level chrome & async wake bridge
+    pub(crate) wake: RepaintWake,
     pub(crate) any_modal_open: bool,
     pub(crate) was_focused: bool,
     pub(crate) last_window_title: String,
@@ -410,7 +370,6 @@ pub(crate) struct FolkApp {
     pub(crate) demo: DemoState,
 }
 
-
 impl FolkApp {
     pub(crate) fn set_rp_tab(&mut self, tab: RpTab) {
         self.rp.tab = tab;
@@ -431,5 +390,31 @@ impl FolkApp {
         let v = read();
         self.caches.io.insert(key, (Instant::now(), v.clone()));
         v
+    }
+
+    pub(crate) fn has_active_spinner(&self) -> bool {
+        !self.runs.is_empty()
+            || self.server.probe_pending
+            || self.server.basalt_action_pending
+            || self.oracle.probe_pending
+            || self.commit.draft_pending
+            || self.widget_editor.test_pending
+            || !self.rp.list_pending.is_empty()
+            || self.rp.native_widgets.has_pending()
+    }
+
+    pub(crate) fn has_any_modal(&self) -> bool {
+        self.settings.open
+            || self.add_project.open
+            || self.palette.open
+            || self.widget_editor.open
+            || self.dialogs.widget_agent_request.is_some()
+            || self.dialogs.goal_modal.is_some()
+            || self.dialogs.rename_target.is_some()
+            || self.dialogs.confirm_delete.is_some()
+            || self.dialogs.confirm_undo.is_some()
+            || self.dialogs.confirm_revert.is_some()
+            || self.commit.open
+            || self.lightbox_image.is_some()
     }
 }

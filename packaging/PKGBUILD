@@ -4,11 +4,12 @@
 # The registry cache must be warm: the release build runs with --offline first.
 pkgname=folk
 pkgver=0.2.0
-pkgrel=31
-pkgdesc="Local-model coding agent: CLI, daemon, MCP/ACP/web, egui desktop app"
+pkgrel=32
+pkgdesc="Local-model coding agent: CLI, daemon, MCP/ACP/web, native GPUI desktop app"
 arch=('x86_64')
 license=('MIT')
 options=('!strip')
+depends=('fontconfig' 'libxkbcommon' 'vulkan-icd-loader' 'wayland')
 makedepends=('cargo')
 optdepends=(
     'opencode: optional read-only Oracle advisor CLI'
@@ -32,10 +33,11 @@ build() {
 }
 
 package() {
-    local repo
+    local repo tdir
     repo="$(_repo_root)"
-    install -Dm755 "$repo/target/release/folk" "$pkgdir/usr/bin/folk"
-    install -Dm755 "$repo/target/release/folk-gui" "$pkgdir/usr/bin/folk-gui"
+    tdir="${CARGO_TARGET_DIR:-$repo/target}"
+    install -Dm755 "$tdir/release/folk" "$pkgdir/usr/bin/folk"
+    install -Dm755 "$tdir/release/folk-gui" "$pkgdir/usr/bin/folk-gui"
     install -Dm644 "$repo/packaging/folk.desktop" "$pkgdir/usr/share/applications/folk.desktop"
     install -Dm644 "$repo/assets/folk-icon-128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/folk.png"
     install -Dm644 "$repo/assets/folk-icon-512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/folk.png"

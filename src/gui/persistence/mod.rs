@@ -1,4 +1,5 @@
 // Persistence for GUI settings, presets, drafts, session metadata, turn summaries, and search cache.
+#![allow(dead_code)]
 pub(crate) mod projects;
 pub(crate) mod sessions;
 pub(crate) mod settings_io;

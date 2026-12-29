@@ -171,7 +171,6 @@ impl FolkApp {
     pub(crate) fn close_settings(&mut self) {
         self.commit_settings_fields();
         self.oracle.picker_open = false;
-        self.oracle.picker_anchor = None;
         self.oracle.filter.clear();
         self.settings.oracle_revealed = false;
         self.settings.open = false;
@@ -202,7 +201,6 @@ impl FolkApp {
         self.thread_find.query.clear();
         self.composer.last_prompt = None;
         self.last_timings = TurnTimings::default();
-        self.thread_find.scroll_to_line_idx = None;
         self.composer.pending_attachments.clear();
         self.composer.popup_dismissed_for = None;
         self.dialogs.widget_agent_request = None;
@@ -301,8 +299,6 @@ impl FolkApp {
         self.open_thoughts.clear();
         self.expanded_tools.clear();
         self.rp.expanded_subagent_rows.clear();
-        self.caches.thumb.clear();
-        self.caches.lightbox.clear();
         self.lightbox_image = None;
         self.git.session_artifacts_cache = None;
         self.rp.ctx_tokens = 0;
@@ -320,6 +316,7 @@ impl FolkApp {
         self.save_settings_live();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn activate_draft(&mut self, id: u64) -> bool {
         self.save_current_input();
         self.activate_draft_inner(id);
@@ -494,8 +491,6 @@ impl FolkApp {
         self.scroll_to_bottom_now = true;
         self.expanded_tools.clear();
         self.rp.expanded_subagent_rows.clear();
-        self.caches.thumb.clear();
-        self.caches.lightbox.clear();
         self.lightbox_image = None;
         self.git.session_artifacts_cache = None;
         self.unread_sessions.remove(dir);
@@ -595,6 +590,7 @@ impl FolkApp {
         self.settings.open = false;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn cached_session_cwd(&mut self, dir: &Path) -> Option<String> {
         let now = Instant::now();
         if let Some((checked_at, mt, cached)) = self.caches.session_cwd.get(dir) {

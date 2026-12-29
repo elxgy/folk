@@ -1,4 +1,5 @@
 // Git status, session worktree/race-candidate scanning, list widget execution, and terminal helpers.
+#![allow(dead_code)]
 use folk::json::{self, Value};
 use std::collections::HashMap;
 use std::fs;

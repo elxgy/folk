@@ -244,7 +244,7 @@ impl FolkApp {
         let tx_sync = Arc::new(Mutex::new(tx));
         let tx_ask = tx_sync.clone();
         let cancel_ask = cancel.clone();
-        let ctx_ask = self.egui_ctx.clone();
+        let wake_ask = self.wake.clone();
         let ask_user_hook: Arc<dyn Fn(UserQuestionRequest) -> Result<String, String> + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -252,9 +252,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::AskUser { req, reply: rtx });
-                if let Some(ref c) = ctx_ask {
-                    c.request_repaint();
-                }
+                wake_ask.notify();
                 loop {
                     if cancel_ask.load(Ordering::Relaxed) {
                         return Err("Question cancelled by user.".to_string());
@@ -270,7 +268,7 @@ impl FolkApp {
             });
         let tx_oracle = tx_sync.clone();
         let cancel_oracle = cancel.clone();
-        let ctx_oracle = self.egui_ctx.clone();
+        let wake_oracle = self.wake.clone();
         let confirm_oracle_hook: Arc<dyn Fn(OracleRequest) -> bool + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -278,9 +276,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::ConfirmOracle { req, reply: rtx });
-                if let Some(ref c) = ctx_oracle {
-                    c.request_repaint();
-                }
+                wake_oracle.notify();
                 loop {
                     if cancel_oracle.load(Ordering::Relaxed) {
                         return false;
@@ -294,7 +290,7 @@ impl FolkApp {
             });
         let tx_bash = tx_sync.clone();
         let cancel_bash = cancel.clone();
-        let ctx_bash = self.egui_ctx.clone();
+        let wake_bash = self.wake.clone();
         let confirm_bash_hook: Arc<dyn Fn(agent::DestructiveCommand) -> bool + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -302,9 +298,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::ConfirmBash { req, reply: rtx });
-                if let Some(ref c) = ctx_bash {
-                    c.request_repaint();
-                }
+                wake_bash.notify();
                 loop {
                     if cancel_bash.load(Ordering::Relaxed) {
                         return false;
@@ -316,7 +310,7 @@ impl FolkApp {
                     }
                 }
             });
-        let ctx_bg = self.egui_ctx.clone();
+        let wake_bg = self.wake.clone();
         thread::spawn(move || {
             let _ = agent::run_agent_with_loop(
                 &cfg,
@@ -326,9 +320,7 @@ impl FolkApp {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .send(GuiEvent::Agent(e.clone()));
-                    if let Some(ref c) = ctx_bg {
-                        c.request_repaint();
-                    }
+                    wake_bg.notify();
                 },
                 AgentHooks {
                     cancel: Some(cancel),
@@ -342,9 +334,7 @@ impl FolkApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .send(GuiEvent::Done);
-            if let Some(ref c) = ctx_bg {
-                c.request_repaint();
-            }
+            wake_bg.notify();
         });
     }
 
@@ -499,7 +489,7 @@ impl FolkApp {
         let tx_sync = Arc::new(Mutex::new(tx));
         let tx_ask = tx_sync.clone();
         let cancel_ask = cancel.clone();
-        let ctx_ask = self.egui_ctx.clone();
+        let wake_ask = self.wake.clone();
         let ask_user_hook: Arc<dyn Fn(UserQuestionRequest) -> Result<String, String> + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -507,9 +497,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::AskUser { req, reply: rtx });
-                if let Some(ref c) = ctx_ask {
-                    c.request_repaint();
-                }
+                wake_ask.notify();
                 loop {
                     if cancel_ask.load(Ordering::Relaxed) {
                         return Err("Question cancelled by user.".to_string());
@@ -525,7 +513,7 @@ impl FolkApp {
             });
         let tx_oracle = tx_sync.clone();
         let cancel_oracle = cancel.clone();
-        let ctx_oracle = self.egui_ctx.clone();
+        let wake_oracle = self.wake.clone();
         let confirm_oracle_hook: Arc<dyn Fn(OracleRequest) -> bool + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -533,9 +521,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::ConfirmOracle { req, reply: rtx });
-                if let Some(ref c) = ctx_oracle {
-                    c.request_repaint();
-                }
+                wake_oracle.notify();
                 loop {
                     if cancel_oracle.load(Ordering::Relaxed) {
                         return false;
@@ -549,7 +535,7 @@ impl FolkApp {
             });
         let tx_bash = tx_sync.clone();
         let cancel_bash = cancel.clone();
-        let ctx_bash = self.egui_ctx.clone();
+        let wake_bash = self.wake.clone();
         let confirm_bash_hook: Arc<dyn Fn(agent::DestructiveCommand) -> bool + Send + Sync> =
             Arc::new(move |req| {
                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
@@ -557,9 +543,7 @@ impl FolkApp {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .send(GuiEvent::ConfirmBash { req, reply: rtx });
-                if let Some(ref c) = ctx_bash {
-                    c.request_repaint();
-                }
+                wake_bash.notify();
                 loop {
                     if cancel_bash.load(Ordering::Relaxed) {
                         return false;
@@ -571,7 +555,7 @@ impl FolkApp {
                     }
                 }
             });
-        let ctx_bg = self.egui_ctx.clone();
+        let wake_bg = self.wake.clone();
         thread::spawn(move || {
             if let Err(err) = agent::run_goal_loop(
                 &cfg,
@@ -582,9 +566,7 @@ impl FolkApp {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .send(GuiEvent::Agent(e.clone()));
-                    if let Some(ref c) = ctx_bg {
-                        c.request_repaint();
-                    }
+                    wake_bg.notify();
                 },
                 AgentHooks {
                     cancel: Some(cancel),
@@ -603,9 +585,7 @@ impl FolkApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .send(GuiEvent::Done);
-            if let Some(ref c) = ctx_bg {
-                c.request_repaint();
-            }
+            wake_bg.notify();
         });
     }
 
@@ -613,6 +593,7 @@ impl FolkApp {
         self.run_task_inner(task, true);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn retry_last_prompt(&mut self) {
         if self.active_is_running() {
             return;

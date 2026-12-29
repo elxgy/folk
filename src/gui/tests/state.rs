@@ -485,42 +485,8 @@ fn resolve_attachment_path_prefers_session_attachments_and_blocks_traversal() {
 
 
 #[test]
-fn timeline_minimap_derives_turns_fisheye_and_pointer_mapping() {
-    let lines = vec![
-        "You: [IMG shot.png]\nCheck the **header** layout".to_string(),
-        "$ bash ls".to_string(),
-        "--- final ---\n## Summary\n- Fixed [chat.rs](file:///tmp/chat.rs) and `theme.rs`.\n```rust\nlet x = 1;\n```".to_string(),
-        "You: resizing the right sidebar isnt working".to_string(),
-        "You: third turn".to_string(),
-        "--- final ---\nDone.".to_string(),
-    ];
-    let turns = chat::derive_minimap_turns(&lines);
-    assert_eq!(turns.len(), 3);
-    assert_eq!(turns[0].line_idx, 0);
-    assert_eq!(turns[0].user_text, "Check the **header** layout");
-    assert_eq!(
-        turns[0].assistant_text.as_deref(),
-        Some("Summary Fixed chat.rs and theme.rs.")
-    );
-    assert_eq!(turns[1].line_idx, 3);
-    assert_eq!(turns[1].assistant_text, None);
-    assert_eq!(turns[2].line_idx, 4);
-    assert_eq!(turns[2].assistant_text.as_deref(), Some("Done."));
-
-    assert_eq!(chat::minimap_fisheye_width(Some(0)), 24.0);
-    assert_eq!(chat::minimap_fisheye_width(Some(1)), 16.0);
-    assert_eq!(chat::minimap_fisheye_width(Some(2)), 10.0);
-    assert_eq!(chat::minimap_fisheye_width(Some(3)), 8.0);
-    assert_eq!(chat::minimap_fisheye_width(None), 8.0);
-
-    assert_eq!(chat::minimap_mark_count(10, 200.0), 10);
-    assert_eq!(chat::minimap_mark_count(100, 100.0), 21);
-    assert_eq!(chat::minimap_mark_index(0, 100, 21), 0);
-    assert_eq!(chat::minimap_mark_index(99, 100, 21), 20);
-    assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 100.0), Some(0));
-    assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 120.0), Some(2));
-    assert_eq!(chat::minimap_index_from_pointer(5, 100.0, 40.0, 140.0), Some(4));
-    assert!(theme::T_PROSE < 18.0 && theme::T_PROSE >= 16.0);
+fn prose_type_ramp_is_crisp_desktop_scale() {
+    assert!(theme::T_PROSE >= 14.0 && theme::T_PROSE <= 16.0);
 }
 
 

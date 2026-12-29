@@ -1,6 +1,6 @@
 use crate::gui::theme::*;
-use eframe::egui::Color32;
 use folk::json::Value;
+use gpui::Hsla;
 
 #[derive(Clone, Copy)]
 pub(super) struct Data<'a> {
@@ -95,7 +95,7 @@ impl<'a> Data<'a> {
         }
     }
 
-    pub(super) fn tone_color(self, node: &'a Value, key: &str, default: Color32) -> Color32 {
+    pub(super) fn tone_color(self, node: &'a Value, key: &str, default: Hsla) -> Hsla {
         let name = self.string_field(node, key);
         resolve_tone(name.as_deref(), default)
     }
@@ -104,8 +104,8 @@ impl<'a> Data<'a> {
         self,
         node: &'a Value,
         ratio: Option<f32>,
-        default: Color32,
-    ) -> Color32 {
+        default: Hsla,
+    ) -> Hsla {
         if let Some(r) = ratio {
             let pct = (r * 100.0).clamp(0.0, 100.0);
             if let Some(danger) = self.number(node.get("danger_at")) {
@@ -123,7 +123,7 @@ impl<'a> Data<'a> {
     }
 }
 
-pub(super) fn resolve_tone(name: Option<&str>, default: Color32) -> Color32 {
+pub(super) fn resolve_tone(name: Option<&str>, default: Hsla) -> Hsla {
     match name.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("default" | "ink") => theme().ink,
         Some("soft") => theme().soft,

@@ -1,28 +1,11 @@
-// Built-in dual-mode theme palettes.
-use super::{Theme, ThemeInfo};
-use eframe::egui::Color32;
+// Built-in dual-mode theme palettes (exact T3-inspired Storm Slate, Elbe Nocturne,
+// Dresden Lantern, and Obsidian palettes mapped onto GPUI Hsla).
+use super::{rgb, rgba_hex, rgba_u8, Theme, ThemeInfo};
 
-const DEFAULT_CHIP_RADIUS: u8 = 4;
-const DEFAULT_CONTROL_RADIUS: u8 = 6;
-const DEFAULT_CARD_RADIUS: u8 = 8;
-const DEFAULT_MODAL_RADIUS: u8 = 12;
-
-pub(crate) const fn rgb(hex: u32) -> Color32 {
-    Color32::from_rgb(
-        ((hex >> 16) & 0xff) as u8,
-        ((hex >> 8) & 0xff) as u8,
-        (hex & 0xff) as u8,
-    )
-}
-
-fn rgba_hex(hex: u32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        ((hex >> 16) & 0xff) as u8,
-        ((hex >> 8) & 0xff) as u8,
-        (hex & 0xff) as u8,
-        a,
-    )
-}
+const DEFAULT_CHIP_RADIUS: f32 = 4.0;
+const DEFAULT_CONTROL_RADIUS: f32 = 6.0;
+const DEFAULT_CARD_RADIUS: f32 = 8.0;
+const DEFAULT_MODAL_RADIUS: f32 = 12.0;
 
 pub(crate) fn theme_storm_slate_dark() -> Theme {
     Theme {
@@ -50,8 +33,8 @@ pub(crate) fn theme_storm_slate_dark() -> Theme {
         select: rgb(0x2b445e),
         guide_line: rgba_hex(0x5a6f87, 130),
         draft_tint: rgb(0x1c2630),
-        hover_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        chip_subtle: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+        hover_tint: rgba_u8(255, 255, 255, 14),
+        chip_subtle: rgba_u8(255, 255, 255, 26),
         link: rgb(0x5cc5db),
         send_hover: rgb(0x72d1e5),
         primary_fg: rgb(0x0c1720),
@@ -73,11 +56,11 @@ pub(crate) fn theme_storm_slate_dark() -> Theme {
         find_active: rgb(0xe3c578),
         find_row_bg: rgba_hex(0xe3c578, 38),
         sel_line_bg: rgba_hex(0x5cc5db, 40),
-        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        top_sheen: rgba_u8(255, 255, 255, 14),
         track: rgb(0x263344),
         tick: rgb(0xd0dae5),
-        scrim: Color32::from_black_alpha(150),
-        shadow: Color32::from_black_alpha(155),
+        scrim: rgba_u8(0, 0, 0, 150),
+        shadow: rgba_u8(0, 0, 0, 155),
         syn_k: rgb(0xc4aee0),
         syn_s: rgb(0x8dd0b4),
         syn_n: rgb(0xe3c578),
@@ -120,8 +103,8 @@ pub(crate) fn theme_storm_slate_light() -> Theme {
         select: rgb(0xc9dfef),
         guide_line: rgba_hex(0x6e8296, 95),
         draft_tint: rgb(0xf7f4ea),
-        hover_tint: Color32::from_black_alpha(10),
-        chip_subtle: Color32::from_black_alpha(16),
+        hover_tint: rgba_u8(0, 0, 0, 10),
+        chip_subtle: rgba_u8(0, 0, 0, 16),
         link: rgb(0x385a73),
         send_hover: rgb(0x2d4b61),
         primary_fg: rgb(0xffffff),
@@ -143,11 +126,11 @@ pub(crate) fn theme_storm_slate_light() -> Theme {
         find_active: rgb(0xb87614),
         find_row_bg: rgba_hex(0xc48b20, 32),
         sel_line_bg: rgba_hex(0x385a73, 30),
-        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+        top_sheen: rgba_u8(255, 255, 255, 28),
         track: rgb(0xc3d0dc),
         tick: rgb(0x141c26),
-        scrim: Color32::from_black_alpha(64),
-        shadow: Color32::from_black_alpha(36),
+        scrim: rgba_u8(0, 0, 0, 64),
+        shadow: rgba_u8(0, 0, 0, 36),
         syn_k: rgb(0x7a4aa6),
         syn_s: rgb(0x236e50),
         syn_n: rgb(0x82520b),
@@ -374,8 +357,8 @@ pub(crate) fn theme_obsidian_dark() -> Theme {
         select: rgb(0x24334f),
         guide_line: rgba_hex(0x3d3d45, 110),
         draft_tint: rgb(0x1c1b17),
-        hover_tint: Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-        chip_subtle: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+        hover_tint: rgba_u8(255, 255, 255, 8),
+        chip_subtle: rgba_u8(255, 255, 255, 20),
         link: rgb(0x346bf1),
         send_hover: rgb(0x2b5cd6),
         primary_fg: rgb(0xffffff),
@@ -397,11 +380,11 @@ pub(crate) fn theme_obsidian_dark() -> Theme {
         find_active: rgb(0xeea52b),
         find_row_bg: rgba_hex(0xeea52b, 34),
         sel_line_bg: rgba_hex(0x346bf1, 32),
-        top_sheen: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        top_sheen: rgba_u8(255, 255, 255, 10),
         track: rgb(0x2a2a30),
         tick: rgb(0xc8c8ce),
-        scrim: Color32::from_black_alpha(150),
-        shadow: Color32::from_black_alpha(145),
+        scrim: rgba_u8(0, 0, 0, 150),
+        shadow: rgba_u8(0, 0, 0, 145),
         syn_k: rgb(0xe5a0cb),
         syn_s: rgb(0x8bc7a3),
         syn_n: rgb(0xd7b87a),

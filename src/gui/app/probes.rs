@@ -16,13 +16,11 @@ impl FolkApp {
         self.oracle.probe_toast = toast_on_finish;
         let tx = self.oracle.probe_tx.clone();
         let workdir = self.cfg.workdir.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let res = agent::probe_opencode(&workdir);
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -357,7 +355,7 @@ impl FolkApp {
             Some(cfg.api_key.clone())
         };
         let tx = self.server.probe_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         let label = label.to_string();
         thread::spawn(move || {
             let health = agent::fetch_health_timeout(
@@ -419,9 +417,7 @@ impl FolkApp {
                 health,
                 result,
             });
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -436,7 +432,7 @@ impl FolkApp {
         let base = self.cfg.base_url.clone();
         let api_key = (!self.cfg.api_key.is_empty()).then(|| self.cfg.api_key.clone());
         let tx = self.server.basalt_action_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let res = match action {
                 "start" => agent::start_local_basalt().map(|pid| format!("Starting Basalt (PID {pid})…")),
@@ -451,9 +447,7 @@ impl FolkApp {
                     .map(|st| format!("Basalt: {st}")),
             };
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 

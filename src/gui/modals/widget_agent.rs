@@ -1,7 +1,5 @@
-use crate::gui::theme::*;
-use crate::gui::ui_kit::{button, choice_menu, modal_dialog, modal_header, text_input_frame};
-use crate::gui::{FolkApp, RpTab};
-use eframe::egui::{self, Frame, RichText, Vec2};
+// Widget agent request parsing, display formatting, Design Sheet prompt assembly, and command dispatch.
+use crate::gui::app::{FolkApp, RpTab};
 use folk::agent;
 use folk::json::Value;
 
@@ -13,19 +11,17 @@ const ACTION_MARKER: &str = "\n\nAction: ";
 const USAGE: &str =
     "Use /widget to pick a widget, /widget new <request>, or /widget edit <widget-id> <request>.";
 
+#[derive(Clone, Debug)]
 pub(crate) struct WidgetAgentRequest {
-    target: Option<String>,
-    instructions: String,
-    focus: bool,
-    error: Option<String>,
+    pub(crate) target: Option<String>,
+    pub(crate) instructions: String,
+    pub(crate) error: Option<String>,
 }
 
 pub(crate) fn is_widget_agent_request(task: &str) -> bool {
     task.starts_with(REQUEST_PREFIX)
 }
 
-/// Format a widget agent prompt cleanly for the visible chat bubble and thread title,
-/// hiding the injected Widget Design Sheet and tool boilerplate.
 pub(crate) fn format_widget_request_display(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix(REQUEST_PREFIX)?;
     let body = rest.trim_start_matches('\n');
@@ -54,7 +50,7 @@ pub(crate) fn format_widget_request_display(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum WidgetCommand<'a> {
+pub(crate) enum WidgetCommand<'a> {
     Open,
     New(&'a str),
     Edit {
@@ -68,7 +64,7 @@ fn split_word(text: &str) -> (&str, &str) {
     (word, rest.trim())
 }
 
-fn parse_widget_command(args: &str) -> Result<WidgetCommand<'_>, &'static str> {
+pub(crate) fn parse_widget_command(args: &str) -> Result<WidgetCommand<'_>, &'static str> {
     let (action, rest) = split_word(args.trim());
     match action {
         "" => Ok(WidgetCommand::Open),
@@ -99,7 +95,11 @@ fn widget_agent_prompt(target: Option<&str>, instructions: &str) -> String {
     widget_agent_prompt_for(target, false, instructions)
 }
 
-fn widget_agent_prompt_for(target: Option<&str>, is_global: bool, instructions: &str) -> String {
+pub(crate) fn widget_agent_prompt_for(
+    target: Option<&str>,
+    is_global: bool,
+    instructions: &str,
+) -> String {
     let action = if let Some(id) = target {
         let id_json = Value::str(id).to_json();
         let storage_hint = if is_global {
@@ -125,13 +125,10 @@ impl FolkApp {
         self.dialogs.widget_agent_request = Some(WidgetAgentRequest {
             target,
             instructions: String::new(),
-            focus: true,
             error: None,
         });
         self.any_modal_open = true;
-        if let Some(ctx) = &self.egui_ctx {
-            ctx.request_repaint();
-        }
+        self.wake.notify();
     }
 
     pub(crate) fn close_widget_agent_request(&mut self) {
@@ -139,12 +136,12 @@ impl FolkApp {
         self.composer.want_focus = true;
     }
 
-    fn widget_agent_choices(&self) -> Vec<Value> {
+    pub(crate) fn widget_agent_choices(&self) -> Vec<Value> {
         let project = Self::canonical_project_key(&self.cfg.workdir);
         agent::widgets_for_project(&self.rp.custom, &project)
     }
 
-    fn resolve_widget_target(&self, name: &str) -> Result<String, String> {
+    pub(crate) fn resolve_widget_target(&self, name: &str) -> Result<String, String> {
         let id = agent::widget_slug(name);
         if !id.is_empty()
             && self
@@ -187,7 +184,7 @@ impl FolkApp {
         }
     }
 
-    fn send_widget_agent_request(
+    pub(crate) fn send_widget_agent_request(
         &mut self,
         target: Option<&str>,
         instructions: &str,
@@ -214,136 +211,30 @@ impl FolkApp {
         }
         self.open_file = None;
         self.set_rp_tab(RpTab::Overview);
-        if let Some(ctx) = &self.egui_ctx {
-            self.show_workspace_panel(ctx.viewport_rect().width());
-        }
+        self.rp.open = true;
         self.follow = true;
         self.scroll_to_bottom_now = true;
         self.run_task(task);
         Ok(())
     }
 
-    pub(crate) fn widget_agent_window(&mut self, ctx: &egui::Context) {
-        let Some(mut request) = self.dialogs.widget_agent_request.take() else {
-            return;
+    pub(crate) fn submit_widget_agent_request(&mut self) -> bool {
+        let Some(mut req) = self.dialogs.widget_agent_request.take() else {
+            return false;
         };
-        let widgets = self.widget_agent_choices();
-        let mut choices = vec![("New widget", None)];
-        choices.extend(widgets.iter().filter_map(|widget| {
-            let id = widget.get_str("id").filter(|id| !id.is_empty())?;
-            Some((widget.get_str("name").unwrap_or(id), Some(id)))
-        }));
-        let width = (ctx.viewport_rect().width() - 32.0).clamp(240.0, 480.0);
-        let mut close = false;
-        let mut send = false;
-        modal_dialog(ctx, "widget-agent", width, 20, false, |ui, inner_w| {
-            close = modal_header(ui, "Ask agent", "widget-agent-close");
-            ui.add_space(10.0);
-            let selected = request.target.as_deref();
-            let fallback = selected.unwrap_or("New widget");
-            if let Some((_, id)) = choice_menu(
-                ui,
-                "widget-agent-target",
-                fallback,
-                Some(selected),
-                &choices,
-            ) {
-                request.target = id.map(str::to_string);
-                request.error = None;
+        let target = req.target.clone();
+        let instructions = req.instructions.clone();
+        match self.send_widget_agent_request(target.as_deref(), &instructions) {
+            Ok(()) => {
+                self.close_widget_agent_request();
+                true
             }
-            ui.add_space(9.0);
-            let field = ui.make_persistent_id("widget-agent-instructions");
-            let focused = ui.memory(|memory| memory.has_focus(field));
-            let shortcut = focused
-                && !request.instructions.trim().is_empty()
-                && ui.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                });
-            let max_height = (ctx.viewport_rect().height() * 0.3).clamp(64.0, 168.0);
-            let need_scroll = request.instructions.lines().count() > 5 || request.instructions.len() > 240;
-            text_input_frame(focused, false, true).show(ui, |ui| {
-                let mut add_input = |ui: &mut egui::Ui| {
-                    let response = ui.add(
-                        egui::TextEdit::multiline(&mut request.instructions)
-                            .id(field)
-                            .font(f(T_SMALL))
-                            .frame(Frame::NONE)
-                            .hint_text(if request.target.is_some() {
-                                "What should change?"
-                            } else {
-                                "What should the widget show or do?"
-                            })
-                            .desired_rows(4)
-                            .desired_width(ui.available_width()),
-                    );
-                    if request.focus {
-                        response.request_focus();
-                        request.focus = false;
-                    }
-                    if response.changed() {
-                        request.error = None;
-                    }
-                };
-                if need_scroll {
-                    egui::ScrollArea::vertical()
-                        .id_salt("widget-agent-input")
-                        .max_height(max_height)
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(
-                            egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                        )
-                        .show(ui, |ui| add_input(ui));
-                } else {
-                    add_input(ui);
-                }
-            });
-            if let Some(error) = &request.error {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(RichText::new(error).font(f(T_SMALL)).color(theme().red))
-                        .wrap(),
-                );
-            }
-            ui.add_space(10.0);
-            let enabled = !request.instructions.trim().is_empty();
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 32.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    send = ui
-                        .add_enabled_ui(enabled, |ui| {
-                            button(
-                                ui,
-                                "widget-agent-send",
-                                if self.active_is_running() {
-                                    "Queue request"
-                                } else {
-                                    "Send to agent"
-                                },
-                                None,
-                                true,
-                            )
-                        })
-                        .inner;
-                    close |= button(ui, "widget-agent-cancel", "Cancel", None, false);
-                },
-            );
-            send |= shortcut;
-        });
-        if close {
-            self.close_widget_agent_request();
-            return;
-        }
-        if send {
-            match self.send_widget_agent_request(request.target.as_deref(), &request.instructions) {
-                Ok(()) => {
-                    self.close_widget_agent_request();
-                    return;
-                }
-                Err(error) => request.error = Some(error),
+            Err(err) => {
+                req.error = Some(err);
+                self.dialogs.widget_agent_request = Some(req);
+                false
             }
         }
-        self.dialogs.widget_agent_request = Some(request);
     }
 }
 

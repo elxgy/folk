@@ -1,14 +1,11 @@
 //! Cohesive domain sub-structs owned by `FolkApp` so modals, panels, caches,
 //! and background probe state stay grouped and disjointly borrowable.
-use super::{
-    AddProjectOrigin, ProbeDone, ProjectDraft, ProjectSuggestion, RpTab,
-};
-use crate::gui::chat;
+#![allow(dead_code)]
+use super::{AddProjectOrigin, ProbeDone, ProjectDraft, ProjectSuggestion, RpTab};
 use crate::gui::modals::goal::GoalModalRequest;
 use crate::gui::modals::widget_agent::WidgetAgentRequest;
 use crate::gui::right_panel::{self, GitStatusSnapshot};
 use crate::gui::theme::{Appearance, Theme, ThemeInfo};
-use eframe::egui;
 use folk::agent::{self, OracleRequest, UserQuestionRequest};
 use folk::json::Value;
 use folk::snapshots;
@@ -23,14 +20,11 @@ pub(crate) struct ComposerState {
     pub(crate) want_focus: bool,
     pub(crate) reset_undo: bool,
     pub(crate) cursor_end: bool,
-    pub(crate) last_dock_h: Option<f32>,
     pub(crate) popup_dismissed_for: Option<String>,
     pub(crate) slash_sel: usize,
     pub(crate) mention_sel: usize,
     pub(crate) pending_attachments: Vec<agent::Attachment>,
     pub(crate) clipboard_paste_seq: usize,
-    pub(crate) last_paste_event: Option<Instant>,
-    pub(crate) v_key_pressed_seen: bool,
     pub(crate) attach_tx: Sender<Vec<PathBuf>>,
     pub(crate) attach_rx: Receiver<Vec<PathBuf>>,
     pub(crate) attach_ready_tx: Sender<Result<agent::Attachment, String>>,
@@ -38,10 +32,7 @@ pub(crate) struct ComposerState {
     pub(crate) stashed_prompts: Vec<String>,
     pub(crate) stash_popup_open: bool,
     pub(crate) loop_menu_open: bool,
-    pub(crate) loop_menu_anchor: Option<egui::Rect>,
-    pub(crate) loop_menu_card_top: Option<f32>,
     pub(crate) model_menu_open: bool,
-    pub(crate) model_menu_anchor: Option<egui::Rect>,
     pub(crate) last_prompt: Option<String>,
     pub(crate) drafts: HashMap<String, String>,
     pub(crate) drafts_dirty: bool,
@@ -66,9 +57,10 @@ pub(crate) struct SidebarState {
 pub(crate) struct RightPanelState {
     pub(crate) open: bool,
     pub(crate) width: Option<f32>,
-    pub(crate) left: f32,
     pub(crate) dirty: bool,
     pub(crate) tab: RpTab,
+    pub(crate) add_widget_menu_open: bool,
+    pub(crate) open_widget_menu: Option<String>,
     pub(crate) widgets_unseen: bool,
     pub(crate) tasks_collapsed: bool,
     pub(crate) plan_completed_at: HashMap<PathBuf, Instant>,
@@ -151,12 +143,9 @@ pub(crate) struct ThemeUiState {
     pub(crate) theme_id: String,
     pub(crate) appearance: Appearance,
     pub(crate) active_theme: Theme,
-    pub(crate) fonts_ready: bool,
-    pub(crate) styles_done: bool,
 }
 
 pub(crate) struct UiCaches {
-    pub(crate) minimap: (usize, u64, Vec<chat::MinimapTurn>),
     pub(crate) session_cwd: HashMap<PathBuf, (Instant, Option<SystemTime>, Option<String>)>,
     pub(crate) custom_commands: Option<(PathBuf, Instant, Vec<agent::CustomCommand>)>,
     pub(crate) project_file: HashMap<String, (Instant, Option<agent::ProjectConfig>)>,
@@ -164,8 +153,6 @@ pub(crate) struct UiCaches {
     pub(crate) search: HashMap<PathBuf, (Instant, Option<SystemTime>, String, String)>,
     pub(crate) io: HashMap<String, (Instant, String)>,
     pub(crate) dir: HashMap<String, (Instant, Vec<String>, Vec<String>)>,
-    pub(crate) thumb: HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
-    pub(crate) lightbox: HashMap<PathBuf, Option<(egui::TextureHandle, [usize; 2])>>,
 }
 
 pub(crate) struct SettingsUiState {
@@ -187,11 +174,7 @@ pub(crate) struct SettingsUiState {
     pub(crate) project_custom_verify: bool,
     pub(crate) advanced_open: HashSet<String>,
     pub(crate) search: String,
-    pub(crate) focus_search: bool,
-    pub(crate) jump: Option<(String, Instant)>,
-    pub(crate) jump_need_scroll: bool,
     pub(crate) oracle_revealed: bool,
-    pub(crate) reset_scroll: bool,
 }
 
 pub(crate) struct OracleUiState {
@@ -206,9 +189,7 @@ pub(crate) struct OracleUiState {
     pub(crate) catalog: Option<agent::OpenCodeCatalog>,
     pub(crate) probe_error: Option<String>,
     pub(crate) picker_open: bool,
-    pub(crate) picker_anchor: Option<egui::Rect>,
     pub(crate) filter: String,
-    pub(crate) focus_search: bool,
 }
 
 pub(crate) struct WidgetEditorState {
@@ -223,7 +204,6 @@ pub(crate) struct WidgetEditorState {
     pub(crate) command: String,
     pub(crate) refresh_secs: u32,
     pub(crate) error: String,
-    pub(crate) focus: bool,
     pub(crate) test_tx: Sender<(u64, bool, String)>,
     pub(crate) test_rx: Receiver<(u64, bool, String)>,
     pub(crate) test_pending: bool,
@@ -236,7 +216,6 @@ pub(crate) struct CommitModalState {
     pub(crate) message: String,
     pub(crate) unsigned: bool,
     pub(crate) selected: HashSet<String>,
-    pub(crate) focus: bool,
     pub(crate) draft_pending: bool,
     pub(crate) draft_tx: Sender<Result<String, String>>,
     pub(crate) draft_rx: Receiver<Result<String, String>>,
@@ -247,8 +226,6 @@ pub(crate) struct AddProjectState {
     pub(crate) origin: AddProjectOrigin,
     pub(crate) field: String,
     pub(crate) error: String,
-    pub(crate) focus: bool,
-    pub(crate) cursor_end: bool,
     pub(crate) sel: Option<usize>,
     pub(crate) tried_submit: bool,
     pub(crate) suggest_key: String,
@@ -259,30 +236,23 @@ pub(crate) struct PaletteState {
     pub(crate) open: bool,
     pub(crate) query: String,
     pub(crate) sel: usize,
-    pub(crate) focus: bool,
 }
 
 pub(crate) struct ProjectPickerState {
     pub(crate) open: bool,
-    pub(crate) anchor: Option<egui::Rect>,
     pub(crate) query: String,
     pub(crate) sel: usize,
-    pub(crate) focus: bool,
 }
 
 pub(crate) struct ThreadFindState {
     pub(crate) open: bool,
     pub(crate) query: String,
-    pub(crate) focus: bool,
     pub(crate) idx: usize,
-    pub(crate) scroll_to: bool,
-    pub(crate) scroll_to_line_idx: Option<usize>,
 }
 
 pub(crate) struct DialogsState {
     pub(crate) rename_target: Option<PathBuf>,
     pub(crate) rename_text: String,
-    pub(crate) rename_focus: bool,
     pub(crate) confirm_delete: Option<PathBuf>,
     pub(crate) confirm_undo: Option<(PathBuf, snapshots::Snapshot)>,
     pub(crate) confirm_revert: Option<(String, String)>,
@@ -298,6 +268,4 @@ pub(crate) struct DemoState {
     pub(crate) question: Option<(UserQuestionRequest, Vec<bool>, String)>,
     pub(crate) oracle_confirm: Option<OracleRequest>,
     pub(crate) bash_confirm: Option<agent::DestructiveCommand>,
-    pub(crate) minimap_hover: Option<usize>,
-    pub(crate) live_preview: bool,
 }

@@ -1,13 +1,24 @@
-mod changes;
-mod context_meter;
-mod details;
-mod files;
+// Right workspace panel: flat compact T3-style tab strip (`Overview`, `Files`, `Changes`),
+// matching panel controls (`Terminal`, `Panel`), and resizable borderless `t.side` rail.
+pub(crate) mod changes;
+pub(crate) mod files;
 pub(crate) mod git_data;
-mod goal;
-mod subagents;
-mod widget_render;
+pub(crate) mod goal;
+pub(crate) mod overview;
+pub(crate) mod widget_render;
 pub(crate) mod widget_ui;
-mod widgets;
+
+use crate::gui::app::{FolkApp, RpTab};
+use crate::gui::root::FolkRoot;
+use crate::gui::theme::{icon, Ico, Theme, T_MICRO, UI_FONT};
+use crate::gui::ui_kit::icon_btn;
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+
+pub(crate) const RP_DEFAULT_W: f32 = 384.0;
+pub(crate) const RP_MIN_W: f32 = 320.0;
+pub(crate) const RP_MAX_W: f32 = 600.0;
+pub(crate) const RP_FLOOR_W: f32 = 260.0;
+pub(crate) const MIN_CHAT_W: f32 = 380.0;
 
 #[allow(unused_imports)]
 pub(crate) use git_data::{
@@ -15,17 +26,6 @@ pub(crate) use git_data::{
     scan_session_worktrees, spawn_terminal_in, ChangedFile, GitStatusSnapshot, RaceCandidateItem,
     WorktreeItem,
 };
-
-use crate::gui::theme::*;
-use crate::gui::ui_kit;
-use crate::gui::{FolkApp, RpTab};
-use eframe::egui::{self, Frame, Margin, Sense, Stroke, Vec2};
-
-pub(crate) const RP_DEFAULT_W: f32 = 384.0;
-pub(crate) const RP_MIN_W: f32 = 320.0;
-pub(crate) const RP_MAX_W: f32 = 600.0;
-pub(crate) const RP_FLOOR_W: f32 = 260.0;
-pub(crate) const MIN_CHAT_W: f32 = 380.0;
 
 impl FolkApp {
     pub(crate) const RP_DEFAULT_W: f32 = RP_DEFAULT_W;
@@ -45,7 +45,8 @@ impl FolkApp {
         let hi = Self::RP_MAX_W.min(avail).max(0.0);
         let lo = Self::RP_MIN_W.min(hi);
         let want = self
-            .rp.width
+            .rp
+            .width
             .unwrap_or(Self::RP_DEFAULT_W)
             .clamp(lo, hi.max(lo));
         (shown, lo, hi, want)
@@ -71,302 +72,201 @@ impl FolkApp {
         self.rp.open = true;
         self.rp.dirty = true;
     }
-
-    pub(crate) fn right_panel(&mut self, ui: &mut egui::Ui, lo: f32, hi: f32, want: f32) {
-        let viewport = ui.ctx().viewport_rect();
-        let resize_id = ui.make_persistent_id("workspace-panel-resize");
-        let lo_eff = lo.min(hi);
-        let hi_eff = hi.max(lo_eff);
-        let can_resize = hi_eff - lo_eff > 1.0;
-        let mut width = want.clamp(lo_eff, hi_eff);
-        let mut reset_double_clicked = false;
-        if let Some(prev) = ui.read_response(resize_id) {
-            if prev.double_clicked() {
-                width = Self::RP_DEFAULT_W.clamp(lo_eff, hi_eff);
-                self.rp.width = Some(Self::RP_DEFAULT_W);
-                self.rp.dirty = true;
-                reset_double_clicked = true;
-            } else if can_resize && (prev.dragged() || prev.drag_stopped()) {
-                if let Some(pos) = ui
-                    .ctx()
-                    .pointer_latest_pos()
-                    .or_else(|| prev.interact_pointer_pos())
-                {
-                    let next = (viewport.max.x - pos.x).clamp(lo_eff, hi_eff);
-                    width = next;
-                    self.rp.width = Some(next.clamp(Self::RP_FLOOR_W, Self::RP_MAX_W));
-                    self.rp.dirty = true;
-                }
-            }
-        }
-        let resp = egui::Panel::right("workspace-panel")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(width)
-            .frame(Frame::new().fill(theme().side).inner_margin(Margin {
-                left: 12,
-                right: 12,
-                top: 0,
-                bottom: 10,
-            }))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.rp_body(ui);
-            });
-        let panel_rect = resp.response.rect;
-        self.rp.left = panel_rect.min.x;
-        let grab_rect = egui::Rect::from_min_max(
-            egui::pos2(panel_rect.min.x - 4.0, panel_rect.min.y),
-            egui::pos2(panel_rect.min.x + 4.0, panel_rect.max.y),
-        );
-        let hresp = ui.interact(grab_rect, resize_id, Sense::click_and_drag());
-        if hresp.hovered() || hresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        if hresp.double_clicked() && !reset_double_clicked {
-            self.rp.width = Some(Self::RP_DEFAULT_W);
-            self.rp.dirty = true;
-            ui.ctx().request_discard("rp-reset");
-        } else if can_resize && (hresp.dragged() || hresp.drag_stopped()) {
-            if let Some(pos) = ui
-                .ctx()
-                .pointer_latest_pos()
-                .or_else(|| hresp.interact_pointer_pos())
-            {
-                let next = (viewport.max.x - pos.x).clamp(lo_eff, hi_eff);
-                if (next - width).abs() > 0.25 {
-                    self.rp.width = Some(next.clamp(Self::RP_FLOOR_W, Self::RP_MAX_W));
-                    self.rp.dirty = true;
-                    ui.ctx().request_discard("rp-resize");
-                }
-            }
-        }
-        let border_x = panel_rect.min.x + 0.5;
-        let (stroke_w, stroke_col) = if !self.any_modal_open && hresp.dragged() {
-            (2.0, with_alpha(theme().link, 190))
-        } else if !self.any_modal_open && hresp.hovered() {
-            (2.0, theme().hover_strong)
-        } else {
-            return;
-        };
-        // Paint divider on Background layer so it stays strictly behind modal-scrim (Order::Middle).
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Background, resize_id))
-            .line_segment(
-                [
-                    egui::pos2(border_x, panel_rect.min.y),
-                    egui::pos2(border_x, panel_rect.max.y),
-                ],
-                Stroke::new(stroke_w, stroke_col),
-            );
-    }
-
-    fn rp_body(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let plan = self.current_session_plan(ui.ctx());
-
-        let changed_count = self
-            .git.status
-            .as_ref()
-            .filter(|g| g.workdir == self.cfg.workdir)
-            .map(|g| g.changed.len())
-            .unwrap_or(0);
-        let (wt_count, race_count) = match self.cfg.session_dir.clone() {
-            Some(sd) => {
-                self.request_worktrees_refresh(&sd, false);
-                self.git.session_artifacts_cache
-                    .as_ref()
-                    .filter(|(cached_sd, _, _, _)| cached_sd == &sd)
-                    .map(|(_, _, wt, rc)| (wt.len(), rc.len()))
-                    .unwrap_or((0, 0))
-            }
-            None => (0, 0),
-        };
-        let changes_total = changed_count + wt_count + race_count;
-        let tabs = [
-            (
-                "Overview",
-                Ico::LayoutGrid,
-                None,
-                self.rp.widgets_unseen,
-                RpTab::Overview,
-            ),
-            ("Files", Ico::Folder, None, false, RpTab::Files),
-            (
-                "Changes",
-                Ico::FileDiff,
-                Some(changes_total),
-                false,
-                RpTab::Changes,
-            ),
-        ];
-        let (bar, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
-        let menu = egui::Rect::from_center_size(
-            egui::pos2(bar.right() - 12.0, bar.center().y),
-            Vec2::splat(24.0),
-        );
-        let tab_space = egui::Rect::from_min_max(
-            egui::pos2(bar.left(), bar.center().y - 12.0),
-            egui::pos2(menu.left() - 5.0, bar.center().y + 12.0),
-        );
-        if let Some(next_tab) = ui_kit::panel_tabs(ui, &tabs, self.rp.tab, tab_space) {
-            self.set_rp_tab(next_tab);
-        }
-        self.rp_workspace_menu(ui, menu);
-        ui.add_space(6.0);
-
-        let body_h = ui.available_height().max(80.0);
-        match self.rp.tab {
-            RpTab::Overview => self.rp_overview(ui, body_h, &plan),
-            RpTab::Files => self.rp_files_tab(ui, body_h),
-            RpTab::Changes => self.rp_changes_tab(ui, body_h),
-        }
-    }
-
-    fn rp_overview(&mut self, ui: &mut egui::Ui, height: f32, plan: &[folk::json::Value]) {
-        let project = Self::canonical_project_key(&self.cfg.workdir);
-        let goal = self.current_session_goal();
-        let subagents = self.collect_overview_subagents();
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("rp-overview", self.cfg.session_dir.as_deref(), &project))
-            .max_height(height)
-            .auto_shrink([false, false]);
-        if std::mem::take(&mut self.rp.overview_scroll_to_top) {
-            scroll = scroll.vertical_scroll_offset(0.0);
-        }
-        scroll.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            self.rp_context_meter(ui);
-            if let Some(ref g) = goal {
-                ui.add_space(10.0);
-                self.rp_goal(ui, g);
-            }
-            if !plan.is_empty() {
-                ui.add_space(10.0);
-                self.rp_tasks(ui, plan);
-            }
-            if !subagents.is_empty() {
-                ui.add_space(10.0);
-                self.rp_subagents(ui, &subagents);
-            }
-            ui.add_space(14.0);
-            self.rp_widgets(ui, &project);
-        });
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::widget_render::strip_html_tags;
-    use super::*;
-    use folk::agent::Config;
-    use folk::json::Value;
-    use std::fs;
+impl FolkRoot {
+    pub(crate) fn render_right_panel(
+        &mut self,
+        width: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = self.app.rp.tab;
+        let chg_files = self
+            .app
+            .git
+            .status
+            .as_ref()
+            .filter(|g| g.workdir == self.app.cfg.workdir)
+            .map(|g| g.changed.len())
+            .unwrap_or(0);
+        let art_n = self
+            .app
+            .git
+            .session_artifacts_cache
+            .as_ref()
+            .filter(|(sd, _, _, _)| self.app.cfg.session_dir.as_ref() == Some(sd))
+            .map(|(_, _, wts, rcs)| wts.len() + rcs.len())
+            .unwrap_or(0);
+        let changes_badge = chg_files + art_n;
+        let widgets_unseen = self.app.rp.widgets_unseen;
+        let show_icons = width >= 352.0;
+        let show_term = width >= 310.0;
 
-    #[test]
-    fn widget_render_helpers_preserve_generics() {
-        assert_eq!(strip_html_tags("<div>Vec<String></div>"), "Vec<String>");
-    }
+        let tab_btn = |id: &'static str,
+                       label: &'static str,
+                       ico: Ico,
+                       count: Option<usize>,
+                       unseen: bool,
+                       active: bool,
+                       target: RpTab,
+                       cx: &mut Context<Self>| {
+            let fg = if active { t.ink } else { t.muted };
+            let ico_col = if active { t.ink } else { t.faint };
+            let pad_x = if show_icons { 8.0 } else { 7.0 };
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(pad_x))
+                .rounded(px(t.r_ctrl))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .bg(if active {
+                    t.sel_side
+                } else {
+                    gpui::transparent_black()
+                })
+                .hover(move |s| {
+                    s.bg(if active { t.sel_side } else { t.hover_side })
+                        .text_color(t.ink)
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.app.set_rp_tab(target);
+                        cx.notify();
+                    }),
+                )
+                .when(show_icons, |d| d.child(icon(ico, 12.5, ico_col)))
+                .child(
+                    div()
+                        .text_size(px(T_MICRO))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(fg)
+                        .child(label),
+                )
+                .when(unseen && !active, |d| {
+                    d.child(div().size(px(4.5)).rounded(px(99.0)).bg(t.link))
+                })
+                .when_some(count.filter(|c| *c > 0), |d, c| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if active { t.soft } else { t.faint })
+                            .child(SharedString::from(c.to_string())),
+                    )
+                })
+        };
 
-    #[test]
-    fn right_panel_groups_context_tasks_and_widgets_in_the_default_view() {
-        let dir = std::env::temp_dir().join(format!("folk-rp-tabs-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(dir.join("src"));
-        let _ = fs::write(dir.join("README.md"), "# Title\n- item 1\n- [x] done\n");
-        let _ = fs::write(dir.join("src/lib.rs"), "pub fn hi() {}\n");
+        let top_bar = div()
+            .h(px(52.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .child(tab_btn(
+                        "rp-t-ov",
+                        "Overview",
+                        Ico::LayoutGrid,
+                        None,
+                        widgets_unseen,
+                        tab == RpTab::Overview,
+                        RpTab::Overview,
+                        cx,
+                    ))
+                    .child(tab_btn(
+                        "rp-t-fi",
+                        "Files",
+                        Ico::Folder,
+                        None,
+                        false,
+                        tab == RpTab::Files,
+                        RpTab::Files,
+                        cx,
+                    ))
+                    .child(tab_btn(
+                        "rp-t-ch",
+                        "Changes",
+                        Ico::FileDiff,
+                        Some(changes_badge),
+                        false,
+                        tab == RpTab::Changes,
+                        RpTab::Changes,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .when(show_term, |d| {
+                        d.child(
+                            icon_btn("rp-term", Ico::Terminal, 28.0, 14.5, false, false, t)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Err(e) = spawn_terminal_in(&this.app.cfg.workdir) {
+                                            this.app.toast(&e, true);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        icon_btn("rp-hide", Ico::Panel, 28.0, 15.0, false, false, t)
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.rp.open = false;
+                                    this.app.rp.dirty = true;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
 
-        let mut cfg = Config::default();
-        cfg.base_url = "http://127.0.0.1:1/v1".to_string();
-        cfg.workdir = dir.clone();
-        let session = dir.join("session");
-        fs::create_dir_all(&session).unwrap();
-        fs::write(
-            session.join("plan.json"),
-            r#"[{"goal":"Review the changes","status":"in_progress"}]"#,
-        )
-        .unwrap();
-        let mut app = FolkApp::new(cfg);
-        app.cfg.session_dir = Some(session);
-        assert_eq!(app.rp.tab, RpTab::Overview);
-        app.rp.open = true;
-        app.server.ctx_window = 200_000;
-        app.rp.ctx_tokens = 42_000;
-        app.git.status = Some(GitStatusSnapshot {
-            workdir: dir.clone(),
-            branch: "main".to_string(),
-            changed: vec![
-                ChangedFile {
-                    rel: "src/lib.rs".into(),
-                    status: "M".into(),
-                    added: 12,
-                    removed: 3,
-                },
-                ChangedFile {
-                    rel: "README.md".into(),
-                    status: "A".into(),
-                    added: 4,
-                    removed: 0,
-                },
-            ],
-        });
-        let canon = FolkApp::canonical_project_key(&dir);
-        app.rp.custom = vec![
-            Value::obj(vec![
-                ("id".into(), Value::str("readme")),
-                ("name".into(), Value::str("README")),
-                ("kind".into(), Value::str("text")),
-                ("file".into(), Value::str("README.md")),
-                ("project".into(), Value::str(canon)),
-            ]),
-            Value::obj(vec![
-                ("id".into(), Value::str("src-tree")),
-                ("name".into(), Value::str("Source")),
-                ("kind".into(), Value::str("filetree")),
-                ("root".into(), Value::str("src")),
-                ("project".into(), Value::str("")),
-            ]),
-        ];
+        let body = match tab {
+            RpTab::Overview => self.render_rp_overview(t, cx),
+            RpTab::Files => self.render_rp_files(t, cx),
+            RpTab::Changes => self.render_rp_changes(t, cx),
+        };
 
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
-        for tab in [RpTab::Overview, RpTab::Files, RpTab::Changes] {
-            app.set_rp_tab(tab);
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(screen);
-            let mut out = ctx.run_ui(raw, |ui| {
-                let (shown, lo, hi, want) = app.rp_layout(1440.0);
-                assert!(shown);
-                app.right_panel(ui, lo, hi, want);
-                egui::CentralPanel::default().show(ui, |_| {});
-            });
-            out.textures_delta.clear();
-            for label in ["Context", "System & prompt", "Tasks", "Widgets"] {
-                let visible = out.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
-                });
-                assert_eq!(
-                    visible,
-                    tab == RpTab::Overview,
-                    "{label} in panel tab {tab:?}"
-                );
-            }
-        }
-
-        // The empty tab leaves templates in the widget editor.
-        app.rp.custom.clear();
-        app.set_rp_tab(RpTab::Overview);
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(screen);
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.right_panel(ui, 320.0, 600.0, 384.0);
-            egui::CentralPanel::default().show(ui, |_| {});
-        });
-        assert!(out.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Ask Folk for a widget or choose a template.")
-        }));
-        out.textures_delta.clear();
-
-        let _ = fs::remove_dir_all(&dir);
+        div()
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(t.side)
+            .font_family(UI_FONT)
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(
+                div()
+                    .id("rp-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_rp)
+                    .child(body),
+            )
+            .into_any_element()
     }
 }

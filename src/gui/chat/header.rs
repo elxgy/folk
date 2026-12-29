@@ -1,402 +1,308 @@
-use crate::gui::RpTab;
-// Borderless T3-inspired top chat header: clean project/thread breadcrumb on the left,
-// quiet ghost utility icon buttons, context gauge, and model switcher trigger on the right.
-use crate::gui::persistence::session_title;
-use crate::gui::theme::*;
-use crate::gui::ui_kit;
-use crate::gui::FolkApp;
-use eframe::egui::{self, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense, Vec2};
+// Borderless 52px T3-inspired top chat header: clean project/thread breadcrumb on the left,
+// compact context badge (when right panel hidden), Basalt/model switcher pill, and panel toggles.
+use crate::gui::app::RpTab;
+use crate::gui::persistence::{project_name, session_title};
+use crate::gui::root::FolkRoot;
+use crate::gui::theme::{
+    collapse_ws, fmt_tokens_compact, icon, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL, T_UI, UI_FONT,
+};
+use crate::gui::ui_kit::{arc_spinner, icon_btn, monogram_tile};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 
-impl FolkApp {
-    pub(crate) fn header(&mut self, ui: &mut egui::Ui, rp_shown: bool) {
-        let h_pad = if ui.ctx().viewport_rect().width() < 640.0 {
-            14
-        } else {
-            24
+impl FolkRoot {
+    pub(crate) fn render_header(
+        &mut self,
+        rp_shown: bool,
+        vw: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let wd = self.app.cfg.workdir.display().to_string();
+        let base_raw = project_name(Some(&wd));
+        let raw_title = self
+            .app
+            .cfg
+            .session_dir
+            .clone()
+            .and_then(|d| {
+                let t_str = self
+                    .app
+                    .cached(format!("title:{d:?}"), || session_title(&d).unwrap_or_default());
+                if t_str.is_empty() { None } else { Some(t_str) }
+            })
+            .or_else(|| {
+                self.app
+                    .lines
+                    .iter()
+                    .find_map(|l| l.strip_prefix("You: ").map(collapse_ws))
+            })
+            .unwrap_or_else(|| "New thread".to_string());
+
+        let wd_eff = self.app.cfg.workdir.clone();
+        let (eff_val, _) = self.app.effective_reasoning_effort_for(&wd_eff);
+        let effort_tag = match eff_val.trim().to_ascii_lowercase().as_str() {
+            "" => String::new(),
+            "low" => " · Low".to_string(),
+            "high" => " · High".to_string(),
+            "xhigh" | "max" => " · Max".to_string(),
+            other => format!(" · {other}"),
         };
-        egui::Panel::top("head")
-            .exact_size(56.0)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(theme().bg).inner_margin(Margin {
-                left: h_pad,
-                right: h_pad,
-                top: 12,
-                bottom: 12,
-            }))
-            .show(ui, |ui| {
-                let row_avail = ui.available_width();
-                let vw = ui.ctx().viewport_rect().width();
-                let wd = self.cfg.workdir.display().to_string();
-                let base_raw = std::path::Path::new(&wd)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| wd.clone());
-                let show_base_crumb = row_avail >= 520.0;
-                let base_max = (row_avail * 0.24).clamp(72.0, 200.0);
-                let base = if show_base_crumb {
-                    ellipsize(ui.ctx(), &base_raw, f(T_SMALL), base_max)
-                } else {
-                    String::new()
-                };
-                let base_w = if show_base_crumb {
-                    measure_text_w(ui, &base, f(T_SMALL)) + 18.0
-                } else {
-                    0.0
-                };
-                let wd_eff = self.cfg.workdir.clone();
-                let (eff_val, _) = self.effective_reasoning_effort_for(&wd_eff);
-                let effort_tag = match eff_val.trim().to_ascii_lowercase().as_str() {
-                    "" => String::new(),
-                    "low" => " · Low".to_string(),
-                    "high" => " · High".to_string(),
-                    "xhigh" | "max" => " · Max".to_string(),
-                    other => format!(" · {other}"),
-                };
-                let h_opt = self.server.health.as_ref();
-                let is_loading = h_opt.map(|h| h.loading || h.starting).unwrap_or(false);
-                let is_asleep = h_opt.map(|h| h.asleep).unwrap_or(false);
-                let is_unloaded = h_opt
-                    .map(|h| h.is_basalt && !h.loaded && !h.loading && !h.starting && !h.asleep)
-                    .unwrap_or(false);
-                let model_pill_txt = if is_loading {
-                    match h_opt.and_then(|h| h.percent) {
-                        Some(pct) => format!("Loading {pct}%…"),
-                        None => "Starting…".to_string(),
-                    }
-                } else if is_asleep {
-                    format!("{} · asleep", self.server.model)
-                } else if is_unloaded {
-                    format!("{} · unloaded", self.server.model)
-                } else {
-                    format!("{}{}", self.server.model, effort_tag)
-                };
-                let icons_w = if self.side.open { 70.0 } else { 108.0 };
-                let ctx_label = if self.server.ctx_window > 0 && !rp_shown && row_avail >= 360.0 {
-                    let ratio = (self.rp.ctx_tokens as f32 / self.server.ctx_window as f32).clamp(0.0, 1.0);
-                    let pct = (ratio * 100.0).round() as u32;
-                    if row_avail >= 920.0 {
-                        format!("{pct}% · {}", fmt_tokens_compact(self.rp.ctx_tokens))
+
+        let h_opt = self.app.server.health.as_ref();
+        let is_loading = h_opt.map(|h| h.loading || h.starting).unwrap_or(false);
+        let is_asleep = h_opt.map(|h| h.asleep).unwrap_or(false);
+        let is_unloaded = h_opt
+            .map(|h| h.is_basalt && !h.loaded && !h.loading && !h.starting && !h.asleep)
+            .unwrap_or(false);
+
+        let (dot_color, model_pill_txt) = if is_loading {
+            let txt = match h_opt.and_then(|h| h.percent) {
+                Some(pct) => format!("Loading {pct}%…"),
+                None => "Starting…".to_string(),
+            };
+            (t.warn, txt)
+        } else if is_asleep {
+            (t.warn, format!("{} · asleep", self.app.server.model))
+        } else if is_unloaded {
+            (t.muted, format!("{} · unloaded", self.app.server.model))
+        } else if self.app.server.ok {
+            (t.ok, format!("{}{}", self.app.server.model, effort_tag))
+        } else if self.app.server.probed_once {
+            (t.red, format!("{} · offline", self.app.server.model))
+        } else {
+            (t.muted, format!("{}{}", self.app.server.model, effort_tag))
+        };
+
+        let ctx_chip: Option<(String, gpui::Hsla)> = if self.app.server.ctx_window > 0 && !rp_shown {
+            let ratio = (self.app.rp.ctx_tokens as f32 / self.app.server.ctx_window as f32)
+                .clamp(0.0, 1.0);
+            let pct = (ratio * 100.0).round() as u32;
+            let col = if ratio >= 0.90 {
+                t.red
+            } else if ratio >= 0.80 {
+                t.warn
+            } else {
+                t.muted
+            };
+            let lbl = if vw >= 920.0 {
+                format!("{pct}% · {}", fmt_tokens_compact(self.app.rp.ctx_tokens))
+            } else {
+                format!("{pct}%")
+            };
+            Some((lbl, col))
+        } else {
+            None
+        };
+
+        let phase = self.spinner_phase();
+        let side_w = if self.app.side.open { self.app.side.width } else { 0.0 };
+        let rp_w = if rp_shown { self.app.rp.width.unwrap_or(384.0) } else { 0.0 };
+        let center_w = (vw - side_w - rp_w).max(200.0);
+        let pad_x = if center_w < 540.0 { 12.0 } else { 20.0 };
+
+        let is_empty_draft = self.app.cfg.session_dir.is_none() && self.app.lines.is_empty();
+        let proj_key = crate::gui::app::FolkApp::canonical_project_key(&self.app.cfg.workdir);
+
+        // Left side: optional sidebar open button, clickable project crumb / thread title
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .when(!self.app.side.open, |d| {
+                d.child(
+                    icon_btn("hdr-sidebar", Ico::Sidebar, 28.0, 15.5, false, false, t)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.app.side.open = true;
+                                this.app.side.dirty = true;
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("hdr-proj-crumb")
+                    .cursor_pointer()
+                    .rounded(px(t.r_chip))
+                    .hover(|s| s.text_color(t.ink))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let _ = this.app.open_new_thread(&proj_key);
+                            cx.notify();
+                        }),
+                    )
+                    .child(monogram_tile(&base_raw, 20.0, t))
+                    .when(center_w >= 480.0, |d| {
+                        d.child(
+                            div()
+                                .max_w(px(160.0))
+                                .truncate()
+                                .text_size(px(T_SMALL))
+                                .text_color(t.muted)
+                                .child(SharedString::from(base_raw)),
+                        )
+                    }),
+            )
+            .when(center_w >= 480.0, |d| {
+                d.child(div().text_size(px(T_SMALL)).text_color(t.faint).child("/"))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(T_UI))
+                    .font_weight(if is_empty_draft {
+                        FontWeight::NORMAL
                     } else {
-                        format!("{pct}%")
-                    }
-                } else {
-                    String::new()
-                };
-                let ctx_tw = if ctx_label.is_empty() {
-                    0.0
-                } else {
-                    measure_text_w(ui, &ctx_label, f(T_CAPTION))
-                };
-                let ctx_w = if ctx_label.is_empty() {
-                    0.0
-                } else {
-                    16.0 + ctx_tw + 18.0
-                };
-                let show_monogram = row_avail >= icons_w + 110.0;
-                let left_prefix_w = if show_monogram { 27.0 } else { 0.0 } + base_w;
-                let pill_budget = (row_avail
-                    - left_prefix_w
-                    - icons_w
-                    - if ctx_w > 0.0 { ctx_w + 6.0 } else { 0.0 }
-                    - 22.0)
-                    .max(38.0);
-                let model_pill_cap = if row_avail < 460.0 {
-                    (pill_budget - 44.0).clamp(0.0, 148.0)
-                } else {
-                    (pill_budget - 44.0).clamp(0.0, 230.0)
-                };
-                let shown_pill = if self.server.model.is_empty() || model_pill_cap < 24.0 {
-                    String::new()
-                } else {
-                    ellipsize(ui.ctx(), &model_pill_txt, fm(T_MICRO), model_pill_cap)
-                };
-                let shown_pill_tw = if shown_pill.is_empty() {
-                    0.0
-                } else {
-                    measure_text_w(ui, &shown_pill, fm(T_MICRO))
-                };
-                let pill_total_w = if self.server.model.is_empty() {
-                    0.0
-                } else if shown_pill.is_empty() {
-                    38.0
-                } else {
-                    shown_pill_tw + 44.0
-                };
-                let model_w = pill_total_w;
-                let right_reserve =
-                    14.0 + icons_w + model_w + if ctx_w > 0.0 { 8.0 + ctx_w } else { 0.0 } + 16.0;
-                let title_max = (row_avail - left_prefix_w - right_reserve).max(0.0);
-                let raw_title = self
-                    .cfg
-                    .session_dir
-                    .clone()
-                    .and_then(|d| {
-                        let t = self.cached(format!("title:{d:?}"), || {
-                            session_title(&d).unwrap_or_default()
-                        });
-                        if t.is_empty() { None } else { Some(t) }
+                        FontWeight::MEDIUM
                     })
-                    .or_else(|| {
-                        self.lines
-                            .iter()
-                            .find_map(|l| l.strip_prefix("You: ").map(collapse_ws))
+                    .text_color(if is_empty_draft { t.muted } else { t.ink })
+                    .child(SharedString::from(raw_title)),
+            );
+
+        // Right side: optional context chip, model switcher pill, right-panel toggle, optional settings
+        let model_open = self.app.composer.model_menu_open;
+        let mut right = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0));
+
+        if let Some((lbl, col)) = ctx_chip {
+            right = right.child(
+                div()
+                    .id("hdr-ctx-chip")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(t.r_ctrl))
+                    .bg(t.raised)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover_side))
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app.set_rp_tab(RpTab::Overview);
+                            this.app.show_workspace_panel(vw);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(col)
+                            .child(SharedString::from(lbl)),
+                    ),
+            );
+        }
+
+        if !self.app.server.model.is_empty() {
+            right = right.child(
+                div()
+                    .id("hdr-model-pill")
+                    .h(px(28.0))
+                    .max_w(px(240.0))
+                    .px(px(10.0))
+                    .rounded(px(t.r_ctrl))
+                    .bg(if model_open { t.sel_side } else { t.raised })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(if model_open { t.sel_side } else { t.hover_side }))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.app.composer.model_menu_open;
+                            this.app.close_all_popups();
+                            this.app.composer.model_menu_open = next;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if is_loading || self.app.server.basalt_action_pending {
+                        arc_spinner(11.0, 1.5, phase, t.warn).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.5))
+                            .rounded(px(99.0))
+                            .flex_shrink_0()
+                            .bg(dot_color)
+                            .into_any_element()
                     })
-                    .unwrap_or_else(|| "New thread".to_string());
-                let title = if title_max >= 28.0 {
-                    ellipsize(ui.ctx(), &raw_title, fm(T_UI), title_max)
-                } else {
-                    String::new()
-                };
-                ui.allocate_ui_with_layout(
-                    Vec2::new(row_avail, 32.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(7.0, 0.0);
-                            if show_monogram {
-                                let (tr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                paint_monogram_tile(
-                                    ui.painter(),
-                                    tr,
-                                    &base_raw,
-                                    T_CAPTION,
-                                    theme().r_chip,
-                                );
-                            }
-                            if show_base_crumb {
-                                ui.label(
-                                    RichText::new(&base).font(f(T_SMALL)).color(theme().muted),
-                                );
-                                if !title.is_empty() {
-                                    ui.label(
-                                        RichText::new("/").font(f(T_SMALL)).color(theme().faint),
-                                    );
-                                }
-                            }
-                            if !title.is_empty() {
-                                ui.label(RichText::new(title).font(fm(T_UI)).color(theme().ink));
-                            }
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                            if !self.side.open {
-                                let (grect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                                if ui_kit::icon_button_at(
-                                    ui,
-                                    grect,
-                                    "hdr-settings",
-                                    Ico::Gear,
-                                    18.0,
-                                    self.settings.open,
-                                    false,
-                                    true,
-                                    "Settings (Ctrl+,)",
-                                ) {
-                                    if self.settings.open {
-                                        self.close_settings();
-                                    } else {
-                                        self.open_settings();
-                                    }
-                                }
-                            }
-                            let ptip = if rp_shown {
-                                "Hide workspace panel (Ctrl+Shift+B)"
-                            } else if self.rp.open {
-                                "Workspace panel needs room — click to close the sidebar (Ctrl+B)"
-                            } else {
-                                "Show workspace panel (Ctrl+Shift+B)"
-                            };
-                            let (irect0, _) =
-                                ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                            if ui_kit::icon_button_at(
-                                ui,
-                                irect0,
-                                "hdr-panel",
-                                Ico::Panel,
-                                18.0,
-                                false,
-                                false,
-                                true,
-                                ptip,
-                            ) {
-                                self.toggle_workspace_panel(vw);
-                            }
-                            let (crect0, _) =
-                                ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                            if ui_kit::icon_button_at(
-                                ui,
-                                crect0,
-                                "hdr-sidebar",
-                                Ico::Sidebar,
-                                18.0,
-                                false,
-                                false,
-                                true,
-                                "Toggle sidebar (Ctrl+B)",
-                            ) {
-                                self.side.open = !self.side.open;
-                                self.side.dirty = true;
-                            }
-                            if !self.server.model.is_empty() {
-                                ui.add_space(4.0);
-                                if !ctx_label.is_empty() {
-                                    let ratio = (self.rp.ctx_tokens as f32 / self.server.ctx_window as f32)
-                                        .clamp(0.0, 1.0);
-                                    let pct = (ratio * 100.0).round() as u32;
-                                    let ring_col = if ratio >= 0.9 {
-                                        theme().red
-                                    } else if ratio >= 0.75 {
-                                        theme().warn
-                                    } else {
-                                        theme().link
-                                    };
-                                    let fg = if ratio >= 0.75 {
-                                        ring_col
-                                    } else {
-                                        theme().muted
-                                    };
-                                    let (cr, cresp) = ui.allocate_exact_size(
-                                        Vec2::new(16.0 + ctx_tw + 18.0, 32.0),
-                                        Sense::click(),
-                                    );
-                                    let cresp =
-                                        cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    let active = cresp.hovered() || cresp.has_focus();
-                                    if active {
-                                        ui.painter().rect_filled(
-                                            cr,
-                                            CornerRadius::same(theme().r_ctrl),
-                                            theme().hover_side,
-                                        );
-                                    }
-                                    if cresp.has_focus() {
-                                        focus_ring(ui, cr, theme().r_ctrl);
-                                    }
-                                    paint_context_ring(
-                                        ui.painter(),
-                                        egui::pos2(cr.min.x + 13.0, cr.center().y),
-                                        5.5,
-                                        ratio,
-                                        1.8,
-                                        theme().track,
-                                        ring_col,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(cr.min.x + 25.0, cr.center().y),
-                                        Align2::LEFT_CENTER,
-                                        &ctx_label,
-                                        f(T_CAPTION),
-                                        if active { theme().ink } else { fg },
-                                    );
-                                    let tip = format!(
-                                        "Context: {}{} / {} tokens ({pct}%)\nClick to open context breakdown",
-                                        if self.rp.ctx_measured { "" } else { "~" },
-                                        fmt_k(self.rp.ctx_tokens),
-                                        fmt_k(self.server.ctx_window),
-                                    );
-                                    if cresp.on_hover_text(tip).clicked() {
-                                        self.show_workspace_panel(vw);
-                                        self.set_rp_tab(RpTab::Overview);
-                                        self.rp.ctx_expanded = true;
-                                        self.rp.overview_scroll_to_top = true;
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                                // Quiet ghost model/effort/preset switcher pill
-                                let (pr, presp) = ui.allocate_exact_size(
-                                    Vec2::new(pill_total_w, 32.0),
-                                    Sense::click(),
-                                );
-                                let hovered = presp.hovered() || presp.has_focus();
-                                if self.composer.model_menu_open || hovered {
-                                    ui.painter().rect_filled(
-                                        pr,
-                                        CornerRadius::same(theme().r_ctrl),
-                                        if self.composer.model_menu_open {
-                                            theme().sel_side
-                                        } else {
-                                            theme().hover_side
-                                        },
-                                    );
-                                }
-                                let dot_col = if is_loading || is_asleep || is_unloaded {
-                                    theme().warn
-                                } else if !self.server.probed_once {
-                                    theme().faint
-                                } else if self.server.ok {
-                                    theme().ok
-                                } else {
-                                    theme().red
-                                };
-                                ui.painter().circle_filled(
-                                    egui::pos2(pr.min.x + 12.0, pr.center().y),
-                                    3.5,
-                                    dot_col,
-                                );
-                                ui.painter().text(
-                                    egui::pos2(pr.min.x + 22.0, pr.center().y),
-                                    Align2::LEFT_CENTER,
-                                    &shown_pill,
-                                    fm(T_MICRO),
-                                    if self.composer.model_menu_open || hovered {
-                                        theme().ink
-                                    } else {
-                                        theme().soft
-                                    },
-                                );
-                                stroke_icon(
-                                    ui.painter(),
-                                    egui::pos2(pr.max.x - 12.0, pr.center().y),
-                                    14.0,
-                                    Ico::ChevDown,
-                                    if self.composer.model_menu_open || hovered {
-                                        theme().soft
-                                    } else {
-                                        theme().muted
-                                    },
-                                );
-                                if presp.has_focus() {
-                                    focus_ring(ui, pr, theme().r_ctrl);
-                                }
-                                let effort_disp = if eff_val.trim().is_empty() {
-                                    "server default".to_string()
-                                } else {
-                                    eff_val.clone()
-                                };
-                                self.composer.model_menu_anchor = Some(pr);
-                                if presp
-                                    .on_hover_text(format!(
-                                        "Switch model / effort / preset · {} · {} · reasoning: {}",
-                                        self.cfg.base_url,
-                                        if is_loading {
-                                            "loading model"
-                                        } else if is_asleep {
-                                            "asleep (VRAM freed)"
-                                        } else if is_unloaded {
-                                            "model unloaded (VRAM free)"
-                                        } else if self.server.probe_pending {
-                                            "probing…"
-                                        } else if self.server.ok {
-                                            "reachable"
-                                        } else {
-                                            "unreachable"
-                                        },
-                                        effort_disp
-                                    ))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    let next_open = !self.composer.model_menu_open;
-                                    self.close_all_popups();
-                                    self.composer.model_menu_open = next_open;
-                                    self.composer.model_menu_anchor = Some(pr);
-                                }
-                            }
-                        });
-                    },
-                );
-            });
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(T_MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.ink)
+                            .child(SharedString::from(model_pill_txt)),
+                    )
+                    .child(icon(Ico::ChevDown, 12.0, t.muted)),
+            );
+        }
+
+        if !rp_shown {
+            right = right.child(
+                icon_btn("hdr-panel", Ico::Panel, 28.0, 15.0, false, false, t).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.app.toggle_workspace_panel(vw);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        if !self.app.side.open {
+            right = right.child(
+                icon_btn(
+                    "hdr-settings",
+                    Ico::Gear,
+                    28.0,
+                    16.0,
+                    self.app.settings.open,
+                    false,
+                    t,
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.app.settings.open {
+                            this.app.close_settings();
+                        } else {
+                            this.app.open_settings();
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        div()
+            .w_full()
+            .h(px(52.0))
+            .flex_shrink_0()
+            .bg(t.bg)
+            .px(px(pad_x))
+            .font_family(UI_FONT)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(left)
+            .child(right)
+            .into_any_element()
     }
 }

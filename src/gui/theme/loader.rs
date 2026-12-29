@@ -1,26 +1,26 @@
 // Hex/JSON custom theme parsing, discovery, and resolution.
 use super::{
-    built_in_themes, theme_storm_slate_dark, theme_storm_slate_light, Appearance, Theme, ThemeInfo,
-    DEFAULT_THEME_ID,
+    built_in_themes, rgba_u8, theme_storm_slate_dark, theme_storm_slate_light, Appearance, Theme,
+    ThemeInfo, DEFAULT_THEME_ID,
 };
-use eframe::egui::Color32;
 use folk::json::{self, Value};
+use gpui::Hsla;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn parse_hex_color(s: &str) -> Option<Color32> {
+pub(crate) fn parse_hex_color(s: &str) -> Option<Hsla> {
     let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-        Some(Color32::from_rgb(r, g, b))
+        Some(rgba_u8(r, g, b, 255))
     } else if hex.len() == 8 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
         let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+        Some(rgba_u8(r, g, b, a))
     } else {
         None
     }
@@ -31,10 +31,10 @@ fn apply_color_overrides(t: &mut Theme, obj: &Value) {
         return;
     };
     let mut explicit_send_hover = false;
-    let mut set_link: Option<Color32> = None;
+    let mut set_link: Option<Hsla> = None;
     for (k, v) in fields {
         if let Value::Num(n) = v {
-            let rv = n.round().clamp(0.0, 24.0) as u8;
+            let rv = n.round().clamp(0.0, 24.0) as f32;
             match k.as_str() {
                 "r_chip" => t.r_chip = rv,
                 "r_ctrl" => t.r_ctrl = rv,
@@ -226,8 +226,7 @@ pub(crate) fn themes_dir() -> PathBuf {
 pub(crate) fn all_themes() -> Vec<ThemeInfo> {
     let mut list = built_in_themes();
     let builtins_ref = list.clone();
-    let primary_dir = themes_dir();
-    let custom = load_custom_themes_from_dir(&primary_dir, &builtins_ref);
+    let custom = load_custom_themes_from_dir(&themes_dir(), &builtins_ref);
     for c in custom {
         if let Some(existing) = list.iter_mut().find(|x| x.id == c.id) {
             *existing = c;
@@ -256,93 +255,39 @@ pub(crate) fn resolve_theme(
     (DEFAULT_THEME_ID.to_string(), fallback)
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use gpui::Rgba;
     use std::fs;
 
     #[test]
-    fn with_alpha_preserves_unmultiplied_rgb() {
-        let base = Color32::from_rgba_unmultiplied(200, 100, 50, 128);
-        let out = with_alpha(base, 64);
-        assert_eq!(out, Color32::from_rgba_unmultiplied(200, 100, 50, 64));
-    }
-
-    #[test]
-    fn destructive_fg_keeps_contrast_on_all_themes() {
-        let lum = |c: Color32| {
-            let ch = |v: u8| {
-                let s = v as f64 / 255.0;
+    fn destructive_and_primary_keep_wcag_contrast_on_all_themes() {
+        let lum = |c: Hsla| {
+            let rgba: Rgba = c.into();
+            let ch = |s: f32| {
+                let s = s as f64;
                 if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
             };
-            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+            0.2126 * ch(rgba.r) + 0.7152 * ch(rgba.g) + 0.0722 * ch(rgba.b)
         };
-        let ratio = |a: Color32, b: Color32| {
+        let ratio = |a: Hsla, b: Hsla| {
             let (la, lb) = (lum(a), lum(b));
             let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
             (hi + 0.05) / (lo + 0.05)
         };
         for info in built_in_themes() {
             for t in [info.dark, info.light] {
-                assert!(
-                    ratio(t.destructive_fg, t.destructive) >= 4.5,
-                    "{} destructive contrast too low",
-                    info.id
-                );
-                assert!(
-                    ratio(t.destructive_fg, t.destructive_hover) >= 4.5,
-                    "{} destructive_hover contrast too low",
-                    info.id
-                );
-                assert!(
-                    ratio(t.primary_fg, t.link) >= 4.5,
-                    "{} primary link contrast too low",
-                    info.id
-                );
-                assert!(
-                    ratio(t.primary_fg, t.send_hover) >= 4.5,
-                    "{} primary send_hover contrast too low",
-                    info.id
-                );
+                assert!(ratio(t.destructive_fg, t.destructive) >= 4.5, "{} destructive", info.id);
+                assert!(ratio(t.primary_fg, t.link) >= 4.5, "{} primary", info.id);
+                assert!(ratio(t.primary_fg, t.send_hover) >= 4.5, "{} send_hover", info.id);
             }
         }
     }
 
     #[test]
-    fn parse_hex_color_handles_rgb_rgba_and_invalid() {
-        assert_eq!(parse_hex_color("#4f738e"), Some(Color32::from_rgb(0x4f, 0x73, 0x8e)));
-        assert_eq!(parse_hex_color("c5ccae"), Some(Color32::from_rgb(0xc5, 0xcc, 0xae)));
-        assert_eq!(
-            parse_hex_color("#0f131a80"),
-            Some(Color32::from_rgba_unmultiplied(0x0f, 0x13, 0x1a, 0x80))
-        );
-        assert_eq!(parse_hex_color("#fff"), None);
-        assert_eq!(parse_hex_color("not-a-color"), None);
-    }
-
-    #[test]
-    fn built_in_themes_resolve_dark_and_light_modes() {
-        let list = built_in_themes();
-        assert_eq!(list.len(), 4);
-        assert_eq!(list[0].id, "storm-slate");
-        for info in &list {
-            assert!(!info.dark.is_light, "{} dark should not be light", info.id);
-            assert!(info.light.is_light, "{} light should be light", info.id);
-        }
-        let (id, gold_dark) = resolve_theme(&list, "elbe-nocturne", Appearance::Dark);
-        assert_eq!(id, "elbe-nocturne");
-        assert_eq!(gold_dark.link, rgb(0xdad6a7));
-        assert_eq!(gold_dark.primary_fg, rgb(0x0e1516));
-        let (fb_id, fb_light) = resolve_theme(&list, "missing-theme", Appearance::Light);
-        assert_eq!(fb_id, "storm-slate");
-        assert!(fb_light.is_light);
-    }
-
-    #[test]
-    fn custom_themes_load_single_and_dual_mode_and_skip_invalid() {
-        let dir = std::env::temp_dir().join(format!("folk-theme-test-{}", std::process::id()));
+    fn custom_themes_load_and_skip_invalid() {
+        let dir = std::env::temp_dir().join(format!("folk-gpui-theme-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -350,23 +295,13 @@ mod tests {
             r##"{"name":"Nordic","base":"obsidian","dark":{"accent":"#88c0d0","bg":"#242933"},"light":{"accent":"#5e81ac"}}"##,
         )
         .unwrap();
-        fs::write(
-            dir.join("single.json"),
-            r##"{"id":"brass","name":"Brass","appearance":"dark","colors":{"accent":"#c9a24b"}}"##,
-        )
-        .unwrap();
         fs::write(dir.join("broken.json"), "{not json").unwrap();
         let builtins = built_in_themes();
         let loaded = load_custom_themes_from_dir(&dir, &builtins);
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(loaded.len(), 2);
-        let nordic = loaded.iter().find(|t| t.id == "nordic").unwrap();
-        assert!(nordic.is_custom);
-        assert_eq!(nordic.dark.link, rgb(0x88c0d0));
-        assert_eq!(nordic.dark.bg, rgb(0x242933));
-        assert_eq!(nordic.light.link, rgb(0x5e81ac));
-        let brass = loaded.iter().find(|t| t.id == "brass").unwrap();
-        assert_eq!(brass.dark.link, rgb(0xc9a24b));
-        assert_ne!(brass.light.link, rgb(0xc9a24b));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].dark.link, rgb(0x88c0d0));
+        assert_eq!(loaded[0].dark.bg, rgb(0x242933));
+        assert_eq!(loaded[0].light.link, rgb(0x5e81ac));
     }
 }

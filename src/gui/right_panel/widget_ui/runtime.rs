@@ -1,10 +1,7 @@
-use super::render::{self, Action};
-use crate::gui::right_panel::widgets::WidgetAction;
-use crate::gui::theme::*;
-use eframe::egui::{self, RichText};
-use folk::agent::{
-    self, is_global_widget, resolve_widget_asset_file, validate_widget_view,
-};
+// Pure widget data/layout/SVG provider runtime driven by `RepaintWake` (zero egui dependency).
+#![allow(dead_code)]
+use crate::gui::app::RepaintWake;
+use folk::agent::{self, is_global_widget, resolve_widget_asset_file, validate_widget_view};
 use folk::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,16 +17,16 @@ const MAX_RUNNING_PROVIDERS: usize = 4;
 const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct ProviderKey {
-    id: String,
+pub(crate) struct ProviderKey {
+    pub(crate) id: String,
     /// `Some(workdir)` for project-scoped widgets; `None` for global widgets so live data and
     /// user enablement persist seamlessly across project switches.
-    scope_dir: Option<PathBuf>,
-    command: String,
+    pub(crate) scope_dir: Option<PathBuf>,
+    pub(crate) command: String,
 }
 
 impl ProviderKey {
-    fn new(workdir: &Path, widget: &Value) -> Option<Self> {
+    pub(crate) fn new(workdir: &Path, widget: &Value) -> Option<Self> {
         let command = widget.get_str("cmd")?.trim();
         if command.is_empty() {
             return None;
@@ -84,6 +81,16 @@ struct SvgAsset {
     content: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ProviderStatus {
+    pub(crate) enabled: bool,
+    pub(crate) running: bool,
+    pub(crate) has_ever_run: bool,
+    pub(crate) updated: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) command: String,
+}
+
 type ProviderResult = (ProviderKey, Result<Value, String>);
 
 pub(crate) struct NativeWidgets {
@@ -110,7 +117,12 @@ impl Default for NativeWidgets {
 }
 
 impl NativeWidgets {
-    pub(in crate::gui::right_panel) fn drain(&mut self, widgets: &[Value]) {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    pub(crate) fn drain(&mut self, widgets: &[Value]) -> bool {
+        let mut changed = false;
         self.providers.retain(|key, _| {
             widgets.iter().any(|widget| {
                 widget.get_str("kind") == Some("ui")
@@ -134,17 +146,32 @@ impl NativeWidgets {
                     }
                     Err(error) => provider.error = Some(error),
                 }
+                changed = true;
             }
         }
+        changed
     }
 
-    pub(in crate::gui::right_panel) fn enabled(&self, workdir: &Path, widget: &Value) -> bool {
+    pub(crate) fn enabled(&self, workdir: &Path, widget: &Value) -> bool {
         ProviderKey::new(workdir, widget)
             .and_then(|key| self.providers.get(&key))
             .is_some_and(|provider| provider.enabled)
     }
 
-    pub(in crate::gui::right_panel) fn pause(&mut self, workdir: &Path, widget: &Value) {
+    pub(crate) fn enable(&mut self, wake: &RepaintWake, workdir: &Path, widget: &Value) {
+        if let Some(key) = ProviderKey::new(workdir, widget) {
+            let provider = self
+                .providers
+                .entry(key.clone())
+                .or_insert_with(empty_provider);
+            provider.enabled = true;
+            provider.refresh_requested = true;
+            provider.error = None;
+            self.tick(wake, workdir, &key, interval(widget));
+        }
+    }
+
+    pub(crate) fn pause(&mut self, workdir: &Path, widget: &Value) {
         if let Some(provider) =
             ProviderKey::new(workdir, widget).and_then(|key| self.providers.get_mut(&key))
         {
@@ -153,12 +180,7 @@ impl NativeWidgets {
         }
     }
 
-    pub(in crate::gui::right_panel) fn refresh(
-        &mut self,
-        ctx: &egui::Context,
-        workdir: &Path,
-        widget: &Value,
-    ) {
+    pub(crate) fn refresh(&mut self, wake: &RepaintWake, workdir: &Path, widget: &Value) {
         if let Some(key) = ProviderKey::new(workdir, widget) {
             if let Some(provider) = self
                 .providers
@@ -167,119 +189,76 @@ impl NativeWidgets {
             {
                 if !self.running.contains(&key) {
                     provider.refresh_requested = true;
-                    self.tick(ctx, workdir, &key, interval(widget));
+                    self.tick(wake, workdir, &key, interval(widget));
                 }
             }
         }
     }
 
-    pub(in crate::gui::right_panel) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        workdir: &Path,
-        widget: &Value,
-    ) -> Option<WidgetAction> {
+    pub(crate) fn poll_due(&mut self, wake: &RepaintWake, workdir: &Path, widgets: &[Value]) -> bool {
+        let mut launched = false;
+        for widget in widgets {
+            if widget.get_str("kind") != Some("ui") {
+                continue;
+            }
+            if let Some(key) = ProviderKey::new(workdir, widget) {
+                let was_running = self.running.contains(&key);
+                self.tick(wake, workdir, &key, interval(widget));
+                if !was_running && self.running.contains(&key) {
+                    launched = true;
+                }
+            }
+        }
+        launched
+    }
+
+    pub(crate) fn data_for(&self, workdir: &Path, widget: &Value) -> Value {
+        ProviderKey::new(workdir, widget)
+            .and_then(|key| self.providers.get(&key))
+            .map(|p| p.data.clone())
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn status_for(&self, workdir: &Path, widget: &Value) -> Option<ProviderStatus> {
+        let key = ProviderKey::new(workdir, widget)?;
+        let provider = self.providers.get(&key);
+        Some(ProviderStatus {
+            enabled: provider.is_some_and(|p| p.enabled),
+            running: self.running.contains(&key),
+            has_ever_run: provider.is_some(),
+            updated: provider.is_some_and(|p| p.updated.is_some()),
+            error: provider.and_then(|p| p.error.clone()),
+            command: key.command,
+        })
+    }
+
+    pub(crate) fn resolve_view(&mut self, workdir: &Path, widget: &Value) -> Result<Value, String> {
         let is_global = is_global_widget(widget);
         let file = widget.get_str("file").filter(|file| !file.is_empty());
         if let Some(file) = file {
-            self.check_layout_file(ui.ctx(), workdir, is_global, file);
-        }
-        let lookup = file.map(|file| AssetKey::new(workdir, is_global, file));
-        let view = match lookup.as_ref().and_then(|key| self.layout_files.get(key)) {
-            Some(entry) => match &entry.view {
-                Ok(view) => view.clone(),
-                Err(error) => {
-                    status(ui, error, true);
-                    return None;
-                }
-            },
-            None => widget.get("view")?.clone(),
-        };
-        if lookup.is_none() {
-            if let Err(error) = validate_widget_view(&view) {
-                status(ui, &error, true);
-                return None;
+            self.check_layout_file(workdir, is_global, file);
+            let lookup = AssetKey::new(workdir, is_global, file);
+            if let Some(entry) = self.layout_files.get(&lookup) {
+                return entry.view.clone();
             }
         }
-
-        let key = ProviderKey::new(workdir, widget);
-        let data = key
-            .as_ref()
-            .and_then(|key| self.providers.get(key))
-            .map(|provider| provider.data.clone())
-            .unwrap_or(Value::Null);
-        let ctx = ui.ctx().clone();
-        let mut load_svg = |svg_rel: &str| self.load_svg_file(&ctx, workdir, is_global, svg_rel);
-        let action = render::render(ui, &view, &data, true, &mut load_svg);
-        let provider = key.as_ref().and_then(|key| self.providers.get(key));
-        if let Some(key) = key {
-            ui.add_space(6.0);
-            let enabled = provider.is_some_and(|provider| provider.enabled);
-            let running = self.running.contains(&key);
-            if enabled {
-                if let Some(error) = provider.and_then(|provider| provider.error.as_deref()) {
-                    status(ui, error, true);
-                } else if provider.is_some_and(|provider| provider.updated.is_none()) {
-                    status(
-                        ui,
-                        if running {
-                            "Loading data…"
-                        } else {
-                            "Waiting for data…"
-                        },
-                        false,
-                    );
-                }
-                if matches!(action, Some(Action::Refresh)) && !running {
-                    if let Some(provider) = self.providers.get_mut(&key) {
-                        provider.refresh_requested = true;
-                    }
-                }
-            } else {
-                let label = if provider.is_some() {
-                    "Resume data"
-                } else {
-                    "Run data command"
-                };
-                if render::ghost_button(ui, label, Some(&key.command)) {
-                    let provider = self
-                        .providers
-                        .entry(key.clone())
-                        .or_insert_with(empty_provider);
-                    provider.enabled = true;
-                    provider.refresh_requested = true;
-                    provider.error = None;
-                }
-            }
-            self.tick(ui.ctx(), workdir, &key, interval(widget));
-        }
-
-        match action? {
-            Action::Refresh => None,
-            Action::Url(url) if web_url(&url) => Some(WidgetAction::OpenUrl(url)),
-            Action::Url(_) => Some(WidgetAction::Error("Use an HTTP or HTTPS link".into())),
-            Action::File(file, line) => match workspace_file(workdir, is_global, &file) {
-                Ok(path) => Some(WidgetAction::OpenFile(path, file, line)),
-                Err(error) => Some(WidgetAction::Error(error)),
-            },
-            Action::Compose(text) => Some(WidgetAction::Compose(text)),
-        }
+        let view = widget
+            .get("view")
+            .ok_or_else(|| "Missing widget view layout".to_string())?
+            .clone();
+        validate_widget_view(&view)?;
+        Ok(view)
     }
 
-    fn load_svg_file(
+    pub(crate) fn load_svg_file(
         &mut self,
-        ctx: &egui::Context,
         workdir: &Path,
         is_global: bool,
         file: &str,
     ) -> Option<String> {
         let lookup = AssetKey::new(workdir, is_global, file);
         if let Some(entry) = self.svg_files.get(&lookup) {
-            if let Some(wait) = LAYOUT_CHECK_INTERVAL
-                .checked_sub(entry.checked.elapsed())
-                .filter(|w| !w.is_zero())
-            {
-                ctx.request_repaint_after(wait);
+            if entry.checked.elapsed() < LAYOUT_CHECK_INTERVAL {
                 return entry.content.clone();
             }
         }
@@ -293,7 +272,11 @@ impl NativeWidgets {
         let next = match loaded {
             Some((path, modified, length)) => {
                 if let Some(prev) = self.svg_files.get_mut(&lookup) {
-                    if prev.path == path && prev.modified == modified && modified.is_some() && prev.length == length {
+                    if prev.path == path
+                        && prev.modified == modified
+                        && modified.is_some()
+                        && prev.length == length
+                    {
                         prev.checked = checked;
                         return prev.content.clone();
                     }
@@ -329,7 +312,7 @@ impl NativeWidgets {
 
     fn tick(
         &mut self,
-        ctx: &egui::Context,
+        wake: &RepaintWake,
         workdir: &Path,
         key: &ProviderKey,
         interval: Duration,
@@ -349,11 +332,7 @@ impl NativeWidgets {
                 return;
             }
             if let Some(updated) = provider.updated {
-                if let Some(wait) = interval
-                    .checked_sub(updated.elapsed())
-                    .filter(|wait| !wait.is_zero())
-                {
-                    ctx.request_repaint_after(wait);
+                if updated.elapsed() < interval {
                     return;
                 }
             }
@@ -364,20 +343,19 @@ impl NativeWidgets {
         provider.refresh_requested = false;
         self.running.insert(key.clone());
         let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let wake = wake.clone();
         let run_dir = command_workdir(workdir, key.scope_dir.is_none(), &key.command);
         let workspace = workdir.to_path_buf();
         let key = key.clone();
         thread::spawn(move || {
             let data = run_data_command(&run_dir, &workspace, &key.command);
             let _ = tx.send((key, data));
-            ctx.request_repaint();
+            wake.notify();
         });
     }
 
-    pub(in crate::gui) fn file_preview(
+    pub(crate) fn file_preview(
         &mut self,
-        ctx: &egui::Context,
         workdir: &Path,
         is_global: bool,
         file: &str,
@@ -385,7 +363,7 @@ impl NativeWidgets {
         if !file.ends_with(".json") {
             return None;
         }
-        self.check_layout_file(ctx, workdir, is_global, file);
+        self.check_layout_file(workdir, is_global, file);
         self.layout_files
             .get(&AssetKey::new(workdir, is_global, file))?
             .view
@@ -393,24 +371,13 @@ impl NativeWidgets {
             .ok()
     }
 
-    fn check_layout_file(
-        &mut self,
-        ctx: &egui::Context,
-        workdir: &Path,
-        is_global: bool,
-        file: &str,
-    ) {
+    fn check_layout_file(&mut self, workdir: &Path, is_global: bool, file: &str) {
         let lookup = AssetKey::new(workdir, is_global, file);
-        if let Some(wait) = self
-            .layout_files
-            .get(&lookup)
-            .and_then(|entry| LAYOUT_CHECK_INTERVAL.checked_sub(entry.checked.elapsed()))
-            .filter(|wait| !wait.is_zero())
-        {
-            ctx.request_repaint_after(wait);
-            return;
+        if let Some(entry) = self.layout_files.get(&lookup) {
+            if entry.checked.elapsed() < LAYOUT_CHECK_INTERVAL {
+                return;
+            }
         }
-        ctx.request_repaint_after(LAYOUT_CHECK_INTERVAL);
         let checked = Instant::now();
         let result = workspace_file(workdir, is_global, file).and_then(|path| {
             let meta = fs::metadata(&path).map_err(|err| err.to_string())?;
@@ -478,20 +445,7 @@ fn interval(widget: &Value) -> Duration {
     )
 }
 
-fn status(ui: &mut egui::Ui, text: &str, error: bool) {
-    let shown = truncate(text, 200);
-    ui.add(
-        egui::Label::new(RichText::new(shown).font(f(T_CAPTION)).color(if error {
-            theme().red
-        } else {
-            theme().muted
-        }))
-        .wrap(),
-    )
-    .on_hover_text(text);
-}
-
-pub(in crate::gui::right_panel) fn workspace_file(
+pub(crate) fn workspace_file(
     workdir: &Path,
     is_global: bool,
     file: &str,
@@ -513,7 +467,7 @@ fn read_layout(path: &Path) -> Result<Value, String> {
     Ok(view)
 }
 
-pub(in crate::gui) fn workspace_layout(
+pub(crate) fn workspace_layout(
     workdir: &Path,
     is_global: bool,
     file: &str,
@@ -524,11 +478,7 @@ pub(in crate::gui) fn workspace_layout(
 /// Resolve the working directory for running a widget's shell command.
 /// Global commands referencing `.folk/widgets/...` run from the parent of `~/.folk`
 /// (typically `$HOME`) when the active workspace does not have its own `.folk/widgets`.
-pub(in crate::gui) fn command_workdir(
-    workdir: &Path,
-    is_global: bool,
-    command: &str,
-) -> PathBuf {
+pub(crate) fn command_workdir(workdir: &Path, is_global: bool, command: &str) -> PathBuf {
     if !is_global {
         return workdir.to_path_buf();
     }
@@ -548,7 +498,7 @@ pub(in crate::gui) fn command_workdir(
     workdir.to_path_buf()
 }
 
-fn web_url(url: &str) -> bool {
+pub(crate) fn web_url(url: &str) -> bool {
     url.strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .is_some_and(|rest| {
@@ -556,12 +506,7 @@ fn web_url(url: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-fn test_data_command(workdir: &Path, command: &str) -> Result<Value, String> {
-    run_data_command(workdir, workdir, command)
-}
-
-pub(in crate::gui) fn test_data_command_for_scope(
+pub(crate) fn test_data_command_for_scope(
     workdir: &Path,
     is_global: bool,
     command: &str,
@@ -613,28 +558,7 @@ fn run_data_command(run_dir: &Path, workspace: &Path, command: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::modals::new_widget::{SYSTEM_COMMAND, SYSTEM_LAYOUT};
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn system_monitor_template_produces_the_data_its_layout_binds() {
-        let view = json::parse(SYSTEM_LAYOUT).unwrap();
-        validate_widget_view(&view).unwrap();
-        let data = test_data_command(Path::new("/tmp"), SYSTEM_COMMAND).unwrap();
-        assert!((0.0..=100.0).contains(&data.get_num("memory").unwrap()));
-        assert!(data.get_num("load").unwrap() >= 0.0);
-        assert!(test_data_command(Path::new("/tmp"), "printf '[]'").is_err());
-
-        let gpu_view = json::parse(crate::gui::modals::new_widget::GPU_VRAM_LAYOUT).unwrap();
-        validate_widget_view(&gpu_view).unwrap();
-        let gpu_data =
-            test_data_command(Path::new("/tmp"), crate::gui::modals::new_widget::GPU_VRAM_COMMAND)
-                .unwrap();
-        assert!(gpu_data.get_str("name").is_some());
-        assert!(gpu_data.get_num("used_gb").is_some());
-        assert!(gpu_data.get_num("total_gb").is_some());
-    }
 
     #[test]
     fn provider_requires_enablement_and_keeps_projects_and_commands_separate() {
@@ -645,8 +569,8 @@ mod tests {
         let workdir = Path::new("/tmp");
         let key = ProviderKey::new(workdir, &project_view).unwrap();
         let mut runtime = NativeWidgets::default();
-        let ctx = egui::Context::default();
-        runtime.refresh(&ctx, workdir, &project_view);
+        let wake = RepaintWake::new();
+        runtime.refresh(&wake, workdir, &project_view);
         assert!(runtime.running.is_empty());
 
         runtime.providers.insert(
@@ -656,7 +580,7 @@ mod tests {
                 ..empty_provider()
             },
         );
-        runtime.refresh(&ctx, workdir, &project_view);
+        runtime.refresh(&wake, workdir, &project_view);
         assert!(runtime.running.contains(&key));
         assert!(!runtime.enabled(Path::new("/"), &project_view));
         let next = json::parse(
@@ -673,7 +597,6 @@ mod tests {
         );
         assert!(runtime.running.is_empty());
 
-        // Global widget stays enabled across project switches, but still resets if cmd changes.
         let global_view = json::parse(
             r#"{"id":"sys","kind":"ui","project":"","cmd":"printf '{\"ok\":true}'"}"#,
         )
@@ -703,10 +626,9 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let file = folder.join("view.json");
         fs::write(&file, r#"{"version":1,"type":"text","text":"First"}"#).unwrap();
-        let ctx = egui::Context::default();
         let mut runtime = NativeWidgets::default();
         let asset_key = AssetKey::new(&folder, false, "view.json");
-        runtime.check_layout_file(&ctx, &folder, false, "view.json");
+        runtime.check_layout_file(&folder, false, "view.json");
         assert_eq!(
             runtime.layout_files[&asset_key]
                 .view
@@ -721,7 +643,7 @@ mod tests {
         )
         .unwrap();
         runtime.layout_files.get_mut(&asset_key).unwrap().checked -= LAYOUT_CHECK_INTERVAL;
-        runtime.check_layout_file(&ctx, &folder, false, "view.json");
+        runtime.check_layout_file(&folder, false, "view.json");
         assert_eq!(
             runtime.layout_files[&asset_key]
                 .view
@@ -759,11 +681,8 @@ mod tests {
         .unwrap();
 
         let spec = format!(".folk/widgets/{fname}");
-        let ctx = egui::Context::default();
         let mut runtime = NativeWidgets::default();
-        // Project-scoped must NOT find the global ~/.folk/widgets file inside an unrelated workspace.
         assert!(workspace_layout(&workspace, false, &spec).is_err());
-        // Global-scoped resolves `.folk/widgets/...`, `widgets/...`, and `~/.folk/widgets/...`.
         for candidate in [
             spec.clone(),
             format!("widgets/{fname}"),
@@ -774,11 +693,10 @@ mod tests {
             assert_eq!(loaded.get_str("text"), Some("Global GPU 14.5 GB"));
         }
         let preview = runtime
-            .file_preview(&ctx, &workspace, true, &spec)
+            .file_preview(&workspace, true, &spec)
             .expect("global file preview");
         assert_eq!(preview.get_str("text"), Some("Global GPU 14.5 GB"));
 
-        // Global data command receives FOLK_WIDGETS_DIR and FOLK_WORKSPACE.
         let data = test_data_command_for_scope(
             &workspace,
             true,

@@ -21,13 +21,11 @@ impl FolkApp {
         self.git.pending = true;
         let wd = self.cfg.workdir.clone();
         let tx = self.git.tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let snap = fetch_git_status(&wd);
             let _ = tx.send(snap);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -40,7 +38,6 @@ impl FolkApp {
             .map(|g| g.changed.iter().map(|cf| cf.rel.clone()).collect())
             .unwrap_or_default();
         self.commit.open = true;
-        self.commit.focus = true;
     }
 
     pub(crate) fn draft_commit_message(&mut self) {
@@ -56,7 +53,7 @@ impl FolkApp {
         let model = self.cfg.model.clone();
         let api_key = (!self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.trim().to_string());
         let tx = self.commit.draft_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         self.commit.draft_pending = true;
         thread::spawn(move || {
             let res = (|| -> Result<String, String> {
@@ -131,9 +128,7 @@ impl FolkApp {
                 }
             })();
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -309,7 +304,7 @@ impl FolkApp {
         };
         let tx = self.composer.attach_tx.clone();
         let cwd = self.cfg.workdir.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let mut cmd = std::process::Command::new(picker);
             match picker {
@@ -351,9 +346,7 @@ impl FolkApp {
                         .collect();
                     if !paths.is_empty() {
                         let _ = tx.send(paths);
-                        if let Some(c) = ctx_opt {
-                            c.request_repaint();
-                        }
+                        wake.notify();
                     }
                 }
             }
@@ -368,13 +361,11 @@ impl FolkApp {
             .unwrap_or_else(|| std::env::temp_dir().join(format!("folk-pending-{}", std::process::id())));
         let path_owned = path.to_path_buf();
         let tx = self.composer.attach_ready_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let res = agent::prepare_file_attachment(&target_dir, &path_owned);
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -439,9 +430,8 @@ impl FolkApp {
         buf.lock().ok().map(|g| g.clone()).filter(|v| !v.is_empty())
     }
 
-    pub(crate) fn paste_color_image(&mut self, img: Arc<egui::ColorImage>) {
-        let [w, h] = img.resolution();
-        if w == 0 || h == 0 {
+    pub(crate) fn paste_image_bytes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
             return;
         }
         let target_dir = self
@@ -454,30 +444,12 @@ impl FolkApp {
         self.composer.clipboard_paste_seq += 1;
         let next_idx = self.composer.clipboard_paste_seq;
         let tx = self.composer.attach_ready_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
-            let mut rgba = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
-            for px in img.pixels().iter() {
-                rgba.extend_from_slice(&px.to_srgba_unmultiplied());
-            }
-            let res = match image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
-                Some(buf) => {
-                    let mut png_bytes = Vec::new();
-                    let mut cursor = std::io::Cursor::new(&mut png_bytes);
-                    match buf.write_to(&mut cursor, image::ImageFormat::Png) {
-                        Ok(()) => {
-                            let name = format!("clipboard-{next_idx}.png");
-                            agent::save_image_bytes(&target_dir, &name, &png_bytes)
-                        }
-                        Err(e) => Err(format!("cannot encode pasted image: {e}")),
-                    }
-                }
-                None => Err("invalid pasted image dimensions".to_string()),
-            };
+            let name = format!("clipboard-{next_idx}.png");
+            let res = agent::save_image_bytes(&target_dir, &name, &bytes);
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -490,7 +462,7 @@ impl FolkApp {
         self.composer.clipboard_paste_seq += 1;
         let next_idx = self.composer.clipboard_paste_seq;
         let tx = self.composer.attach_ready_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             const MIMES: [(&str, &str); 4] = [
                 ("image/png", "png"),
@@ -549,9 +521,7 @@ impl FolkApp {
             let name = format!("clipboard-{next_idx}.{ext}");
             let res = agent::save_image_bytes(&target_dir, &name, &bytes);
             let _ = tx.send(res);
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 
@@ -572,14 +542,12 @@ impl FolkApp {
         self.git.worktree_pending = true;
         let sd_owned = sd.to_path_buf();
         let tx = self.git.worktree_tx.clone();
-        let ctx_opt = self.egui_ctx.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let wts = right_panel::scan_session_worktrees(&sd_owned);
             let rcs = right_panel::scan_race_candidates(&sd_owned);
             let _ = tx.send((sd_owned, wts, rcs));
-            if let Some(c) = ctx_opt {
-                c.request_repaint();
-            }
+            wake.notify();
         });
     }
 }
