@@ -1,0 +1,184 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn parse_porcelain_files(status: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in status.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let raw = line[3..].trim();
+        let path = raw.split(" -> ").last().unwrap_or(raw).trim();
+        let path = path.trim_matches('"');
+        if !path.is_empty() {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+pub(super) type DirtyMap = HashMap<String, (String, u64, u128, u64)>;
+
+pub(super) fn git_dirty_fingerprint(workdir: &Path) -> DirtyMap {
+    let mut map = HashMap::new();
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["status", "--porcelain", "-uall"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = line[..2].to_string();
+        for rel in parse_porcelain_files(line) {
+            let full = workdir.join(&rel);
+            let (len, mtime_ns, hash) = match fs::metadata(&full) {
+                Ok(m) => {
+                    let len = m.len();
+                    let mtime_ns = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let hash = if m.is_file() && len <= 512 * 1024 {
+                        fs::read(&full)
+                            .map(|b| crate::agent::transcript::fnv1a64(&b))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (len, mtime_ns, hash)
+                }
+                Err(_) => (0, 0, 0),
+            };
+            map.insert(rel, (xy.clone(), len, mtime_ns, hash));
+        }
+    }
+    map
+}
+
+pub(super) fn changed_files_between_maps(before: &DirtyMap, after: &DirtyMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, fp) in after {
+        if before.get(path) != Some(fp) {
+            out.push(path.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+pub(super) fn is_git_repo(workdir: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub(super) fn git_diff_summary(workdir: &Path, max_chars: usize) -> String {
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["diff", "--stat", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let patch = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["diff", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let combined = if diff.trim().is_empty() {
+        patch
+    } else {
+        format!("{diff}\n{patch}")
+    };
+    if combined.chars().count() <= max_chars {
+        combined
+    } else {
+        let kept: String = combined.chars().take(max_chars).collect();
+        format!("{kept}\n... [diff truncated]")
+    }
+}
+
+pub(super) struct TempWorktree {
+    repo: PathBuf,
+    pub(super) path: PathBuf,
+}
+
+impl TempWorktree {
+    pub(super) fn create(repo: &Path, base_dir: &Path, tag: &str) -> Result<Self, String> {
+        let seq = RACE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let path = base_dir.join(format!("race-{tag}-{ts}-{seq}"));
+        fs::create_dir_all(base_dir).map_err(|e| format!("cannot create race dir: {e}"))?;
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&path)
+            .arg("HEAD")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("git worktree failed: {e}"))?;
+        if !status.status.success() {
+            let err = String::from_utf8_lossy(&status.stderr).trim().to_string();
+            return Err(format!("git worktree add failed: {err}"));
+        }
+        Ok(TempWorktree {
+            repo: repo.to_path_buf(),
+            path,
+        })
+    }
+}
+
+impl Drop for TempWorktree {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}

@@ -13,6 +13,9 @@ pub struct ModelInfo {
     pub id: String,
     /// 0 when the server did not report one.
     pub context_length: usize,
+    /// Number of concurrent inference slots reported by the server (Basalt `basalt.slots`
+    /// or llama.cpp `/props` `total_slots`); 0 when unknown.
+    pub slots: usize,
     /// True when the server says this model is loaded (Basalt status.value).
     pub loaded: bool,
     /// True when the server reports this model asleep in RAM (Basalt).
@@ -233,6 +236,13 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
                 .or_else(|| positive_usize(m, "context_length"))
                 .or_else(|| positive_usize(m, "n_ctx"))
                 .unwrap_or(0);
+            let slots = m
+                .get("basalt")
+                .and_then(|b| positive_usize(b, "slots"))
+                .or_else(|| m.get("meta").and_then(|meta| positive_usize(meta, "total_slots")))
+                .or_else(|| positive_usize(m, "total_slots"))
+                .or_else(|| positive_usize(m, "slots"))
+                .unwrap_or(0);
             let loaded = m
                 .get("status")
                 .map(|s| s.get_str("value") == Some("loaded") || s.as_str() == Some("loaded"))
@@ -254,6 +264,7 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
             Some(ModelInfo {
                 id,
                 context_length,
+                slots,
                 loaded,
                 asleep,
                 reasoning_efforts,
@@ -274,6 +285,42 @@ pub(crate) fn context_length_from_models(v: &Value) -> Option<usize> {
     pick_loaded(&models)
         .map(|m| m.context_length)
         .filter(|n| *n > 0)
+}
+
+/// Slot count from a `/models` payload (uses the loaded/first model, e.g. Basalt `basalt.slots`).
+pub(crate) fn slots_from_models(v: &Value) -> Option<usize> {
+    let models = parse_models(v);
+    pick_loaded(&models).map(|m| m.slots).filter(|n| *n > 0)
+}
+
+/// Probe server slot count from `/props` (`total_slots`) or `/slots` (array length).
+pub fn fetch_slots_timeout(
+    base_url: &str,
+    timeout: Duration,
+    api_key: Option<&str>,
+) -> Option<usize> {
+    let root = root_base_url(base_url);
+    let client =
+        parse_base_url(&root).ok()?.with_api_key(api_key.map(|s| s.trim().to_string()));
+    if let Ok((200, bytes)) = client.get_timeout("/props", timeout) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = crate::json::parse(text) {
+                if let Some(n) = crate::agent::session::slots_from_props(&v) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if let Ok((200, bytes)) = client.get_timeout("/slots", timeout) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(Value::Arr(items)) = crate::json::parse(text) {
+                if !items.is_empty() {
+                    return Some(items.len());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn fetch_models_timeout_with_key(
@@ -408,5 +455,17 @@ mod tests {
         )
         .unwrap();
         assert!(parse_health(&paused).asleep);
+    }
+
+    #[test]
+    fn parses_basalt_slots_from_models_payload() {
+        let v = crate::json::parse(
+            r#"{"data":[{"id":"Qwen4-35B-A3B","status":{"value":"loaded"},"meta":{"n_ctx":262144},"basalt":{"gpus":1,"kv":"nvfp4","slots":4}}]}"#,
+        )
+        .unwrap();
+        let models = parse_models(&v);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].slots, 4);
+        assert_eq!(slots_from_models(&v), Some(4));
     }
 }

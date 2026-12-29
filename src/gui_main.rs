@@ -134,8 +134,15 @@ fn parse_gui_args(persist: bool) -> Config {
             loop_mode: cfg.loop_cfg.mode.as_str().to_string(),
             loop_max_passes: cfg.loop_cfg.max_passes,
             loop_verify_cmd: cfg.loop_cfg.verify_cmd.clone(),
+            search_provider: cfg.search_provider.clone(),
+            search_url: cfg.search_url.clone(),
+            search_api_key: cfg.search_api_key.clone(),
             project_settings: settings.project_settings,
             stashed_prompts: settings.stashed_prompts,
+            last_ctx_window: settings.last_ctx_window,
+            last_ctx_slots: settings.last_ctx_slots,
+            last_ctx_base_url: settings.last_ctx_base_url,
+            last_ctx_model: settings.last_ctx_model,
         });
     }
     cfg
@@ -189,8 +196,8 @@ fn main() {
         options,
         Box::new(move |cc| {
             let mut app = FolkApp::new(cfg.clone());
-            app.demo_task = demo.clone();
-            app.script = script.clone();
+            app.demo.task = demo.clone();
+            app.demo.script = script.clone();
             app.init_ctx(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

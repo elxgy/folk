@@ -10,7 +10,7 @@ fn usage() -> String {
 Usage: folk [OPTIONS] [TASK...]
        folk [OPTIONS]          (interactive: read tasks from stdin)
 
-Tools: bash, edit_file, repo_map, plan, delegate (single or parallel tasks[]), widget, context_prune, ask_user, ask_oracle
+Tools: bash, edit_file, repo_map, web_search, web_fetch, plan, delegate (single or parallel tasks[]), widget, context_prune, ask_user, ask_oracle
 
 Options:
   --base-url URL     OpenAI-compatible base, e.g. http://127.0.0.1:8082/v1 (env FOLK_BASE_URL)
@@ -20,6 +20,7 @@ Options:
   --allow-destructive  Bypass confirmation gate for destructive bash commands
   --workdir DIR      Working directory for bash (env FOLK_WORKDIR, default: .)
   --context-window N Auto-detects from the server's /props or /v1/models when omitted
+  --slots N          Concurrent server slots (auto-detects from Basalt/llama.cpp when omitted; env FOLK_SLOTS)
   --tool-timeout S   Default bash timeout in seconds (default 120)
   --max-turns N      Agent loop limit (default 50)
   --temperature F    (default 0.2)
@@ -30,6 +31,8 @@ Options:
   --loop MODE            Background multi-pass mode: single|auto|critique|parallel (legacy off|deep|race; env FOLK_LOOP_MODE)
   --loop-passes N        Max background passes for auto/parallel (default 2; env FOLK_LOOP_PASSES)
   --verify-cmd CMD       Static check command override (env FOLK_LOOP_VERIFY_CMD)
+  --goal                 Run in unbounded fresh-context Goal mode (isolated worktree + implementation analyst)
+  --no-oracle            Disable Oracle consultations during --goal runs
   --max-output CHARS     Middle-truncate tool output and spill full file (default 20000)
   --session DIR          Write transcript.json here
   --resume DIR           Load an existing transcript.json and continue
@@ -51,12 +54,14 @@ State: ~/.folk/sessions/<id>/transcript.json (written after every turn; editable
 "#.into()
 }
 
-fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool), String> {
+fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool, bool, bool), String> {
     let mut cfg = Config::from_env();
     let mut task: Vec<String> = Vec::new();
     let mut resume: Option<PathBuf> = None;
     let mut explicit_loop = agent::env_var("LOOP_MODE").is_some();
     let mut explicit_effort = agent::env_var("REASONING_EFFORT").is_some();
+    let mut goal_mode = false;
+    let mut goal_no_oracle = false;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -71,6 +76,7 @@ fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool), St
             "--model" => cfg.model = next()?,
             "--workdir" => cfg.workdir = PathBuf::from(next()?),
             "--context-window" => cfg.context_window = next()?.parse().map_err(|_| "bad --context-window")?,
+            "--slots" => cfg.server_slots = next()?.parse().map_err(|_| "bad --slots")?,
             "--tool-timeout" => cfg.tool_timeout_secs = next()?.parse().map_err(|_| "bad --tool-timeout")?,
             "--max-turns" => cfg.max_turns = next()?.parse().map_err(|_| "bad --max-turns")?,
             "--temperature" => cfg.temperature = next()?.parse().map_err(|_| "bad --temperature")?,
@@ -96,6 +102,8 @@ fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool), St
                     .clamp(2, 5);
             }
             "--verify-cmd" => cfg.loop_cfg.verify_cmd = next()?,
+            "--goal" => goal_mode = true,
+            "--no-oracle" => goal_no_oracle = true,
             "--max-output" => cfg.max_output_chars = next()?.parse().map_err(|_| "bad --max-output")?,
             "--session" => cfg.session_dir = Some(PathBuf::from(next()?)),
             "--resume" => resume = Some(PathBuf::from(next()?)),
@@ -105,7 +113,7 @@ fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool), St
         i += 1;
     }
     cfg.workdir = fs::canonicalize(&cfg.workdir).unwrap_or(cfg.workdir);
-    Ok((cfg, task, resume, explicit_loop, explicit_effort))
+    Ok((cfg, task, resume, explicit_loop, explicit_effort, goal_mode, goal_no_oracle))
 }
 
 fn cli_events(ev: &agent::AgentEvent) {
@@ -131,11 +139,16 @@ fn cli_events(ev: &agent::AgentEvent) {
             eprintln!("folk: [oracle {kind} · {model} · {elapsed_secs}s]");
         }
         agent::AgentEvent::LoopProgress { mode, pass, total, detail } => {
-            eprintln!("folk: [pass {mode} {pass}/{total}] {detail}");
+            if *total == 0 {
+                eprintln!("folk: [{mode} pass {pass}] {detail}");
+            } else {
+                eprintln!("folk: [pass {mode} {pass}/{total}] {detail}");
+            }
         }
         agent::AgentEvent::Delta { .. } => {}
         agent::AgentEvent::Reasoning { .. } => {}
         agent::AgentEvent::Final { text } => println!("{}", text),
+        agent::AgentEvent::Warning { message } => eprintln!("folk: warning: {}", message),
         agent::AgentEvent::Error { .. } => {}
     }
 }
@@ -226,6 +239,7 @@ fn daemon_cli(args: &[String]) -> Result<(), String> {
                     "--model" => cfg.model = next()?,
                     "--workdir" => cfg.workdir = PathBuf::from(next()?),
                     "--context-window" => cfg.context_window = next()?.parse().map_err(|_| "bad --context-window")?,
+            "--slots" => cfg.server_slots = next()?.parse().map_err(|_| "bad --slots")?,
                     "--tool-timeout" => cfg.tool_timeout_secs = next()?.parse().map_err(|_| "bad --tool-timeout")?,
                     "--max-turns" => cfg.max_turns = next()?.parse().map_err(|_| "bad --max-turns")?,
                     "--temperature" => cfg.temperature = next()?.parse().map_err(|_| "bad --temperature")?,
@@ -293,6 +307,7 @@ fn web_cli(args: &[String]) -> Result<(), String> {
             "--model" => cfg.model = next()?,
             "--workdir" => cfg.workdir = PathBuf::from(next()?),
             "--context-window" => cfg.context_window = next()?.parse().map_err(|_| "bad --context-window")?,
+            "--slots" => cfg.server_slots = next()?.parse().map_err(|_| "bad --slots")?,
             "--tool-timeout" => cfg.tool_timeout_secs = next()?.parse().map_err(|_| "bad --tool-timeout")?,
             "--max-turns" => cfg.max_turns = next()?.parse().map_err(|_| "bad --max-turns")?,
             "--temperature" => cfg.temperature = next()?.parse().map_err(|_| "bad --temperature")?,
@@ -364,7 +379,7 @@ fn main() -> Result<(), String> {
     if raw_args.first().map(|a| a == "web").unwrap_or(false) {
         return web_cli(&raw_args[1..]);
     }
-    let (mut cfg, task, resume, explicit_loop, explicit_effort) = parse_args()?;
+    let (mut cfg, task, resume, explicit_loop, explicit_effort, goal_mode, goal_no_oracle) = parse_args()?;
     agent::apply_project_config(&mut cfg, explicit_loop, explicit_effort);
     if cfg.session_dir.is_none() {
         cfg.session_dir = Some(agent::new_session_dir(None));
@@ -380,6 +395,26 @@ fn main() -> Result<(), String> {
         eprintln!("folk: resumed {} messages from {}", count, file.display());
     }
     let tx_path = cfg.session_dir.as_ref().unwrap().join("transcript.json");
+
+    if goal_mode {
+        let joined = task.join(" ");
+        let run_mode = if joined.trim().is_empty() || joined.trim().eq_ignore_ascii_case("resume") {
+            agent::GoalRunMode::Resume
+        } else {
+            agent::GoalRunMode::Start {
+                objective: joined.clone(),
+                check_cmd: cfg.loop_cfg.verify_cmd.clone(),
+                use_oracle: !goal_no_oracle,
+            }
+        };
+        let prompt = if joined.trim().is_empty() {
+            "Resume goal".to_string()
+        } else {
+            format!("/goal {}", joined.trim())
+        };
+        let msgs = agent::load_or_init_messages_for_config(&tx_path, &cfg, prompt, false, false);
+        return agent::run_goal_loop(&cfg, msgs, run_mode, &cli_events, agent::AgentHooks::default());
+    }
 
     if task.is_empty() {
         let stdin = io::stdin();

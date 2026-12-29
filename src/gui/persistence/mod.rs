@@ -1,0 +1,67 @@
+// Persistence for GUI settings, presets, drafts, session metadata, turn summaries, and search cache.
+pub(crate) mod projects;
+pub(crate) mod sessions;
+pub(crate) mod settings_io;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use projects::*;
+pub(crate) use sessions::*;
+pub(crate) use settings_io::*;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+pub(crate) static TEST_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn folk_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("folk-gui-test-home-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    {
+        folk::agent::folk_home_dir()
+    }
+}
+
+pub(crate) fn settings_file() -> PathBuf {
+    folk_dir().join("settings.json")
+}
+
+pub(crate) fn pi_models_file() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".pi").join("agent").join("models.json")
+}
+
+/// Optional one-click import from `~/.pi/agent/models.json`.
+pub(crate) fn atomic_write(path: &Path, data: &[u8], restricted_perms: bool) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("no parent dir for {}", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, data).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+    #[cfg(unix)]
+    if restricted_perms {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = restricted_perms;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {}", path.display(), e)
+    })
+}
+
+pub(crate) fn drafts_file() -> PathBuf {
+    folk_dir().join("drafts.json")
+}
+

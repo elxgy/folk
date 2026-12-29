@@ -56,31 +56,40 @@ pub(crate) fn ensure_session_cwd_meta(dir: &std::path::Path, workdir: &std::path
     }
 }
 
-/// Write `transcript.json` atomically and return `(fnv1a64, byte_len)` so the
-/// agent loop can detect external/model edits on subsequent turns.
-pub(crate) fn write_transcript(cfg: &Config, messages: &[Value]) -> Option<(u64, usize)> {
-    let dir = cfg.session_dir.as_ref()?;
+/// Write `transcript.json` atomically and return `Ok(Some((fnv1a64, byte_len)))`
+/// so the agent loop can detect external/model edits on subsequent turns, `Ok(None)`
+/// when no `session_dir` is configured, or `Err(msg)` on I/O failure.
+pub(crate) fn write_transcript(
+    cfg: &Config,
+    messages: &[Value],
+) -> Result<Option<(u64, usize)>, String> {
+    let Some(dir) = cfg.session_dir.as_ref() else {
+        return Ok(None);
+    };
     if let Err(e) = fs::create_dir_all(dir) {
-        eprintln!("folk: cannot create session dir {}: {}", dir.display(), e);
-        return None;
+        let msg = format!("cannot create session dir {}: {}", dir.display(), e);
+        eprintln!("folk: {msg}");
+        return Err(msg);
     }
     let path = dir.join("transcript.json");
     let tmp = dir.join("transcript.json.tmp");
     let body = serde_pretty(messages);
     let sig = (fnv1a64(body.as_bytes()), body.len());
     if let Err(e) = fs::write(&tmp, &body) {
-        eprintln!("folk: cannot write transcript {}: {}", path.display(), e);
-        return None;
+        let msg = format!("cannot write transcript {}: {}", path.display(), e);
+        eprintln!("folk: {msg}");
+        return Err(msg);
     }
     if let Err(e) = fs::rename(&tmp, &path) {
-        eprintln!("folk: cannot replace transcript {}: {}", path.display(), e);
+        let msg = format!("cannot replace transcript {}: {}", path.display(), e);
+        eprintln!("folk: {msg}");
         let _ = fs::remove_file(&tmp);
-        return None;
+        return Err(msg);
     }
     if cfg.depth == 0 {
         ensure_session_cwd_meta(dir, &cfg.workdir);
     }
-    Some(sig)
+    Ok(Some(sig))
 }
 
 /// Pretty-print each message on its own line for human editing.
@@ -458,7 +467,7 @@ mod tests {
         cfg.workdir = wd.clone();
         cfg.session_dir = Some(root_sess.clone());
         let msgs = vec![msg("user", "hi")];
-        assert!(write_transcript(&cfg, &msgs).is_some());
+        assert!(write_transcript(&cfg, &msgs).unwrap().is_some());
         let raw = fs::read_to_string(root_sess.join("meta.json")).unwrap();
         let parsed = crate::json::parse(&raw).unwrap();
         assert_eq!(parsed.get_str("title"), Some("Keep Me"));
@@ -468,7 +477,7 @@ mod tests {
         // Subagents (depth > 0) must not write meta.json.
         cfg.depth = 1;
         cfg.session_dir = Some(sub_sess.clone());
-        assert!(write_transcript(&cfg, &msgs).is_some());
+        assert!(write_transcript(&cfg, &msgs).unwrap().is_some());
         assert!(!sub_sess.join("meta.json").exists());
 
         let _ = fs::remove_dir_all(&base);

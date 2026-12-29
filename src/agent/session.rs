@@ -1,4 +1,4 @@
-use crate::agent::models::context_length_from_models;
+use crate::agent::models::{context_length_from_models, slots_from_models};
 use crate::agent::Config;
 use crate::http::Client;
 use crate::json::Value;
@@ -64,6 +64,110 @@ pub(crate) fn n_ctx_from_props(v: &Value) -> Option<usize> {
         })
 }
 
+/// Total inference slots from a llama.cpp / Basalt `/props` payload.
+pub(crate) fn slots_from_props(v: &Value) -> Option<usize> {
+    let pos = |n: f64| (n.is_finite() && n >= 1.0 && n < 1024.0).then(|| n.round() as usize);
+    v.get_num("total_slots")
+        .and_then(pos)
+        .or_else(|| v.get_num("slots").and_then(pos))
+}
+
+/// Auto-detect concurrent inference slots exposed by the local server
+/// (`/props` `total_slots`, `/models` `basalt.slots`, then `/slots` length).
+/// Returns 0 when unknown (e.g. remote OpenAI-compatible API).
+pub fn resolve_slots(client: &Client, cfg: &Config) -> usize {
+    if cfg.server_slots > 0 {
+        return cfg.server_slots;
+    }
+    if !crate::agent::is_local_url(&cfg.base_url) {
+        return 0;
+    }
+    let root = Client {
+        host: client.host.clone(),
+        port: client.port,
+        prefix: String::new(),
+        api_key: client.api_key.clone(),
+    };
+    if let Ok((200, bytes)) = root.get_timeout("/props", Duration::from_secs(2)) {
+        if let Ok(v) = crate::json::parse(std::str::from_utf8(&bytes).unwrap_or("")) {
+            if let Some(n) = slots_from_props(&v) {
+                return n;
+            }
+        }
+    }
+    if let Ok((200, bytes)) = client.get_timeout("/models", Duration::from_secs(2)) {
+        if let Ok(v) = crate::json::parse(std::str::from_utf8(&bytes).unwrap_or("")) {
+            if let Some(n) = slots_from_models(&v) {
+                return n;
+            }
+        }
+    }
+    if let Ok((200, bytes)) = root.get_timeout("/slots", Duration::from_secs(2)) {
+        if let Ok(Value::Arr(items)) = crate::json::parse(std::str::from_utf8(&bytes).unwrap_or(""))
+        {
+            if !items.is_empty() {
+                return items.len();
+            }
+        }
+    }
+    0
+}
+
+/// Auto-detect both context window and concurrent inference slots in a single
+/// probe sequence (`/props` first, then `/models`, then `/slots` on local URLs).
+/// When `cfg.context_window > 0`, skips server probing so explicit callers and
+/// offline/mock test servers are not hit with surprise probe requests.
+pub fn resolve_server_caps(client: &Client, cfg: &Config) -> (usize, usize) {
+    if cfg.context_window > 0 {
+        return (cfg.context_window, cfg.server_slots);
+    }
+    let is_local = crate::agent::is_local_url(&cfg.base_url);
+    let mut window: Option<usize> = None;
+    let mut slots: usize = cfg.server_slots;
+    let root = Client {
+        host: client.host.clone(),
+        port: client.port,
+        prefix: String::new(),
+        api_key: client.api_key.clone(),
+    };
+    if let Ok((200, bytes)) = root.get_timeout("/props", Duration::from_secs(2)) {
+        if let Ok(v) = crate::json::parse(std::str::from_utf8(&bytes).unwrap_or("")) {
+            window = n_ctx_from_props(&v);
+            if slots == 0 && is_local {
+                if let Some(n) = slots_from_props(&v) {
+                    slots = n;
+                }
+            }
+        }
+    }
+    if window.is_none() || (slots == 0 && is_local) {
+        if let Ok((200, bytes)) = client.get_timeout("/models", Duration::from_secs(3)) {
+            if let Ok(v) = crate::json::parse(std::str::from_utf8(&bytes).unwrap_or("")) {
+                if window.is_none() {
+                    window = context_length_from_models(&v);
+                }
+                if slots == 0 && is_local {
+                    if let Some(n) = slots_from_models(&v) {
+                        slots = n;
+                    }
+                }
+            }
+        }
+    }
+    if slots == 0 && is_local {
+        if let Ok((200, bytes)) = root.get_timeout("/slots", Duration::from_secs(2)) {
+            if let Ok(Value::Arr(items)) =
+                crate::json::parse(std::str::from_utf8(&bytes).unwrap_or(""))
+            {
+                if !items.is_empty() {
+                    slots = items.len();
+                }
+            }
+        }
+    }
+    (window.unwrap_or(32768), slots)
+}
+
 /// Auto-detect the model's context window. Tries `/props` first (llama.cpp
 /// style, and Basalt's nested shape), then `/models` (`meta.n_ctx` /
 /// `context_length`), and only then falls back to 131,072. Probes are capped
@@ -106,6 +210,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n_ctx_from_props(&v), Some(262144));
+        assert_eq!(slots_from_props(&v), Some(4));
+    }
+
+    #[test]
+    fn resolve_server_caps_reads_window_and_slots_in_one_props_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = r#"{"default_generation_settings":{"n_ctx":262144},"total_slots":4}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let cfg = Config {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            context_window: 0,
+            server_slots: 0,
+            ..Config::default()
+        };
+        let client = crate::http::parse_base_url(&cfg.base_url).unwrap();
+        let (window, slots) = resolve_server_caps(&client, &cfg);
+        srv.join().unwrap();
+        assert_eq!((window, slots), (262144, 4));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -370,6 +370,88 @@ pub fn run_bash_with_code(cfg: &Config, command: &str, timeout_secs: u64) -> (St
     run_bash_streaming(cfg, command, timeout_secs, None, None, None)
 }
 
+const PATH_START_SENTINEL: &str = "__FOLK_LOGIN_PATH_START__";
+const PATH_END_SENTINEL: &str = "__FOLK_LOGIN_PATH_END__";
+
+fn extract_sentinel_path(raw: &str) -> Option<String> {
+    let after = raw.split_once(PATH_START_SENTINEL)?.1;
+    let body = after.split_once(PATH_END_SENTINEL)?.0.trim();
+    if body.is_empty() || body.contains('\n') || body.contains('\0') {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+fn merge_paths(current: &str, login: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in current.split(':').chain(login.split(':')) {
+        if !seg.is_empty() && !parts.contains(&seg) {
+            parts.push(seg);
+        }
+    }
+    parts.join(":")
+}
+
+/// Probe the user's login shell `PATH` once per process (with a 2s hard timeout
+/// and sentinel framing so `.bash_profile` banners/MOTDs cannot corrupt it).
+/// Subsequent tool invocations run fast non-login `bash -c` with the merged PATH.
+fn cached_login_path() -> Option<&'static str> {
+    static LOGIN_PATH: OnceLock<Option<String>> = OnceLock::new();
+    LOGIN_PATH
+        .get_or_init(|| {
+            let probe = format!(
+                "printf '\\n{PATH_START_SENTINEL}%s{PATH_END_SENTINEL}\\n' \"$PATH\""
+            );
+            let mut child = Command::new("bash")
+                .arg("-lc")
+                .arg(&probe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .ok()?;
+            let pid = child.id() as i32;
+            let (out_buf, out_done) = spawn_reader(child.stdout.take()?, None);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        let _ = out_done.recv_timeout(Duration::from_millis(250));
+                        if !st.success() {
+                            return None;
+                        }
+                        let raw = out_buf
+                            .lock()
+                            .ok()
+                            .map(|g| String::from_utf8_lossy(&g).into_owned())
+                            .unwrap_or_default();
+                        return extract_sentinel_path(&raw);
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        unsafe {
+                            kill(-pid, SIGKILL);
+                        }
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            }
+        })
+        .as_deref()
+}
+
+fn effective_bash_path() -> Option<String> {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let login = cached_login_path().unwrap_or("");
+    let merged = merge_paths(&current, login);
+    (!merged.is_empty()).then_some(merged)
+}
+
 pub fn run_bash_streaming(
     cfg: &Config,
     command: &str,
@@ -381,8 +463,8 @@ pub fn run_bash_streaming(
     if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
         return ("[stopped by user]\n".to_string(), true);
     }
-    let mut child = match Command::new("bash")
-        .arg("-lc")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(&cfg.workdir)
         // never inherit the agent's stdin: in MCP/ACP it is the JSON-RPC pipe
@@ -391,9 +473,11 @@ pub fn run_bash_streaming(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // own process group (pgid == pid) so timeouts/cancels kill descendants
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    if let Some(path) = effective_bash_path() {
+        cmd.env("PATH", path);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (format!("failed to spawn bash: {}", e), true),
     };
@@ -767,5 +851,27 @@ mod tests {
         assert!(detect_destructive_bash("rm -rf /tmp/folk-scratch-123", wd).is_none());
         assert!(detect_destructive_bash("echo 'sudo rm -rf /'", wd).is_none());
         assert!(detect_destructive_bash("git reset --soft HEAD~1", wd).is_none());
+    }
+
+    #[test]
+    fn non_login_bash_merges_login_path_and_ignores_profile_banners() {
+        let noisy = format!(
+            "Welcome to Arch!\n{PATH_START_SENTINEL}/home/u/.cargo/bin:/usr/bin{PATH_END_SENTINEL}\nbye\n"
+        );
+        assert_eq!(
+            extract_sentinel_path(&noisy).as_deref(),
+            Some("/home/u/.cargo/bin:/usr/bin")
+        );
+        assert_eq!(
+            merge_paths("/custom/bin:/usr/bin", "/home/u/.cargo/bin:/usr/bin:/usr/local/bin"),
+            "/custom/bin:/usr/bin:/home/u/.cargo/bin:/usr/local/bin"
+        );
+        let (out, is_err) = run_bash_with_code(
+            &cfg(),
+            "shopt -q login_shell && echo LOGIN || echo NONLOGIN",
+            5,
+        );
+        assert!(!is_err, "got: {out}");
+        assert!(out.contains("NONLOGIN"), "expected non-login bash -c, got: {out}");
     }
 }
