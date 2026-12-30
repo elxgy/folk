@@ -186,6 +186,8 @@ Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`. P
 | `FOLK_BASE_URL` / `FOLK_MODEL` / `FOLK_API_KEY` | server URL, model id, Bearer key |
 | `FOLK_WORKDIR` / `FOLK_HOME` | working directory, state directory |
 | `FOLK_MAX_TOKENS` / `FOLK_MAX_TURNS` / `FOLK_TEMPERATURE` | generation limits. The main agent defaults to 100 turns per run or goal pass. Subagents use the smaller of 50 turns and the configured limit. |
+| `FOLK_MAX_PROCESSES` / `FOLK_MAX_WEB_FETCH` | Concurrent shell commands and fetches per Folk process, both default to 2. |
+| `FOLK_TOOL_MEMORY_MIB` | Per-command memory limit for shell and widget process trees. On Linux with a working systemd user memory controller, shell commands default to the smaller of one eighth of RAM and one third of available RAM, clamped to 512–3072 MiB. Widgets default to 512 MiB. Folk retains tighter inherited cgroup memory limits. Set a positive MiB value to require a specific limit or 0 to disable it. Without a controller the automatic mode uses only concurrency and thread limits. |
 | `FOLK_SLOTS` | concurrent server slots (auto-detected from Basalt / llama.cpp when omitted) |
 | `FOLK_REASONING_EFFORT` | `low\|high\|xhigh` (omitted by default) |
 | `FOLK_COMPACT` / `FOLK_COMPACT_THRESHOLD` | auto-compaction toggle and threshold |
