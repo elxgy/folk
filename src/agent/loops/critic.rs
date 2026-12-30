@@ -1,7 +1,9 @@
 use super::LoopMode;
 use crate::agent::attachments::content_text_only;
-use crate::agent::chat::chat_with_tools;
-use crate::agent::{run_agent_with_hooks, AgentEvent, AgentHooks, Config};
+use crate::agent::bash::truncate_middle;
+use crate::agent::budget::{ContextBudget, ContextOverflow};
+use crate::agent::chat::{active_tool_schema_tokens, chat_with_tools};
+use crate::agent::{estimate_wire_tokens, run_agent_with_hooks, AgentEvent, AgentHooks, Config};
 use crate::http::parse_base_url;
 use crate::json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,25 +49,72 @@ pub(super) fn run_single_shot_text(
     } else {
         "low".to_string()
     };
-    sub_cfg.max_tokens = cfg.max_tokens.clamp(1024, max_tokens.max(2048));
     sub_cfg.depth = 1;
-    let res = chat_with_tools(
-        &client,
-        &sub_cfg,
-        messages,
-        false,
-        false,
-        false,
-        cancel,
-        &|_| {},
-        &|_| {},
-    )?;
-    Ok(res
-        .message
-        .get_str("content")
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    let window = if cfg.context_window > 0 {
+        cfg.context_window.max(4096)
+    } else {
+        32_768
+    };
+    let tool_tok = active_tool_schema_tokens(1, false, false);
+    let budget = ContextBudget::new(&sub_cfg, window);
+    let est = estimate_wire_tokens(messages, tool_tok);
+    sub_cfg.max_tokens = budget
+        .generation_limit(est)
+        .min(max_tokens.max(1024));
+    // Pin single-shot critics/judges/drafts to a worker slot on multi-slot local servers
+    // so they never evict the parent thread's warm KV prefix cache on slot 0.
+    if crate::agent::is_local_url(&cfg.base_url) && cfg.server_slots >= 2 {
+        sub_cfg.slot_id =
+            crate::agent::subagent::worker_slot_ids(cfg.server_slots, cfg.slot_id, 1)[0];
+    }
+
+    let mut req_msgs = messages.to_vec();
+    for attempt in 0..=1usize {
+        match chat_with_tools(
+            &client,
+            &sub_cfg,
+            &req_msgs,
+            false,
+            false,
+            false,
+            cancel,
+            &|_| {},
+            &|_| {},
+        ) {
+            Ok(res) => {
+                return Ok(res
+                    .message
+                    .get_str("content")
+                    .unwrap_or("")
+                    .trim()
+                    .to_string());
+            }
+            Err(e) if attempt == 0 => {
+                if let Some(ov) = ContextOverflow::parse(&e) {
+                    if let Some(fitted) = ov.safe_fit_max_tokens(sub_cfg.max_tokens, 512) {
+                        sub_cfg.max_tokens = fitted;
+                    } else if let Some(last) = req_msgs.last_mut() {
+                        if let Value::Obj(ref mut pairs) = last {
+                            if let Some((_, val)) =
+                                pairs.iter_mut().find(|(k, _)| k == "content")
+                            {
+                                let orig = val.as_str().unwrap_or("");
+                                let target_chars = (orig.chars().count() * 60 / 100).max(512);
+                                *val = Value::str(truncate_middle(orig, target_chars, None));
+                            }
+                        }
+                        sub_cfg.max_tokens = sub_cfg.max_tokens.min(1024);
+                    } else {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("single-shot request failed".to_string())
 }
 
 pub(super) fn recent_tool_evidence(messages: &[Value], max_chars: usize) -> String {
@@ -172,26 +221,38 @@ pub(super) fn clone_hooks_without_steer(
     }
 }
 
-pub(super) fn run_pass_with_stats_opts(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeltaPolicy {
+    /// Emit all `Delta` and `Final` events immediately.
+    StreamAll,
+    /// Stream `Delta` live before any tool runs (so pure Q&A stays responsive),
+    /// then hold back `Delta` once tools run so candidate prose never flashes before checks/critique.
+    /// `Final` is still held until the caller commits it via `emit_deferred_final`.
+    DeferAfterTools,
+    /// Suppress all `Delta` and `Final` events until the caller commits via `emit_deferred_final`.
+    DeferAlways,
+}
+
+pub(super) fn run_pass_with_policy(
     cfg: &Config,
     messages: Vec<Value>,
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     hooks: AgentHooks,
-    defer_final: bool,
+    policy: DeltaPolicy,
 ) -> (Result<(), String>, usize, String) {
     let tool_calls = std::sync::atomic::AtomicUsize::new(0);
     let last_final = std::sync::Mutex::new(String::new());
+    let defer_final = policy != DeltaPolicy::StreamAll;
     let wrapped = |ev: &AgentEvent| {
         match ev {
             AgentEvent::ToolCall { .. } => {
                 tool_calls.fetch_add(1, Ordering::Relaxed);
             }
-            AgentEvent::Delta { .. } if defer_final => {
-                // Hold candidate answer prose back while verification/critique may still
-                // reject or refine this pass, preventing the draft answer from flashing
-                // on screen and vanishing when LoopProgress starts.
-                return;
-            }
+            AgentEvent::Delta { .. } => match policy {
+                DeltaPolicy::DeferAlways => return,
+                DeltaPolicy::DeferAfterTools if tool_calls.load(Ordering::Relaxed) > 0 => return,
+                _ => {}
+            },
             AgentEvent::Final { text } => {
                 if let Ok(mut g) = last_final.lock() {
                     *g = text.clone();
@@ -208,6 +269,21 @@ pub(super) fn run_pass_with_stats_opts(
     let tools = tool_calls.load(Ordering::Relaxed);
     let final_txt = last_final.lock().map(|g| g.clone()).unwrap_or_default();
     (res, tools, final_txt)
+}
+
+pub(super) fn run_pass_with_stats_opts(
+    cfg: &Config,
+    messages: Vec<Value>,
+    on_event: &(dyn Fn(&AgentEvent) + Sync),
+    hooks: AgentHooks,
+    defer_final: bool,
+) -> (Result<(), String>, usize, String) {
+    let policy = if defer_final {
+        DeltaPolicy::DeferAlways
+    } else {
+        DeltaPolicy::StreamAll
+    };
+    run_pass_with_policy(cfg, messages, on_event, hooks, policy)
 }
 
 pub(super) fn run_pass_with_stats(

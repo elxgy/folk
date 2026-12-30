@@ -1,13 +1,16 @@
 //! Phase 0 acceptance-criteria freezing, tool-using Implementation Analyst,
 //! and strategic Oracle consultations for `/goal`.
 use super::super::critic::run_single_shot_text;
+use super::super::git::{content_fingerprint, git_dirty_fingerprint};
 use super::{CriterionStatus, GoalCriterion, GoalState};
 use crate::agent::oracle::{run_oracle, OracleRequest};
 use crate::agent::repomap::build_repo_map;
 use crate::agent::subagent::worker_slot_ids;
 use crate::agent::{run_agent_with_hooks, AgentEvent, AgentHooks, Config};
 use crate::json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -74,9 +77,38 @@ pub fn maybe_consult_oracle(
     }
 }
 
+fn read_manifest_context(workdir: &Path) -> String {
+    let mut out = String::new();
+    for fname in [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "Makefile",
+        "justfile",
+    ] {
+        let p = workdir.join(fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let snippet: String = trimmed.chars().take(650).collect();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("--- {fname} ---\n{snippet}\n"));
+            if out.chars().count() >= 1400 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Phase 0: Turn the user's free-form objective into frozen, verifiable Acceptance Criteria
-/// (`C1..Cn`) and ordered implementation milestones. Uses Oracle when enabled for higher-quality
-/// architecture and criteria; falls back seamlessly to the local model.
+/// (`C1..Cn`) and ordered implementation milestones. Grounded in the real repo map and project
+/// manifests; uses Oracle when enabled and falls back seamlessly to the local model.
 pub fn draft_goal_contract(
     work_cfg: &Config,
     objective: &str,
@@ -86,9 +118,15 @@ pub fn draft_goal_contract(
     confirm_oracle: &Option<Arc<dyn Fn(OracleRequest) -> bool + Send + Sync>>,
     on_event: &(dyn Fn(&AgentEvent) + Sync),
 ) -> ContractDraft {
-    let repo_outline = build_repo_map(&work_cfg.workdir, None, None, 35);
+    let repo_outline = build_repo_map(&work_cfg.workdir, None, None, 60);
+    let manifests = read_manifest_context(&work_cfg.workdir);
+    let manifest_block = if manifests.is_empty() {
+        String::new()
+    } else {
+        format!("\nProject manifests:\n{manifests}\n")
+    };
     let check_note = if check_cmd.trim().is_empty() {
-        "Auto-detected static checks (plus real implementation verification)".to_string()
+        "Auto-detected tests / static checks (plus real implementation verification)".to_string()
     } else {
         check_cmd.trim().to_string()
     };
@@ -96,7 +134,8 @@ pub fn draft_goal_contract(
         "You are defining the frozen verification contract and execution milestones for an autonomous coding goal.\n\n\
          Goal:\n{objective}\n\n\
          Check command: {check_note}\n\n\
-         Workspace map:\n{repo_outline}\n\n\
+         Workspace map (real files and symbols — ground every criterion in this codebase):\n{repo_outline}\n\
+         {manifest_block}\n\
          Produce TWO concise sections in this EXACT plain-text format (no markdown code fences):\n\n\
          CRITERIA:\n\
          C1: <specific, observable behavioral/architectural acceptance criterion>\n\
@@ -265,6 +304,7 @@ fn strip_number_prefix(s: &str) -> &str {
 /// Run the fresh-context, read-only, tool-using Implementation Analyst inside `wt-goal`.
 /// Unlike a single-shot diff skim, this agent uses `bash` and `repo_map` to read real files,
 /// trace callers, detect stubs/unwired paths, and run targeted behavioral checks.
+#[allow(clippy::too_many_arguments)]
 pub fn run_implementation_analyst(
     work_cfg: &Config,
     state: &GoalState,
@@ -272,19 +312,20 @@ pub fn run_implementation_analyst(
     check_report: &str,
     window: usize,
     cancel: &Option<Arc<AtomicBool>>,
+    confirm_bash: &Option<Arc<dyn Fn(crate::agent::DestructiveCommand) -> bool + Send + Sync>>,
     on_event: &(dyn Fn(&AgentEvent) + Sync),
 ) -> Result<AnalystVerdict, String> {
     let mut analyst_cfg = work_cfg.clone();
-    // depth = 1 exposes read-only/inspection tools: bash, repo_map, web_search, web_fetch, context_prune
+    // depth = 1 exposes inspection tools: bash, repo_map, web_search, web_fetch, context_prune
     // (NO edit_file, NO delegate, NO plan).
     analyst_cfg.depth = 1;
-    analyst_cfg.max_turns = 14;
     analyst_cfg.context_window = window;
     analyst_cfg.session_dir = None;
     if crate::agent::is_local_url(&work_cfg.base_url) && work_cfg.server_slots >= 2 {
         analyst_cfg.slot_id = worker_slot_ids(work_cfg.server_slots, work_cfg.slot_id, 1)[0];
     }
 
+    let before_sig = content_fingerprint(&git_dirty_fingerprint(&work_cfg.workdir));
     let criteria_block = state
         .criteria
         .iter()
@@ -344,9 +385,12 @@ pub fn run_implementation_analyst(
         detail: "started: inspecting implementation against acceptance criteria".to_string(),
     });
     let final_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let tool_calls: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     let sink = final_text.clone();
+    let tc_ref = tool_calls.clone();
     let on_child = |ev: &AgentEvent| match ev {
         AgentEvent::ToolCall { name, command, .. } => {
+            tc_ref.fetch_add(1, Ordering::Relaxed);
             on_event(&AgentEvent::SubagentProgress {
                 role: "analyst".to_string(),
                 detail: format!("{name}: {}", crate::agent::one_line(command, 90)),
@@ -371,6 +415,7 @@ pub fn run_implementation_analyst(
     };
     let hooks = AgentHooks {
         cancel: cancel.clone(),
+        confirm_bash: confirm_bash.clone(),
         ..AgentHooks::default()
     };
     run_agent_with_hooks(&analyst_cfg, vec![sys, user], &on_child, hooks)?;
@@ -378,7 +423,35 @@ pub fn run_implementation_analyst(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    Ok(parse_analyst_verdict(&raw, &state.criteria))
+    let mut verdict = parse_analyst_verdict(&raw, &state.criteria);
+
+    // Anti-rubber-stamp guard #1: analyst must actually inspect files/commands before passing
+    // whenever workspace edits exist.
+    let has_changes = !change_summary.trim().is_empty()
+        && !change_summary.contains("no modified files detected");
+    if verdict.passed && has_changes && tool_calls.load(Ordering::Relaxed) == 0 {
+        verdict.passed = false;
+        for c in &mut verdict.updated_criteria {
+            c.status = CriterionStatus::Fail;
+            c.evidence = "analyst did not inspect workspace files".to_string();
+        }
+        verdict.gaps.push(
+            "Implementation analyst marked PASS without inspecting any files or running checks"
+                .to_string(),
+        );
+    }
+
+    // Read-only integrity guard #2: detect if the analyst unexpectedly mutated files in wt-goal.
+    let after_sig = content_fingerprint(&git_dirty_fingerprint(&work_cfg.workdir));
+    if after_sig != before_sig {
+        verdict.passed = false;
+        verdict.gaps.push(
+            "Implementation analyst modified workspace files during read-only audit; inspect and re-verify"
+                .to_string(),
+        );
+    }
+
+    Ok(verdict)
 }
 
 /// Optional Oracle final verification audit (read-only) once the local analyst passes.
@@ -469,12 +542,12 @@ pub fn parse_analyst_verdict(raw: &str, existing: &[GoalCriterion]) -> AnalystVe
                 .iter_mut()
                 .find(|c| c.id.eq_ignore_ascii_case(&cid))
             {
-                let has_proof = !evidence.trim().is_empty();
+                let has_proof = !is_trivial_evidence(&evidence);
                 if status == CriterionStatus::Pass && !has_proof {
                     slot.status = CriterionStatus::Fail;
-                    slot.evidence = "missing cited evidence".to_string();
+                    slot.evidence = "missing concrete file:line or command evidence".to_string();
                     gaps.push(format!(
-                        "{}: analyst marked PASS without file:line or command evidence",
+                        "{}: analyst marked PASS without concrete file:line or command evidence",
                         slot.id
                     ));
                 } else {
@@ -532,6 +605,36 @@ pub fn parse_analyst_verdict(raw: &str, existing: &[GoalCriterion]) -> AnalystVe
         gaps,
         raw_report: raw.trim().to_string(),
     }
+}
+
+fn is_trivial_evidence(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '-' | '_' | '`' | '\'' | '"'));
+    if trimmed.len() < 4 {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "ok" | "done"
+            | "yes"
+            | "pass"
+            | "passed"
+            | "lgtm"
+            | "good"
+            | "looks good"
+            | "verified"
+            | "checked"
+            | "complete"
+            | "completed"
+            | "implemented"
+            | "implemented cleanly"
+            | "works"
+            | "all good"
+            | "n/a"
+            | "none"
+    )
 }
 
 fn parse_criterion_line(line: &str) -> Option<(String, CriterionStatus, String)> {

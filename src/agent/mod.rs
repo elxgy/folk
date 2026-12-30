@@ -33,8 +33,9 @@ pub use config::{Config, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS
 pub use edit::{apply_edit_file, edit_file_tool_def};
 pub use events::{AgentEvent, AgentHooks, UserQuestionOption, UserQuestionRequest};
 pub use loops::{
-    apply_goal_worktree, command_exists, detect_project_check_label,
-    detect_verify_cmd, detect_verify_spec, detect_verify_specs, effective_verify_summary, format_check_labels, goal_state_path, load_goal_state,
+    apply_goal_worktree, cleanup_goal_pass_dirs, command_exists, detect_project_check_label,
+    detect_verify_cmd, detect_verify_spec, detect_verify_specs, discard_goal,
+    effective_verify_summary, format_check_labels, goal_state_path, load_goal_state,
     parse_goal_command, read_goal_worktree_patch, remove_goal_state, remove_goal_worktree,
     run_agent_with_loop, run_goal_loop, save_goal_state, CriterionStatus, GoalCommand,
     GoalCriterion, GoalLedgerEntry, GoalRunMode, GoalState, GoalStatus, LoopConfig, LoopMode,

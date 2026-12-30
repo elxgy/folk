@@ -85,6 +85,19 @@ pub(super) fn changed_files_between_maps(before: &DirtyMap, after: &DirtyMap) ->
     out
 }
 
+/// Content-only workspace fingerprint ignoring `mtime_ns`, so formatter or build
+/// touches that do not change file bytes cannot mask stalls or oscillations.
+pub(super) type ContentFingerprint = Vec<(String, String, u64, u64)>;
+
+pub(super) fn content_fingerprint(dirty: &DirtyMap) -> ContentFingerprint {
+    let mut entries: ContentFingerprint = dirty
+        .iter()
+        .map(|(path, (xy, len, _mtime, hash))| (path.clone(), xy.clone(), *len, *hash))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 pub(super) fn is_git_repo(workdir: &Path) -> bool {
     Command::new("git")
         .arg("-C")
@@ -119,11 +132,62 @@ pub(super) fn git_diff_summary(workdir: &Path, max_chars: usize) -> String {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let combined = if diff.trim().is_empty() {
+    let untracked = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut combined = if diff.trim().is_empty() {
         patch
     } else {
         format!("{diff}\n{patch}")
     };
+
+    if !untracked.is_empty() {
+        let mut new_sec = String::from("\nNew untracked files:\n");
+        for rel in untracked.iter().take(12) {
+            let full = workdir.join(rel);
+            let preview = fs::read(&full)
+                .ok()
+                .and_then(|b| {
+                    if b.len() > 128 * 1024 || b.contains(&0) {
+                        None
+                    } else {
+                        String::from_utf8(b).ok()
+                    }
+                })
+                .map(|txt| {
+                    let snippet: String = txt.chars().take(1200).collect();
+                    if txt.chars().count() > 1200 {
+                        format!("{snippet}\n… [file truncated]")
+                    } else {
+                        snippet
+                    }
+                });
+            match preview {
+                Some(body) => new_sec.push_str(&format!("+++ {rel} (new)\n{body}\n")),
+                None => new_sec.push_str(&format!("+++ {rel} (new/binary)\n")),
+            }
+        }
+        if untracked.len() > 12 {
+            new_sec.push_str(&format!("… (+{} more new files)\n", untracked.len() - 12));
+        }
+        combined.push_str(&new_sec);
+    }
+
     if combined.chars().count() <= max_chars {
         combined
     } else {

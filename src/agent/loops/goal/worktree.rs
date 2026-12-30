@@ -252,6 +252,7 @@ pub fn apply_goal_worktree(
     let patch = read_goal_worktree_patch(wt_root);
     if patch.is_empty() {
         remove_goal_worktree(&repo_root, wt_root);
+        cleanup_goal_pass_dirs(session_dir);
         return Ok("Goal worktree had no file changes to apply.".to_string());
     }
     let _ = crate::snapshots::checkpoint(&repo_root, session_dir, "before apply goal worktree");
@@ -286,7 +287,21 @@ pub fn apply_goal_worktree(
         return Err(format!("git apply failed: {err}"));
     }
     remove_goal_worktree(&repo_root, wt_root);
+    cleanup_goal_pass_dirs(session_dir);
     Ok("Applied goal worktree to workspace (checkpoint saved).".to_string())
+}
+
+/// Remove leftover `goal-pass-*` scratch directories inside a session folder.
+pub fn cleanup_goal_pass_dirs(session_dir: &Path) {
+    let Ok(rd) = fs::read_dir(session_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("goal-pass-") && entry.path().is_dir() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 pub fn remove_goal_worktree(repo_root: &Path, wt_root: &Path) {

@@ -542,6 +542,186 @@ pub(super) fn resolve_verify_specs(cfg: &Config, changed: &[String]) -> Vec<Veri
     detect_verify_specs(&cfg.workdir, changed)
 }
 
+fn dir_has_python_tests(dir: &Path) -> bool {
+    if dir.join("tests").is_dir() || dir.join("pytest.ini").is_file() {
+        return true;
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("pyproject.toml")) {
+        if raw.contains("[tool.pytest") {
+            return true;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten().take(64) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with("_test.py") || (name.starts_with("test_") && name.ends_with(".py")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dir_has_go_tests(dir: &Path) -> bool {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten().take(64) {
+            if entry.file_name().to_string_lossy().ends_with("_test.go") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_test_spec_in_dir(dir: &Path, workdir: &Path, lang: Lang) -> Option<VerifySpec> {
+    match lang {
+        Lang::Rust if dir.join("Cargo.toml").is_file() => {
+            let offline = std::env::var("CARGO_NET_OFFLINE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            Some(VerifySpec {
+                cmd: if offline {
+                    "cargo test --offline".to_string()
+                } else {
+                    "cargo test".to_string()
+                },
+                label: "cargo test".to_string(),
+                cwd: dir.to_path_buf(),
+            })
+        }
+        Lang::JsTs if dir.join("package.json").is_file() => {
+            let raw = fs::read_to_string(dir.join("package.json")).ok()?;
+            let val = json::parse(&raw).ok()?;
+            let Value::Obj(scripts) = val.get("scripts")? else {
+                return None;
+            };
+            let (_, Value::Str(body)) = scripts.iter().find(|(k, _)| k == "test")? else {
+                return None;
+            };
+            let b = body.trim();
+            if b.is_empty() || b.contains("no test specified") {
+                return None;
+            }
+            let (pm, pm_short) = if dir.join("bun.lock").is_file()
+                || dir.join("bun.lockb").is_file()
+                || workdir.join("bun.lock").is_file()
+                || workdir.join("bun.lockb").is_file()
+            {
+                ("bun run", "bun")
+            } else if dir.join("pnpm-lock.yaml").is_file()
+                || workdir.join("pnpm-lock.yaml").is_file()
+            {
+                ("pnpm", "pnpm")
+            } else if dir.join("yarn.lock").is_file() || workdir.join("yarn.lock").is_file() {
+                ("yarn", "yarn")
+            } else {
+                ("npm", "npm")
+            };
+            Some(VerifySpec {
+                cmd: format!("{pm} test"),
+                label: format!("{pm_short} test"),
+                cwd: dir.to_path_buf(),
+            })
+        }
+        Lang::Python if dir_has_python_tests(dir) => {
+            let cmd = if dir.join(".venv/bin/pytest").is_file() {
+                Some(".venv/bin/pytest -q")
+            } else if command_exists("pytest") {
+                Some("pytest -q")
+            } else {
+                None
+            }?;
+            Some(VerifySpec {
+                cmd: cmd.to_string(),
+                label: "pytest".to_string(),
+                cwd: dir.to_path_buf(),
+            })
+        }
+        Lang::Go if dir.join("go.mod").is_file() && dir_has_go_tests(dir) => Some(VerifySpec {
+            cmd: "go test ./...".to_string(),
+            label: "go test".to_string(),
+            cwd: dir.to_path_buf(),
+        }),
+        _ => None,
+    }
+}
+
+/// Resolve mechanical verification specs for autonomous `/goal` runs when no explicit
+/// `--check` command was supplied: honors `verify_cmd` overrides (`off`, custom, `folk.json`),
+/// and otherwise upgrades touched languages to real test runners (`cargo test`, `pytest`,
+/// `npm/pnpm/bun test`, `go test`) when present, falling back to static checks.
+pub(super) fn resolve_goal_verify_specs(cfg: &Config, changed: &[String]) -> Vec<VerifySpec> {
+    if let Some(res) = interpret_verify_override(&cfg.loop_cfg.verify_cmd, &cfg.workdir, changed) {
+        if !cfg.loop_cfg.verify_cmd.trim().eq_ignore_ascii_case("auto") {
+            return res;
+        }
+    } else if let Some(pf) = crate::agent::load_project_config(&cfg.workdir) {
+        if let Some(ref vc) = pf.verify_cmd {
+            if let Some(res) = interpret_verify_override(vc, &cfg.workdir, changed) {
+                if !vc.trim().eq_ignore_ascii_case("auto") {
+                    return res;
+                }
+            }
+        }
+    }
+
+    let mut specs: Vec<VerifySpec> = Vec::new();
+    let mut seen: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut push_unique = |spec: VerifySpec| {
+        let key = (spec.cwd.clone(), spec.cmd.clone());
+        if seen.insert(key) {
+            specs.push(spec);
+        }
+    };
+
+    let mut fallback_files: Vec<String> = Vec::new();
+    for rel in changed {
+        let Some(lang) = lang_for_path(rel) else {
+            continue;
+        };
+        let full = cfg.workdir.join(rel);
+        let start_dir = full
+            .parent()
+            .filter(|p| p.starts_with(&cfg.workdir))
+            .unwrap_or(&cfg.workdir);
+        let mut cur = Some(start_dir.to_path_buf());
+        let mut found_test = false;
+        while let Some(d) = cur {
+            if !d.starts_with(&cfg.workdir) {
+                break;
+            }
+            if let Some(tspec) = detect_test_spec_in_dir(&d, &cfg.workdir, lang) {
+                push_unique(tspec);
+                found_test = true;
+                break;
+            }
+            if d == cfg.workdir {
+                break;
+            }
+            cur = d.parent().map(Path::to_path_buf);
+        }
+        if !found_test {
+            fallback_files.push(rel.clone());
+        }
+    }
+
+    if !fallback_files.is_empty() {
+        for s in detect_verify_specs(&cfg.workdir, &fallback_files) {
+            push_unique(s);
+        }
+    }
+    drop(push_unique);
+    if specs.is_empty() && !changed.is_empty() {
+        for s in detect_verify_specs(&cfg.workdir, changed) {
+            let key = (s.cwd.clone(), s.cmd.clone());
+            if seen.insert(key) {
+                specs.push(s);
+            }
+        }
+    }
+    specs
+}
+
 #[cfg(test)]
 pub(super) fn resolve_verify_spec(cfg: &Config, changed: &[String]) -> Option<VerifySpec> {
     resolve_verify_specs(cfg, changed).into_iter().next()

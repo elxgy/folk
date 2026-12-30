@@ -8,13 +8,16 @@ pub mod analyst;
 pub mod worktree;
 
 use super::critic::{is_cancelled, run_pass_with_stats_opts};
-use super::git::{changed_files_between_maps, git_dirty_fingerprint, DirtyMap};
+use super::git::{
+    changed_files_between_maps, content_fingerprint, git_dirty_fingerprint, ContentFingerprint,
+};
 use super::race::parse_exit_code;
-use super::verify::resolve_verify_specs;
+use super::verify::resolve_goal_verify_specs;
 use super::LoopMode;
 use crate::agent::bash::{run_bash_streaming, truncate_middle};
 use crate::agent::plan::{load_plan, save_plan};
 use crate::agent::prompt::system_message_with_options;
+use crate::agent::runner::is_transient_chat_err;
 use crate::agent::session::resolve_server_caps;
 use crate::agent::transcript::write_transcript;
 use crate::agent::{one_line, user_message, AgentEvent, AgentHooks, Config};
@@ -28,14 +31,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use worktree::{prepare_goal_worktree, worktree_change_summary};
 
 pub use worktree::{
-    apply_goal_worktree, read_goal_worktree_patch, remove_goal_worktree, GOAL_WORKTREE_NAME,
+    apply_goal_worktree, cleanup_goal_pass_dirs, read_goal_worktree_patch, remove_goal_worktree,
+    GOAL_WORKTREE_NAME,
 };
-
-const GOAL_PASS_TURNS: usize = 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CriterionStatus {
@@ -124,6 +126,7 @@ pub struct GoalState {
     pub ledger: Vec<GoalLedgerEntry>,
     pub last_check_summary: String,
     pub last_gaps: Vec<String>,
+    pub last_handoff: Option<String>,
     pub oracle_advice: Option<String>,
     pub oracle_calls: usize,
     pub stall_streak: usize,
@@ -151,6 +154,7 @@ impl GoalState {
             ledger: Vec::new(),
             last_check_summary: String::new(),
             last_gaps: Vec::new(),
+            last_handoff: None,
             oracle_advice: None,
             oracle_calls: 0,
             stall_streak: 0,
@@ -222,6 +226,9 @@ impl GoalState {
         if let Some(ref adv) = self.oracle_advice {
             pairs.push(("oracle_advice".into(), Value::str(adv)));
         }
+        if let Some(ref handoff) = self.last_handoff {
+            pairs.push(("last_handoff".into(), Value::str(handoff)));
+        }
         Value::obj(pairs)
     }
 
@@ -289,6 +296,10 @@ impl GoalState {
             ledger,
             last_check_summary: v.get_str("last_check_summary").unwrap_or("").to_string(),
             last_gaps,
+            last_handoff: v
+                .get_str("last_handoff")
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
             oracle_advice: v
                 .get_str("oracle_advice")
                 .filter(|s| !s.trim().is_empty())
@@ -324,6 +335,31 @@ pub fn save_goal_state(session_dir: &Path, state: &GoalState) -> Result<(), Stri
 
 pub fn remove_goal_state(session_dir: &Path) {
     let _ = fs::remove_file(goal_state_path(session_dir));
+}
+
+/// Discard a goal completely: remove any isolated `wt-goal` git worktree, delete scratch
+/// `goal-pass-*` directories, and remove `goal.json`.
+pub fn discard_goal(workdir: &Path, session_dir: &Path) {
+    let wt_path = load_goal_state(session_dir)
+        .and_then(|g| g.worktree_path.map(PathBuf::from))
+        .unwrap_or_else(|| session_dir.join(GOAL_WORKTREE_NAME));
+    if wt_path.exists() {
+        let repo_root = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["rev-parse", "--show-toplevel"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| workdir.to_path_buf());
+        remove_goal_worktree(&repo_root, &wt_path);
+    }
+    cleanup_goal_pass_dirs(session_dir);
+    remove_goal_state(session_dir);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,7 +568,7 @@ fn run_mechanical_checks(
         };
         return (code == 0, summary);
     }
-    let specs = resolve_verify_specs(work_cfg, changed);
+    let specs = resolve_goal_verify_specs(work_cfg, changed);
     if specs.is_empty() {
         return (true, "No static check configured for touched files.".to_string());
     }
@@ -541,7 +577,7 @@ fn run_mechanical_checks(
     for spec in &specs {
         let mut scfg = work_cfg.clone();
         scfg.workdir = spec.cwd.clone();
-        let (out, is_err) = run_bash_streaming(&scfg, &spec.cmd, 120, cancel, None, None);
+        let (out, is_err) = run_bash_streaming(&scfg, &spec.cmd, 180, cancel, None, None);
         let code = parse_exit_code(&out, is_err);
         if code == 0 {
             parts.push(format!("{}: passed", spec.label));
@@ -556,6 +592,89 @@ fn run_mechanical_checks(
         }
     }
     (all_ok, parts.join("\n\n"))
+}
+
+/// Tracks genuine forward progress vs stalls and A→B→A oscillation across passes,
+/// ignoring mtime-only touches.
+#[derive(Default)]
+pub(super) struct GoalProgressTracker {
+    prev: Option<(ContentFingerprint, usize, usize, String)>,
+    seen_contents: VecDeque<(ContentFingerprint, usize)>,
+}
+
+impl GoalProgressTracker {
+    pub(super) fn record(
+        &mut self,
+        content_sig: ContentFingerprint,
+        passed_criteria: usize,
+        done_tasks: usize,
+        gap_sig: String,
+        stall_streak: &mut usize,
+    ) -> &'static str {
+        let mut stalled_reason = "";
+        if let Some((ref prev_c, prev_pass, prev_tasks, ref prev_gap)) = self.prev {
+            if passed_criteria > prev_pass {
+                *stall_streak = 0;
+            } else if *prev_c == content_sig && prev_pass == passed_criteria && prev_tasks == done_tasks {
+                *stall_streak += 1;
+                stalled_reason = "no file or plan progress";
+            } else if passed_criteria <= prev_pass
+                && self
+                    .seen_contents
+                    .iter()
+                    .any(|(seen_c, seen_p)| *seen_c == content_sig && *seen_p >= passed_criteria)
+            {
+                *stall_streak += 1;
+                stalled_reason = "oscillating between repeated workspace states";
+            } else if passed_criteria <= prev_pass
+                && !gap_sig.is_empty()
+                && *prev_gap == gap_sig
+                && done_tasks <= prev_tasks
+            {
+                *stall_streak += 1;
+                stalled_reason = "repeating the same unresolved failure";
+            } else {
+                *stall_streak = 0;
+            }
+        }
+        self.seen_contents.push_back((content_sig.clone(), passed_criteria));
+        while self.seen_contents.len() > 6 {
+            self.seen_contents.pop_front();
+        }
+        self.prev = Some((content_sig, passed_criteria, done_tasks, gap_sig));
+        stalled_reason
+    }
+}
+
+fn build_gap_signature(state: &GoalState) -> String {
+    let failing_ids: Vec<&str> = state
+        .criteria
+        .iter()
+        .filter(|c| c.status != CriterionStatus::Pass)
+        .map(|c| c.id.as_str())
+        .collect();
+    let first_gap = state
+        .last_gaps
+        .first()
+        .map(|g| one_line(g, 140).to_ascii_lowercase())
+        .unwrap_or_default();
+    if failing_ids.is_empty() && first_gap.is_empty() {
+        String::new()
+    } else {
+        format!("{}|{}", failing_ids.join(","), first_gap)
+    }
+}
+
+fn sleep_cancelable_goal(dur: Duration, cancel: &Option<Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if is_cancelled(cancel) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+    is_cancelled(cancel)
 }
 
 fn build_iteration_briefing(
@@ -606,6 +725,13 @@ fn build_iteration_briefing(
         for entry in &state.ledger[start..] {
             out.push_str(&format!("- Pass {}: {}\n", entry.iteration, entry.summary));
         }
+    }
+
+    if let Some(ref handoff) = state.last_handoff {
+        out.push_str(&format!(
+            "\nPrevious Pass Handoff (continue from here without redoing completed exploration):\n{}\n",
+            truncate_middle(handoff, 1200, None)
+        ));
     }
 
     if !change_summary.trim().is_empty() {
@@ -664,7 +790,7 @@ fn format_goal_report(state: &GoalState, heading: &str, detail_note: Option<&str
         format!("{secs}s")
     };
     let mut out = format!(
-        "### {heading}\n\n**Objective:** {}\n**Progress:** {passed}/{total} acceptance criteria verified · {} pass{} · {dur}",
+        "### {heading}\n\n{}\n\n{passed}/{total} criteria verified · {} pass{} · {dur}",
         state.objective,
         state.iteration,
         if state.iteration == 1 { "" } else { "es" }
@@ -676,16 +802,16 @@ fn format_goal_report(state: &GoalState, heading: &str, detail_note: Option<&str
             if state.oracle_calls == 1 { "" } else { "s" }
         ));
     }
-    out.push_str("\n\n**Acceptance Criteria:**\n");
+    out.push_str("\n\n");
     for c in &state.criteria {
-        let icon = match c.status {
-            CriterionStatus::Pass => "✓",
-            CriterionStatus::Fail => "✗",
-            CriterionStatus::Pending => "○",
+        let marker = match c.status {
+            CriterionStatus::Pass => "[x]",
+            CriterionStatus::Fail => "[ ] **Failed** ·",
+            CriterionStatus::Pending => "[ ]",
         };
-        out.push_str(&format!("- {icon} **{}** — {}", c.id, c.text));
+        out.push_str(&format!("- {marker} {}", c.text.split_whitespace().collect::<Vec<_>>().join(" ")));
         if !c.evidence.trim().is_empty() {
-            out.push_str(&format!(" — *{}*", one_line(&c.evidence, 180)));
+            out.push_str(&format!("\n  - {}", c.evidence.split_whitespace().collect::<Vec<_>>().join(" ")));
         }
         out.push('\n');
     }
@@ -700,7 +826,7 @@ fn format_goal_report(state: &GoalState, heading: &str, detail_note: Option<&str
     }
     if state.isolated {
         out.push_str(
-            "\n**Isolated worktree (`wt-goal`):** Review the diff in **Changes → Worktrees** and click **Apply** (or run `/goal apply`) when ready.",
+            "\n**Isolated worktree (`wt-goal`):** Review the diff in **Changes › Worktrees** and click **Apply** (or run `/goal apply`) when ready.",
         );
     } else if let Some(ref cp) = state.checkpoint_id {
         out.push_str(&format!(
@@ -872,7 +998,8 @@ pub fn run_goal_loop(
         persist_goal(session_dir.as_deref(), &state, on_event);
     }
 
-    let mut prev_fp: Option<(DirtyMap, usize, usize)> = None;
+    let mut tracker = GoalProgressTracker::default();
+    let mut last_stall_reason = "";
 
     // Unbounded fresh-context outer loop — runs until verified, user-cancelled, or true deadlock.
     loop {
@@ -919,7 +1046,6 @@ pub fn run_goal_loop(
 
         // Fresh context messages: immutable system prompt (warm KV slot 0) + crisp briefing.
         let mut pass_cfg = work_cfg.clone();
-        pass_cfg.max_turns = GOAL_PASS_TURNS;
         pass_cfg.loop_cfg.mode = LoopMode::Off;
         let pass_sd = session_dir
             .as_ref()
@@ -937,22 +1063,49 @@ pub fn run_goal_loop(
         );
         let pass_initial = vec![sys_msg, user_message(briefing)];
 
-        let (pass_steer_tx, pass_steer_rx) = mpsc::channel();
-        if let Ok(mut g) = active_steer_tx.lock() {
-            *g = Some(pass_steer_tx);
-        }
-        let pass_hooks = AgentHooks {
-            cancel: cancel.clone(),
-            steer_rx: Some(pass_steer_rx),
-            confirm_oracle: confirm_oracle.clone(),
-            confirm_bash: confirm_bash.clone(),
-            ask_user: ask_user.clone(),
-        };
-
-        let (pass_res, _pass_tools, pass_answer) =
-            run_pass_with_stats_opts(&pass_cfg, pass_initial, on_event, pass_hooks, true);
-        if let Ok(mut g) = active_steer_tx.lock() {
-            *g = None;
+        let mut pass_res: Result<(), String> = Ok(());
+        let mut pass_answer = String::new();
+        for retry in 0..=1usize {
+            let (pass_steer_tx, pass_steer_rx) = mpsc::channel();
+            if let Ok(mut g) = active_steer_tx.lock() {
+                *g = Some(pass_steer_tx);
+            }
+            let pass_hooks = AgentHooks {
+                cancel: cancel.clone(),
+                steer_rx: Some(pass_steer_rx),
+                confirm_oracle: confirm_oracle.clone(),
+                confirm_bash: confirm_bash.clone(),
+                ask_user: ask_user.clone(),
+            };
+            let (res, _tools, ans) = run_pass_with_stats_opts(
+                &pass_cfg,
+                pass_initial.clone(),
+                on_event,
+                pass_hooks,
+                true,
+            );
+            if let Ok(mut g) = active_steer_tx.lock() {
+                *g = None;
+            }
+            pass_answer = ans;
+            match res {
+                Err(ref e) if retry == 0 && is_transient_chat_err(e) && !is_cancelled(&cancel) => {
+                    emit_goal_progress(
+                        on_event,
+                        state.iteration,
+                        format!("transient server error ({}); retrying in 3s…", one_line(e, 60)),
+                    );
+                    if sleep_cancelable_goal(Duration::from_secs(3), &cancel) {
+                        pass_res = Ok(());
+                        break;
+                    }
+                    continue;
+                }
+                other => {
+                    pass_res = other;
+                    break;
+                }
+            }
         }
         if let (Some(main_sd), Some(psd)) = (session_dir.as_deref(), pass_sd.as_deref()) {
             sync_plan_out(main_sd, psd);
@@ -969,6 +1122,13 @@ pub fn run_goal_loop(
                 state.phase = "paused".to_string();
                 state.elapsed_secs = base_elapsed + run_started.elapsed().as_secs();
                 persist_goal(session_dir.as_deref(), &state, on_event);
+                let note = format!(
+                    "Paused after error: `{}`. Run `/goal resume` once resolved.",
+                    one_line(&e, 180)
+                );
+                let report = format_goal_report(&state, "Goal Paused (Error)", Some(&note));
+                append_goal_transcript_summary(cfg, &base_messages, &report, on_event);
+                on_event(&AgentEvent::Final { text: report });
                 return Err(e);
             }
         };
@@ -977,7 +1137,8 @@ pub fn run_goal_loop(
             continue; // handled cleanly at top of loop
         }
 
-        // Step D1: Mechanical verification floor (necessary, never sufficient).
+        // Step D1: Mechanical verification floor against ALL modified files in wt-goal
+        // (never just this pass's edits, so regressions from earlier passes cannot slip through).
         state.phase = "checking".to_string();
         state.elapsed_secs = base_elapsed + run_started.elapsed().as_secs();
         persist_goal(session_dir.as_deref(), &state, on_event);
@@ -989,14 +1150,10 @@ pub fn run_goal_loop(
 
         let after_dirty = git_dirty_fingerprint(&wt.worktree_root);
         let iter_changed = changed_files_between_maps(&before_dirty, &after_dirty);
-        let all_changed: Vec<String> = after_dirty.keys().cloned().collect();
-        let check_files = if iter_changed.is_empty() {
-            &all_changed
-        } else {
-            &iter_changed
-        };
+        let mut all_changed: Vec<String> = after_dirty.keys().cloned().collect();
+        all_changed.sort();
         let (mech_ok, mech_report) =
-            run_mechanical_checks(&work_cfg, &state.check_cmd, check_files, cancel.as_deref());
+            run_mechanical_checks(&work_cfg, &state.check_cmd, &all_changed, cancel.as_deref());
         state.last_check_summary = mech_report.clone();
 
         if is_cancelled(&cancel) {
@@ -1005,6 +1162,20 @@ pub fn run_goal_loop(
 
         let (done_tasks, total_tasks) = plan_counts(cfg);
         let milestones_remaining = total_tasks > 0 && done_tasks < total_tasks;
+
+        // Capture compact handoff note so fresh-context Pass N+1 preserves what Pass N accomplished.
+        state.last_handoff = if !pass_answer.trim().is_empty() {
+            Some(truncate_middle(pass_answer.trim(), 1000, None))
+        } else if !iter_changed.is_empty() {
+            Some(format!(
+                "Pass {} edited {} file(s) ({}) and completed {done_tasks}/{total_tasks} milestones.",
+                state.iteration,
+                iter_changed.len(),
+                iter_changed.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            ))
+        } else {
+            state.last_handoff.clone()
+        };
 
         let mut goal_achieved = false;
         if !mech_ok {
@@ -1020,13 +1191,18 @@ pub fn run_goal_loop(
                 ),
             });
         } else if rolled_on_turn_cap && milestones_remaining {
-            // Builder hit the 25-turn fresh-context rollover with milestones still left
-            // and builds cleanly — roll straight into the next fresh pass!
             state.last_gaps.clear();
+            let note = if !pass_answer.trim().is_empty() {
+                format!("; {}", one_line(&pass_answer, 80))
+            } else if !iter_changed.is_empty() {
+                format!("; edited {}", iter_changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            } else {
+                String::new()
+            };
             state.ledger.push(GoalLedgerEntry {
                 iteration: state.iteration,
                 summary: format!(
-                    "rolled fresh context ({done_tasks}/{total_tasks} milestones done, checks ok)"
+                    "rolled fresh context ({done_tasks}/{total_tasks} milestones done, checks ok{note})"
                 ),
             });
         } else {
@@ -1052,6 +1228,7 @@ pub fn run_goal_loop(
                 &mech_report,
                 window,
                 &cancel,
+                &confirm_bash,
                 on_event,
             )?;
 
@@ -1166,18 +1343,19 @@ pub fn run_goal_loop(
             return Ok(());
         }
 
-        // Step C: True Deadlock detection (no arbitrary iteration or time limits!).
-        let cur_fp = (
-            after_dirty,
+        // Step C: True Deadlock & Oscillation detection (no arbitrary iteration or time limits!).
+        let content_sig = content_fingerprint(&after_dirty);
+        let gap_sig = build_gap_signature(&state);
+        let reason = tracker.record(
+            content_sig,
             state.passed_criteria_count(),
             plan_counts(cfg).0,
+            gap_sig,
+            &mut state.stall_streak,
         );
-        if prev_fp.as_ref() == Some(&cur_fp) {
-            state.stall_streak += 1;
-        } else {
-            state.stall_streak = 0;
+        if !reason.is_empty() {
+            last_stall_reason = reason;
         }
-        prev_fp = Some(cur_fp);
 
         if state.stall_streak == 2 && state.use_oracle && work_cfg.oracle.is_enabled() {
             state.phase = "oracle_unblock".to_string();
@@ -1188,11 +1366,12 @@ pub fn run_goal_loop(
                 "stalled 2 passes · consulting Oracle to unblock…",
             );
             let q = format!(
-                "The local model is stuck on this coding goal after 2 passes with no forward progress.\n\n\
+                "The local model is stuck on this coding goal after 2 passes ({}).\n\n\
                  Objective:\n{}\n\n\
                  Current gaps / failures:\n{}\n\n\
                  Latest check output:\n{}\n\n\
                  Inspect the relevant files and give a concise, concrete diagnosis and step-by-step fix plan to unblock the next pass.",
+                if last_stall_reason.is_empty() { "no forward progress" } else { last_stall_reason },
                 state.objective,
                 state.last_gaps.join("\n- "),
                 truncate_middle(&state.last_check_summary, 2000, None)
@@ -1216,12 +1395,16 @@ pub fn run_goal_loop(
             state.phase = "blocked".to_string();
             state.elapsed_secs = base_elapsed + run_started.elapsed().as_secs();
             persist_goal(session_dir.as_deref(), &state, on_event);
+            let why = if last_stall_reason.is_empty() {
+                "no file, plan, or acceptance-criterion progress"
+            } else {
+                last_stall_reason
+            };
             let blockers = if state.last_gaps.is_empty() {
-                "No file, plan, or acceptance-criterion progress for 3 consecutive passes."
-                    .to_string()
+                format!("Paused after 3 consecutive passes with {why}.")
             } else {
                 format!(
-                    "Paused after 3 consecutive passes without progress. Remaining blockers:\n- {}",
+                    "Paused after 3 consecutive passes ({why}). Remaining blockers:\n- {}",
                     state.last_gaps.join("\n- ")
                 )
             };
@@ -1459,7 +1642,7 @@ STEPS:
             },
         ];
 
-        // 1. PASS without cited evidence must be rejected.
+        // 1. PASS without cited evidence or with trivial filler must be rejected.
         let v1 = parse_analyst_verdict(
             "CRITERION C1: PASS |\nCRITERION C2: PASS | src/lib.rs:42 verified\nVERDICT: PASS",
             &criteria,
@@ -1467,6 +1650,13 @@ STEPS:
         assert!(!v1.passed);
         assert_eq!(v1.updated_criteria[0].status, CriterionStatus::Fail);
         assert_eq!(v1.updated_criteria[1].status, CriterionStatus::Pass);
+
+        let v1b = parse_analyst_verdict(
+            "CRITERION C1: PASS | looks good\nCRITERION C2: PASS | src/lib.rs:42 verified\nVERDICT: PASS",
+            &criteria,
+        );
+        assert!(!v1b.passed);
+        assert_eq!(v1b.updated_criteria[0].status, CriterionStatus::Fail);
 
         // 2. Omitting C1 (even though it passed earlier) must fail the verdict.
         let v2 = parse_analyst_verdict(
@@ -1583,7 +1773,8 @@ STEPS:
         // 4. Pass 1 Implementation Analyst: inspects and catches C2 gap -> VERDICT: FAIL!
         // 5. Pass 2 builder: appends missing edge-case to `impl.txt`.
         // 6. Pass 2 builder final note.
-        // 7. Pass 2 Implementation Analyst: grades C1 PASS & C2 PASS with file:line -> VERDICT: PASS!
+        // 7. Pass 2 Implementation Analyst: inspects `impl.txt` via bash tool call.
+        // 8. Pass 2 Implementation Analyst: grades C1 PASS & C2 PASS with file:line -> VERDICT: PASS!
         let (url, count, srv) = spawn_mock_chat(vec![
             text_reply(
                 "CRITERIA:\n- C1: Create impl.txt with greeting\n- C2: Include edge-case handling in impl.txt\nSTEPS:\n- Create impl.txt\n- Add edge-case handling",
@@ -1595,6 +1786,7 @@ STEPS:
             ),
             bash_tool_reply("call-2", "printf 'edge-case-ok\\n' >> impl.txt"),
             text_reply("Added edge-case handling."),
+            bash_tool_reply("analyst-1", "cat impl.txt"),
             text_reply(
                 "CRITERION C1: PASS | impl.txt:1 verified greeting\nCRITERION C2: PASS | impl.txt:2 verified edge-case-ok\nGAPS:\n- none\nVERDICT: PASS",
             ),
@@ -1633,13 +1825,14 @@ STEPS:
         .unwrap();
         srv.join().unwrap();
 
-        assert_eq!(count.load(Ordering::Relaxed), 7);
+        assert_eq!(count.load(Ordering::Relaxed), 8);
         assert!(
             deltas.lock().unwrap().is_empty(),
             "goal passes must not flash premature Delta text"
         );
         assert_eq!(finals.lock().unwrap().len(), 1);
         assert!(finals.lock().unwrap()[0].contains("Goal Verified & Achieved"));
+        assert!(finals.lock().unwrap()[0].contains("- [x] Create impl.txt with greeting\n  - impl.txt:1"));
         assert!(passes.lock().unwrap().contains(&2), "must have rolled into pass 2 after analyst caught C2");
 
         let state = load_goal_state(&sd).unwrap();
@@ -1654,11 +1847,103 @@ STEPS:
         let wt_impl = fs::read_to_string(wt_root.join("impl.txt")).unwrap();
         assert!(wt_impl.contains("hello") && wt_impl.contains("edge-case-ok"));
 
-        // Apply wt-goal cleanly to the user's repo.
+        // Apply wt-goal cleanly to the user's repo & verify goal-pass-* cleanup.
         apply_goal_worktree(&repo, &sd, &wt_root).unwrap();
         let applied = fs::read_to_string(repo.join("impl.txt")).unwrap();
         assert!(applied.contains("hello") && applied.contains("edge-case-ok"));
         assert!(!wt_root.exists());
+        assert!(!sd.join("goal-pass-1").exists());
+        assert!(!sd.join("goal-pass-2").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_progress_tracker_detects_oscillation_and_repeated_failures() {
+        let mut tracker = GoalProgressTracker::default();
+        let mut streak = 0usize;
+        let state_a = vec![("a.rs".into(), " M".into(), 100, 111)];
+        let state_b = vec![("a.rs".into(), " M".into(), 105, 222)];
+        let state_c = vec![("a.rs".into(), " M".into(), 110, 333)];
+
+        // Pass 1: baseline state A
+        tracker.record(state_a.clone(), 1, 1, "C2|compile err".into(), &mut streak);
+        assert_eq!(streak, 0);
+
+        // Pass 2: edits to state B but hits the exact same failing gap without progress
+        let r2 = tracker.record(state_b.clone(), 1, 1, "C2|compile err".into(), &mut streak);
+        assert_eq!(streak, 1);
+        assert!(r2.contains("same unresolved failure"));
+
+        // Pass 3: oscillates back to state A (even with a different gap text) -> oscillation detected!
+        let r3 = tracker.record(state_a.clone(), 1, 1, "C2|other err".into(), &mut streak);
+        assert_eq!(streak, 2);
+        assert!(r3.contains("oscillating"));
+
+        // Pass 4: genuine criterion progress resets stall_streak cleanly.
+        tracker.record(state_c, 2, 2, String::new(), &mut streak);
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn goal_analyst_rejects_zero_tool_pass_and_discard_cleans_worktree() {
+        let root = tmp_dir("analyst-guard");
+        let repo = root.join("repo");
+        let sd = root.join("session");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let wt = prepare_goal_worktree(&repo, Some(&sd)).unwrap();
+        fs::write(wt.workdir.join("impl.txt"), "hello\n").unwrap();
+        fs::create_dir_all(sd.join("goal-pass-1")).unwrap();
+
+        let (url, _, srv) = spawn_mock_chat(vec![text_reply(
+            "CRITERION C1: PASS | impl.txt:1 verified\nGAPS:\n- none\nVERDICT: PASS",
+        )]);
+        let cfg = Config {
+            base_url: url,
+            workdir: wt.workdir.clone(),
+            stream: false,
+            context_window: 32768,
+            ..Config::default()
+        };
+        let mut st = GoalState::new("Create impl.txt".into(), "true".into(), false);
+        st.worktree_path = Some(wt.worktree_root.display().to_string());
+        st.criteria.push(GoalCriterion {
+            id: "C1".into(),
+            text: "Create impl.txt".into(),
+            status: CriterionStatus::Pending,
+            evidence: String::new(),
+        });
+        save_goal_state(&sd, &st).unwrap();
+
+        let (wt_summary, _) = worktree_change_summary(&wt.worktree_root);
+        let verdict = run_implementation_analyst(
+            &cfg,
+            &st,
+            &wt_summary,
+            "ok",
+            32768,
+            &None,
+            &None,
+            &|_| {},
+        )
+        .unwrap();
+        srv.join().unwrap();
+        assert!(
+            !verdict.passed,
+            "analyst must not pass with 0 tool calls on a changed worktree"
+        );
+        assert!(verdict
+            .gaps
+            .iter()
+            .any(|g| g.contains("without inspecting any files")));
+
+        // Discard cleans up wt-goal, goal-pass-1, and goal.json atomically.
+        discard_goal(&repo, &sd);
+        assert!(!wt.worktree_root.exists());
+        assert!(!sd.join("goal-pass-1").exists());
+        assert!(load_goal_state(&sd).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

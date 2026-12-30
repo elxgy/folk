@@ -694,3 +694,226 @@ fn auto_loop_suppresses_delta_until_final_is_committed() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn auto_loop_streams_delta_on_pure_qa_without_tools() {
+    let dir = std::env::temp_dir().join(format!("folk-auto-qa-stream-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"2 + 2 = 4.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let cfg = Config {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        workdir: dir.clone(),
+        stream: true,
+        context_window: 32768,
+        loop_cfg: LoopConfig {
+            mode: LoopMode::Auto,
+            max_passes: 2,
+            verify_cmd: String::new(),
+        },
+        ..Config::default()
+    };
+    let deltas = std::sync::Mutex::new(Vec::<String>::new());
+    let finals = std::sync::Mutex::new(Vec::<String>::new());
+    run_agent_with_loop(
+        &cfg,
+        crate::agent::initial_messages("t.json", "what is 2+2?".into()),
+        &|ev| match ev {
+            AgentEvent::Delta { text } => deltas.lock().unwrap().push(text.clone()),
+            AgentEvent::Final { text } => finals.lock().unwrap().push(text.clone()),
+            _ => {}
+        },
+        AgentHooks::default(),
+    )
+    .unwrap();
+    srv.join().unwrap();
+    assert_eq!(deltas.lock().unwrap().join(""), "2 + 2 = 4.");
+    assert_eq!(*finals.lock().unwrap(), vec!["2 + 2 = 4.".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_diff_summary_includes_new_untracked_files() {
+    let dir = std::env::temp_dir().join(format!("folk-diff-untracked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        assert!(Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success());
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    fs::write(dir.join("base.txt"), "base\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "init"]);
+
+    fs::write(dir.join("brand_new.rs"), "pub fn hello() -> usize { 42 }\n").unwrap();
+    let summary = super::git::git_diff_summary(&dir, 4000);
+    assert!(summary.contains("brand_new.rs"));
+    assert!(summary.contains("pub fn hello()"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_goal_verify_specs_upgrades_to_test_runners() {
+    let dir = std::env::temp_dir().join(format!("folk-goal-test-specs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("web")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    fs::write(
+        dir.join("web/package.json"),
+        r#"{"scripts":{"test":"vitest run","typecheck":"tsc --noEmit"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("web/pnpm-lock.yaml"), "").unwrap();
+
+    let mut cfg = Config {
+        workdir: dir.clone(),
+        ..Config::default()
+    };
+    let specs = super::verify::resolve_goal_verify_specs(
+        &cfg,
+        &["src/lib.rs".into(), "web/app.ts".into()],
+    );
+    assert!(specs.iter().any(|s| s.label == "cargo test"));
+    assert!(specs.iter().any(|s| s.cmd == "pnpm test"));
+
+    // Respects explicit "off" override.
+    cfg.loop_cfg.verify_cmd = "off".into();
+    assert!(super::verify::resolve_goal_verify_specs(&cfg, &["src/lib.rs".into()]).is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn race_loop_skips_apply_when_all_candidates_fail_checks() {
+    let dir = std::env::temp_dir().join(format!("folk-race-all-fail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        assert!(Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success());
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    fs::write(dir.join("app.txt"), "clean-original\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "init"]);
+
+    let tc = |id: &str, cmd: &str| {
+        let args = Value::obj(vec![("command".into(), Value::str(cmd.to_string()))]).to_json();
+        let call = Value::obj(vec![
+            ("id".into(), Value::str(id.to_string())),
+            ("type".into(), Value::str("function")),
+            (
+                "function".into(),
+                Value::obj(vec![
+                    ("name".into(), Value::str("bash")),
+                    ("arguments".into(), Value::str(args)),
+                ]),
+            ),
+        ]);
+        Value::obj(vec![(
+            "choices".into(),
+            Value::arr(vec![Value::obj(vec![
+                (
+                    "message".into(),
+                    Value::obj(vec![
+                        ("role".into(), Value::str("assistant")),
+                        ("content".into(), Value::str("")),
+                        ("tool_calls".into(), Value::arr(vec![call])),
+                    ]),
+                ),
+                ("finish_reason".into(), Value::str("tool_calls")),
+            ])]),
+        )])
+        .to_json()
+    };
+
+    // Single-slot local server runs 2 candidates sequentially -> deterministic reply ordering.
+    let (url, _, srv) = spawn_mock_replies(vec![
+        tc("c0", "printf 'broken-0\\n' > app.txt"),
+        text_reply("cand 0 broken"),
+        tc("c1", "printf 'broken-1\\n' > app.txt"),
+        text_reply("cand 1 broken"),
+        text_reply("WINNER: 0 — closest"),
+    ]);
+    let cfg = Config {
+        base_url: url,
+        workdir: dir.clone(),
+        session_dir: Some(dir.clone()),
+        stream: false,
+        context_window: 32768,
+        server_slots: 1,
+        loop_cfg: LoopConfig {
+            mode: LoopMode::Race,
+            max_passes: 2,
+            verify_cmd: "exit 1".into(),
+        },
+        ..Config::default()
+    };
+    let finals = std::sync::Mutex::new(Vec::<String>::new());
+    run_agent_with_loop(
+        &cfg,
+        crate::agent::initial_messages("t.json", "edit app.txt".into()),
+        &|ev| {
+            if let AgentEvent::Final { text } = ev {
+                finals.lock().unwrap().push(text.clone());
+            }
+        },
+        AgentHooks::default(),
+    )
+    .unwrap();
+    srv.join().unwrap();
+
+    // Live workspace MUST stay untouched when every candidate fails static checks!
+    assert_eq!(
+        fs::read_to_string(dir.join("app.txt")).unwrap(),
+        "clean-original\n"
+    );
+    assert!(finals.lock().unwrap()[0].contains("Not applied"));
+    assert!(dir.join("race-candidates/candidate-0.patch").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
