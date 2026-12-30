@@ -142,21 +142,63 @@ impl FolkRoot {
     pub(crate) fn render_transcript_items(
         &mut self,
         active_find_line: Option<usize>,
+        windowed: bool,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Vec<(usize, usize)>) {
         let mut items: Vec<AnyElement> = Vec::new();
         let mut line_to_item: Vec<(usize, usize)> = Vec::new();
-        let lines = self.app.lines.clone();
+        let lines = std::mem::take(&mut self.app.lines);
         let sel_ctx = self.text_selection_ctx(t, cx);
         let last_final_idx = lines.iter().rposition(|l| strip_final_prefix(l).is_some());
         let is_running = self.app.active_is_running();
 
+        let visible = self.scroll_transcript.top_item().saturating_sub(12)
+            ..=self.scroll_transcript.bottom_item().saturating_add(12);
+        #[cfg(test)]
+        { self.transcript_spacers = 0; }
         let mut final_ordinal = 0usize;
         let mut i = 0usize;
-        while i < lines.len() {
+        let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while i < lines.len() {
             let line = &lines[i];
             let is_active_match = active_find_line == Some(i);
+            let mut end = i + 1;
+            let work = is_work_line(line);
+            if work {
+                while end < lines.len() && is_work_line(&lines[end]) {
+                    end += 1;
+                }
+            }
+            let index = items.len();
+            if lines.len() > 64 {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                lines[i..end].hash(&mut h);
+                i.hash(&mut h);
+                let key = h.finish();
+                let unchanged = self.transcript_row_keys.get(index) == Some(&key);
+                if index < self.transcript_row_keys.len() {
+                    self.transcript_row_keys[index] = key;
+                } else {
+                    self.transcript_row_keys.push(key);
+                }
+                if windowed && unchanged && !visible.contains(&index)
+                    && last_final_idx != Some(i) && end + 12 < lines.len()
+                {
+                    if let Some(bounds) = self.scroll_transcript.bounds_for_item(index) {
+                        if bounds.size.height > gpui::px(0.) {
+                            line_to_item.push((i, index));
+                            items.push(div().w_full().h(bounds.size.height).into_any_element());
+                            final_ordinal += usize::from(strip_final_prefix(line).is_some());
+                            #[cfg(test)]
+                            { self.transcript_spacers += 1; }
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
 
             if let Some(rest) = line.strip_prefix("You: ") {
                 line_to_item.push((i, items.len()));
@@ -184,11 +226,9 @@ impl FolkRoot {
                 i += 1;
                 continue;
             }
-            if is_work_line(line) {
+            if work {
                 let start = i;
-                while i < lines.len() && is_work_line(&lines[i]) {
-                    i += 1;
-                }
+                i = end;
                 line_to_item.push((start, items.len()));
                 let active_detail = active_find_line.filter(|line| (start..i).contains(line));
                 items.push(self.render_work_group(
@@ -321,8 +361,13 @@ impl FolkRoot {
                     .into_any_element(),
             );
             i += 1;
+            }
+        }));
+        self.transcript_row_keys.truncate(if lines.len() > 64 { items.len() } else { 0 });
+        self.app.lines = lines;
+        if let Err(payload) = loop_res {
+            std::panic::resume_unwind(payload);
         }
-
         if let Some(live) = self.render_live_run(&sel_ctx, t, cx) {
             items.push(live);
         }

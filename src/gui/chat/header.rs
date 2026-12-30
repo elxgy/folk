@@ -121,8 +121,8 @@ impl FolkRoot {
         };
 
         let phase = self.spinner_phase();
-        let side_w = if self.app.side.open { self.app.side.width } else { 0.0 };
-        let rp_w = if rp_shown { self.app.rp.width.unwrap_or(384.0) } else { 0.0 };
+        let side_w = self.app.sidebar_width(vw);
+        let rp_w = if rp_shown { self.app.rp_layout(vw).3 } else { 0.0 };
         let center_w = (vw - side_w - rp_w).max(200.0);
         let pad_x = if center_w < 540.0 { 12.0 } else { 20.0 };
 
@@ -143,15 +143,14 @@ impl FolkRoot {
             .flex()
             .items_center()
             .gap(px(7.0))
-            .when(!self.app.side.open, |d| {
+            .when(side_w == 0.0, |d| {
                 d.child(
                     icon_btn("hdr-sidebar", Ico::Sidebar, 28.0, 15.5, false, false, t)
                         .tooltip(folk_tooltip("Show sidebar (Ctrl+B)"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app.side.open = true;
-                                this.app.side.dirty = true;
+                            cx.listener(move |this, _, _, cx| {
+                                this.app.toggle_project_sidebar(vw);
                                 cx.notify();
                             }),
                         ),
@@ -325,7 +324,7 @@ impl FolkRoot {
             );
         }
 
-        if !self.app.side.open {
+        if side_w == 0.0 {
             right = right.child(
                 icon_btn(
                     "hdr-settings",

@@ -2,7 +2,6 @@
 use super::*;
 use crate::gui::persistence::*;
 use folk::agent;
-use folk::http::parse_base_url;
 use folk::snapshots;
 use std::fs;
 use std::thread;
@@ -164,13 +163,18 @@ impl FolkApp {
                             reply,
                         );
                     }
+                    let failed_err = result.as_ref().err().cloned();
                     let _ = tx.send(GuiEvent::OracleDirect {
                         kind: "question".to_string(),
                         model: model_label,
                         result,
                         elapsed_secs: t0.elapsed().as_secs(),
                     });
-                    let _ = tx.send(GuiEvent::Done);
+                    if let Some(err) = failed_err {
+                        let _ = tx.send(GuiEvent::Failed(err));
+                    } else {
+                        let _ = tx.send(GuiEvent::Done);
+                    }
                     wake.notify();
                 });
                 true
@@ -269,13 +273,18 @@ impl FolkApp {
                         );
                         (reply, n_steps)
                     });
+                    let failed_err = result.as_ref().err().cloned();
                     let _ = tx.send(GuiEvent::OraclePlanReady {
                         model: model_label,
                         task,
                         result,
                         elapsed_secs: t0.elapsed().as_secs(),
                     });
-                    let _ = tx.send(GuiEvent::Done);
+                    if let Some(err) = failed_err {
+                        let _ = tx.send(GuiEvent::Failed(err));
+                    } else {
+                        let _ = tx.send(GuiEvent::Done);
+                    }
                     wake.notify();
                 });
                 true
@@ -407,102 +416,7 @@ impl FolkApp {
                 true
             }
             "/compact" => {
-                let Some(sd) = self.cfg.session_dir.clone() else {
-                    self.toast("Nothing to compact yet.", true);
-                    return true;
-                };
-                if self.runs.contains_key(&sd) {
-                    self.toast("Wait for the current run to finish before compacting.", true);
-                    return true;
-                }
-                let tx_path = sd.join("transcript.json");
-                let mut msgs = agent::load_transcript_file(&tx_path);
-                if msgs.len() <= 2 {
-                    self.toast("Nothing older to compact yet.", false);
-                    return true;
-                }
-                let (tx, rx) = std::sync::mpsc::channel();
-                let (steer_tx, _srx) = std::sync::mpsc::channel();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let run = ActiveRun {
-                    rx,
-                    steer_tx,
-                    cancel: cancel.clone(),
-                    started: Instant::now(),
-                    partial: String::new(),
-                    reasoning: String::new(),
-                    live_tool_cmd: None,
-                    live_tool_out: String::new(),
-                    live_status: Some("Compacting context…".to_string()),
-                    live_subagents: Vec::new(),
-                    active_delegate_header: None,
-                    turn_count: 0,
-                    tok_chars: 0,
-                    first_tok_at: None,
-                    last_tok_s: None,
-                    ctx_tokens: self.rp.ctx_tokens,
-                    ctx_measured: self.rp.ctx_measured,
-                    ctx_breakdown: self.rp.ctx_breakdown,
-                    last_timings: self.last_timings.clone(),
-                    lines_cache: self.lines.clone(),
-                    queued: Vec::new(),
-                    last_prompt: String::new(),
-                    pending_question: None,
-                    pending_oracle: None,
-                    pending_bash: None,
-                };
-                self.runs.insert(sd.clone(), run);
-                let cfg = self.cfg.clone();
-                let window = if self.server.ctx_window > 0 {
-                    self.server.ctx_window
-                } else {
-                    131_072
-                };
-                let focus = if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.to_string())
-                };
-                let wake = self.wake.clone();
-                thread::spawn(move || {
-                    let res = match parse_base_url(&cfg.base_url) {
-                        Ok(mut client) => {
-                            if !cfg.api_key.is_empty() {
-                                client = client.with_api_key(Some(cfg.api_key.clone()));
-                            }
-                            match agent::compact_messages(
-                                &cfg,
-                                &client,
-                                &mut msgs,
-                                window,
-                                focus.as_deref(),
-                                Some(&cancel),
-                            ) {
-                                Ok(detail) => {
-                                    let tmp = sd.join("transcript.json.tmp");
-                                    let body = msgs
-                                        .iter()
-                                        .map(|m| m.to_json())
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let _ = fs::write(&tmp, body)
-                                        .and_then(|_| fs::rename(&tmp, &tx_path));
-                                    let tool_tok = agent::active_tool_schema_tokens(
-                                        0,
-                                        cfg.oracle.is_enabled(),
-                                        true,
-                                    );
-                                    Ok((detail, agent::estimate_wire_tokens(&msgs, tool_tok)))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Err(e) => Err(e),
-                    };
-                    let _ = tx.send(GuiEvent::Compacted(res));
-                    let _ = tx.send(GuiEvent::Done);
-                    wake.notify();
-                });
+                self.compact_session((!rest.is_empty()).then(|| rest.to_string()));
                 true
             }
             _ => {

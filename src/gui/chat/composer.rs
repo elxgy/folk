@@ -408,11 +408,7 @@ impl FolkRoot {
         let no_proj = self.app.no_project_active;
         let has_projects = !self.app.projects.is_empty();
         let lane_w = self.app.theme_ui.chat_max_w;
-        let side_w = if self.app.side.open {
-            self.app.side.width
-        } else {
-            0.0
-        };
+        let side_w = self.app.sidebar_width(vw);
         let (rp_shown, _, _, rp_w) = self.app.rp_layout(vw);
         let center_w = (vw - side_w - if rp_shown { rp_w } else { 0.0 }).max(240.0);
         let pad_x = if center_w < 540.0 { 16.0 } else { 32.0 };
@@ -713,11 +709,12 @@ impl FolkRoot {
     pub(crate) fn render_dock(
         &mut self,
         vw: f32,
+        center_w: f32,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lane_w = self.app.theme_ui.chat_max_w;
-        let pad_x = if vw < 640.0 { 16.0 } else { 38.0 };
+        let pad_x = if center_w < 640.0 { 16.0 } else { 38.0 };
         let pb = if self.app.theme_ui.density_compact { 8.0 } else { 10.0 };
 
         div()
@@ -1518,14 +1515,10 @@ impl FolkRoot {
                 .w_full()
                 .max_h(px(220.0))
                 .id("slash-popup-scroll")
+                .track_scroll(&self.scroll_slashes)
                 .overflow_y_scroll()
                 .rounded(px(t.r_card))
                 .bg(t.raised)
-                .border_1()
-                .border_color(with_alpha(
-                    t.input_border,
-                    if t.is_light { 155 } else { 120 },
-                ))
                 .shadow(popup_shadows(t))
                 .p(px(5.0))
                 .flex()
@@ -1538,6 +1531,8 @@ impl FolkRoot {
                     div()
                         .id(SharedString::from(format!("slash-item-{i}")))
                         .h(px(30.0))
+                        .flex_shrink_0()
+                        .tooltip(folk_tooltip(desc.clone()))
                         .px(px(9.0))
                         .rounded(px(t.r_ctrl))
                         .cursor_pointer()
@@ -1561,7 +1556,9 @@ impl FolkRoot {
                         )
                         .child(
                             div()
-                                .min_w(px(108.0))
+                                .w(px(108.0))
+                                .overflow_hidden()
+                                .text_ellipsis()
                                 .flex_shrink_0()
                                 .font_family(MONO_FONT)
                                 .text_size(px(T_MICRO))

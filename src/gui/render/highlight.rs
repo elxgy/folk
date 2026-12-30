@@ -5,22 +5,51 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 thread_local! {
-    static HL_CACHE: std::cell::RefCell<HashMap<String, Vec<(String, SynTok)>>> =
-        std::cell::RefCell::new(HashMap::new());
+    static HL_CACHE: std::cell::RefCell<(u64, HashMap<(u64, usize), (u64, Vec<(String, SynTok)>)>)> =
+        std::cell::RefCell::new((0, HashMap::new()));
+}
+
+fn hl_key(lang: &str, line: &str) -> (u64, usize) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in lang.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    for &b in line.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h, lang.len().wrapping_add(line.len().wrapping_mul(31)))
 }
 
 pub(crate) fn hl_segments(line: &str, lang: &str) -> Vec<(String, SynTok)> {
-    let key = format!("{lang}\u{0}{line}");
-    if let Some(hit) = HL_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    let key = hl_key(lang, line);
+    if let Some(hit) = HL_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        guard.0 = guard.0.wrapping_add(1);
+        let tick = guard.0;
+        guard.1.get_mut(&key).map(|entry| {
+            entry.0 = tick;
+            entry.1.clone()
+        })
+    }) {
         return hit;
     }
     let out = hl_segments_raw(line, lang);
     HL_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        if m.len() > 4000 {
-            m.clear();
+        let mut guard = c.borrow_mut();
+        guard.0 = guard.0.wrapping_add(1);
+        let tick = guard.0;
+        if guard.1.len() >= 4000 {
+            let cutoff = tick.saturating_sub(2000);
+            guard.1.retain(|_, (last, _)| *last >= cutoff);
+            if guard.1.len() >= 3800 {
+                guard.1.clear();
+            }
         }
-        m.insert(key, out.clone());
+        guard.1.insert(key, (tick, out.clone()));
     });
     out
 }

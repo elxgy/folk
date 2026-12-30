@@ -723,18 +723,25 @@ impl FolkApp {
         if sha_clean.is_empty() || !sha_clean.chars().all(|c| c.is_ascii_hexdigit()) {
             return;
         }
-        let out = std::process::Command::new("git")
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(&self.cfg.workdir)
-            .args(["show", "--stat", "-p", sha_clean])
-            .stdin(std::process::Stdio::null())
-            .output();
+            .args(["show", "--stat", "-p", sha_clean]);
+        let out = folk::agent::bounded_output_truncated(
+            &mut cmd,
+            std::time::Duration::from_secs(8),
+            2 * 1024 * 1024,
+        );
         match out {
-            Ok(o) if o.status.success() => {
-                let text = String::from_utf8_lossy(&o.stdout).to_string();
+            Ok((o, truncated)) if o.status.success() => {
+                let mut text = String::from_utf8_lossy(&o.stdout).to_string();
                 if text.trim().is_empty() {
                     self.toast(&format!("Commit {sha_clean} has no diff"), false);
                 } else {
+                    if truncated {
+                        text.push_str("\n... [commit diff truncated at 2 MiB]\n");
+                    }
                     self.open_patch_view(&format!("commit {sha_clean}"), text);
                 }
             }

@@ -372,11 +372,12 @@ impl FolkRoot {
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            let d = read_worktree_diff(&wt_diff_p);
-                                            if d.trim().is_empty() {
-                                                this.app.toast("Worktree has no diff", false);
-                                            } else {
-                                                this.app.open_patch_view(&wt_diff_n, d);
+                                            match read_worktree_diff(&wt_diff_p) {
+                                                Ok(d) if d.trim().is_empty() => {
+                                                    this.app.toast("Worktree has no diff", false);
+                                                }
+                                                Ok(d) => this.app.open_patch_view(&wt_diff_n, d),
+                                                Err(err) => this.app.toast(&err, true),
                                             }
                                             cx.notify();
                                         }),

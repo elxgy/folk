@@ -39,13 +39,31 @@ impl FolkApp {
     pub(crate) const RP_FLOOR_W: f32 = RP_FLOOR_W;
     pub(crate) const MIN_CHAT_W: f32 = MIN_CHAT_W;
 
-    pub(crate) fn rp_layout(&self, vw: f32) -> (bool, f32, f32, f32) {
-        let side = if self.side.open {
-            self.side.width.clamp(240.0, 420.0)
-        } else {
+    pub(crate) fn sidebar_width(&self, vw: f32) -> f32 {
+        let width = self.side.width.clamp(240.0, 420.0);
+        let workspace_fits = vw >= Self::MIN_CHAT_W + Self::RP_FLOOR_W;
+        if !self.side.open || (self.rp.open && workspace_fits
+            && vw - width < 480.0 + Self::RP_MIN_W)
+        {
             0.0
-        };
-        let avail = vw - side - Self::MIN_CHAT_W;
+        } else {
+            width
+        }
+    }
+
+    pub(crate) fn toggle_project_sidebar(&mut self, vw: f32) {
+        self.side.open = self.sidebar_width(vw) == 0.0;
+        self.side.dirty = true;
+        if self.side.open && self.sidebar_width(vw) == 0.0 {
+            self.rp.open = false;
+            self.rp.dirty = true;
+        }
+    }
+
+    pub(crate) fn rp_layout(&self, vw: f32) -> (bool, f32, f32, f32) {
+        let side = self.sidebar_width(vw);
+        let min_chat = if side > 0.0 { 480.0 } else { Self::MIN_CHAT_W };
+        let avail = vw - side - min_chat;
         let shown = self.rp.open && avail >= Self::RP_FLOOR_W;
         let hi = Self::RP_MAX_W.min(avail).max(0.0);
         let lo = Self::RP_MIN_W.min(hi);
@@ -63,16 +81,6 @@ impl FolkApp {
             self.rp.open = false;
             self.rp.dirty = true;
             return;
-        }
-        let side = if self.side.open {
-            self.side.width.clamp(240.0, 420.0)
-        } else {
-            0.0
-        };
-        let avail = vw - side - Self::MIN_CHAT_W;
-        if avail < Self::RP_FLOOR_W && self.side.open {
-            self.side.open = false;
-            self.side.dirty = true;
         }
         self.rp.open = true;
         self.rp.dirty = true;

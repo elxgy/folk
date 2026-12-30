@@ -7,13 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_WIDGET_BYTES: usize = 96 * 1024;
-const MAX_RUNNING_PROVIDERS: usize = 4;
+const MAX_RUNNING_PROVIDERS: usize = 2;
 const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -61,6 +60,7 @@ struct Provider {
     enabled: bool,
     refresh_requested: bool,
     updated: Option<Instant>,
+    last_ok: Option<Instant>,
     data: Value,
     error: Option<String>,
 }
@@ -87,6 +87,7 @@ pub(crate) struct ProviderStatus {
     pub(crate) running: bool,
     pub(crate) has_ever_run: bool,
     pub(crate) updated: bool,
+    pub(crate) stale: bool,
     pub(crate) error: Option<String>,
     pub(crate) command: String,
 }
@@ -141,6 +142,7 @@ impl NativeWidgets {
                 provider.updated = Some(Instant::now());
                 match result {
                     Ok(data) => {
+                        provider.last_ok = Some(Instant::now());
                         provider.data = data;
                         provider.error = None;
                     }
@@ -226,7 +228,8 @@ impl NativeWidgets {
             enabled: provider.is_some_and(|p| p.enabled),
             running: self.running.contains(&key),
             has_ever_run: provider.is_some(),
-            updated: provider.is_some_and(|p| p.updated.is_some()),
+            updated: provider.is_some_and(|p| p.last_ok.is_some()),
+            stale: provider.is_some_and(|p| p.last_ok.is_some() && p.error.is_some()),
             error: provider.and_then(|p| p.error.clone()),
             command: key.command,
         })
@@ -431,6 +434,7 @@ fn empty_provider() -> Provider {
         enabled: false,
         refresh_requested: false,
         updated: None,
+        last_ok: None,
         data: Value::Null,
         error: None,
     }
@@ -516,38 +520,28 @@ pub(crate) fn test_data_command_for_scope(
 }
 
 fn run_data_command(run_dir: &Path, workspace: &Path, command: &str) -> Result<Value, String> {
-    let mut process = Command::new("timeout")
-        .args(["--kill-after=1s", "8s", "sh", "-c", command])
+    let mut cmd = agent::widget_shell()?;
+    cmd.args(["-c", command])
         .current_dir(run_dir)
         .env("FOLK_HOME", agent::folk_home_dir())
         .env("FOLK_WIDGETS_DIR", agent::global_widgets_dir())
-        .env("FOLK_WORKSPACE", workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("Cannot start data command: {err}"))?;
-    let mut stdout = Vec::new();
-    let read = process
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take((MAX_WIDGET_BYTES + 1) as u64)
-        .read_to_end(&mut stdout);
-    let exit = process
-        .wait()
-        .map_err(|err| format!("Cannot wait for data command: {err}"))?;
-    read.map_err(|err| format!("Cannot read widget data: {err}"))?;
-    if stdout.len() > MAX_WIDGET_BYTES {
-        return Err("Data command output exceeds 96 KiB".to_string());
+        .env("FOLK_WORKSPACE", workspace);
+    let out = agent::bounded_output(&mut cmd, Duration::from_secs(8), MAX_WIDGET_BYTES).map_err(
+        |err| {
+            if err.contains("output limit") {
+                "Data command output exceeds 96 KiB".to_string()
+            } else if err.contains("timed out") {
+                "Data command timed out after 8 seconds".to_string()
+            } else {
+                format!("Cannot run data command: {err}")
+            }
+        },
+    )?;
+    if !out.status.success() {
+        return Err(format!("Data command failed ({})", out.status));
     }
-    match exit.code() {
-        Some(0) => {}
-        Some(124 | 137) => return Err("Data command timed out after 8 seconds".to_string()),
-        _ => return Err(format!("Data command failed ({exit})")),
-    }
-    let raw =
-        std::str::from_utf8(&stdout).map_err(|_| "Data command output is not UTF-8".to_string())?;
+    let raw = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "Data command output is not UTF-8".to_string())?;
     let parsed = json::parse(raw).map_err(|err| format!("Data JSON: {err}"))?;
     match parsed {
         Value::Obj(_) => Ok(parsed),

@@ -51,26 +51,35 @@ pub(crate) fn scan_session_worktrees(session_dir: &Path) -> Vec<WorktreeItem> {
         if !name.starts_with("wt-") {
             continue;
         }
-        let count = Command::new("git")
-            .arg("-C")
-            .arg(&p)
-            .args(["status", "--porcelain=v1"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+        let changed_files = if name == folk::agent::GOAL_WORKTREE_NAME {
+            folk::agent::worktree_changed_files(&p)
+                .map(|files| files.len())
+                .unwrap_or(0)
+        } else {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_OPTIONAL_LOCKS", "0")
+                .arg("-C")
+                .arg(&p)
+                .args(["status", "--porcelain=v1"]);
+            folk::agent::bounded_output_truncated(
+                &mut cmd,
+                std::time::Duration::from_secs(3),
+                512 * 1024,
+            )
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
+            .filter(|(o, _)| o.status.success())
+            .map(|(o, _)| {
                 String::from_utf8_lossy(&o.stdout)
                     .lines()
                     .filter(|l| !l.trim().is_empty())
                     .count()
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+        };
         out.push(WorktreeItem {
             name,
             path: p,
-            changed_files: count,
+            changed_files,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -107,25 +116,35 @@ pub(crate) fn scan_race_candidates(session_dir: &Path) -> Vec<RaceCandidateItem>
     out
 }
 
-pub(crate) fn read_worktree_diff(wt_path: &Path) -> String {
-    let _ = Command::new("git")
+pub(crate) fn read_worktree_diff(wt_path: &Path) -> Result<String, String> {
+    if wt_path.file_name().and_then(|name| name.to_str())
+        == Some(folk::agent::GOAL_WORKTREE_NAME)
+    {
+        return folk::agent::try_read_goal_worktree_patch(wt_path)
+            .map(|patch| String::from_utf8_lossy(&patch).into_owned());
+    }
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(wt_path)
-        .args(["add", "-N", "."])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    Command::new("git")
-        .arg("-C")
-        .arg(wt_path)
-        .args(["diff", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
+        .args(["diff", "HEAD"]);
+    let (out, truncated) = folk::agent::bounded_output_truncated(
+        &mut cmd,
+        std::time::Duration::from_secs(10),
+        2 * 1024 * 1024,
+    )
+    .map_err(|e| format!("cannot read worktree diff: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cannot read worktree diff: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if truncated {
+        text.push_str("\n... [diff truncated at 2 MiB]\n");
+    }
+    Ok(text)
 }
 
 pub(super) fn apply_git_patch_file(workdir: &Path, patch: &Path) -> bool {
@@ -165,13 +184,17 @@ pub(super) fn remove_git_worktree(workdir: &Path, wt_path: &Path) {
 /// Fetch branch name, porcelain status, and diffstat off the UI thread.
 pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
     let run = |args: &[&str]| -> Option<Vec<u8>> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(workdir)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
+            .args(args);
+        let (out, _) = folk::agent::bounded_output_truncated(
+            &mut cmd,
+            std::time::Duration::from_secs(5),
+            2 * 1024 * 1024,
+        )
+        .ok()?;
         out.status.success().then_some(out.stdout)
     };
     let branch = run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -332,19 +355,21 @@ mod tests {
 
 /// Run a `list` widget command bounded by 2s timeout, capturing both stdout and stderr.
 pub(crate) fn run_list_command(workdir: &Path, spec: &str) -> (bool, String) {
-    match Command::new("timeout")
-        .args(["--kill-after=1s", "2s", "sh", "-c", spec])
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .output()
+    let mut cmd = match folk::agent::widget_shell() {
+        Ok(cmd) => cmd,
+        Err(err) => return (false, err),
+    };
+    match folk::agent::bounded_output(
+        cmd.args(["-c", spec]).current_dir(workdir),
+        std::time::Duration::from_secs(2),
+        64 * 1024,
+    )
     {
         Ok(o) => {
             let code = o.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&o.stdout).to_string();
             let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-            if code == 124 || code == 137 {
-                (false, "timed out after 2s (command killed)".to_string())
-            } else if code != 0 {
+            if code != 0 {
                 let mut msg = String::new();
                 if !stdout.trim().is_empty() {
                     msg.push_str(stdout.trim_end());

@@ -35,7 +35,7 @@ pub(crate) fn thread_find_matches(lines: &[String], query: &str) -> Vec<usize> {
 impl FolkRoot {
     pub(crate) fn render_transcript(
         &mut self,
-        vw: f32,
+        _vw: f32,
         center_w: f32,
         t: Theme,
         cx: &mut Context<Self>,
@@ -57,9 +57,21 @@ impl FolkRoot {
         };
 
         let lane_w = self.app.theme_ui.chat_max_w;
-        let pad_x = if vw < 640.0 { 16.0 } else { 38.0 };
+        let pad_x = if center_w < 640.0 { 16.0 } else { 38.0 };
         let compact = self.app.theme_ui.density_compact;
-        let (items, line_to_item) = self.render_transcript_items(active_find_line, t, cx);
+        // Reuse measured offscreen heights only while text wrapping and row order are stable.
+        let layout = (
+            px((center_w - 2.0 * pad_x).min(lane_w)),
+            px(16.0),
+            compact,
+            self.app.cfg.session_dir.clone(),
+        );
+        let windowed = self.app.lines.len() > 64
+            && !find_open && !self.app.scroll_to_bottom_now
+            && self.text_selection.borrow().anchor.is_none()
+            && self.transcript_layout.as_ref() == Some(&layout);
+        self.transcript_layout = Some(layout);
+        let (items, line_to_item) = self.render_transcript_items(active_find_line, windowed, t, cx);
         let item_count = items.len();
         let active_find_item = active_find_line.and_then(|target| {
             line_to_item
@@ -95,23 +107,15 @@ impl FolkRoot {
         }
         let minimap_turns = self.minimap_cache_turns.clone();
         let mut turn_item_ranges: Vec<(usize, usize)> = Vec::with_capacity(minimap_turns.len());
+        let item_for_line = |target| {
+            let ix = line_to_item.partition_point(|(line, _)| *line < target);
+            line_to_item.get(ix).map_or(item_count, |(_, item)| *item)
+        };
         for (ti, turn) in minimap_turns.iter().enumerate() {
-            let start_ix = line_to_item
-                .iter()
-                .find(|(li, _)| *li >= turn.line_idx)
-                .map(|(_, ix)| *ix)
-                .unwrap_or(0);
-            let next_start = minimap_turns
-                .get(ti + 1)
-                .and_then(|nt| {
-                    line_to_item
-                        .iter()
-                        .find(|(li, _)| *li >= nt.line_idx)
-                        .map(|(_, ix)| *ix)
-                })
-                .unwrap_or(item_count);
-            let end_ix = next_start.saturating_sub(1).max(start_ix);
-            turn_item_ranges.push((start_ix, end_ix));
+            let start_ix = item_for_line(turn.line_idx);
+            let next_start = minimap_turns.get(ti + 1)
+                .map_or(item_count, |next| item_for_line(next.line_idx));
+            turn_item_ranges.push((start_ix, next_start.saturating_sub(1).max(start_ix)));
         }
 
         let mut container = div()

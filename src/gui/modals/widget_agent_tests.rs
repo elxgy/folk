@@ -47,7 +47,7 @@ fn widget_command_resolves_quoted_names_and_keeps_request_text() {
     // Normal coding system prompt stays compact and does not inline the full design sheet.
     let base_sys = agent::system_prompt("/tmp/transcript.json");
     assert!(!base_sys.contains("## 5. Gold-standard recipes"));
-    assert!(base_sys.contains("Widget Design Sheet"));
+    assert!(base_sys.contains("Read widget schema before authoring"));
 }
 
 #[test]

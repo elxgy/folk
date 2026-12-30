@@ -66,74 +66,8 @@ pub(crate) fn resolve_gui_config(
         ..Config::default()
     };
     // Layer 3: FOLK_* env overrides
-    cfg.apply_search_env(env_fm);
-    if let Some(v) = env_fm("LOOP_MODE") {
-        if let Some(m) = agent::LoopMode::parse_opt(&v) {
-            cfg.loop_cfg.mode = m;
-        }
-    }
-    if let Some(v) = env_fm("LOOP_PASSES").and_then(|s| s.parse::<usize>().ok()) {
-        cfg.loop_cfg.max_passes = v.clamp(2, 4);
-    }
-    if let Some(v) = env_fm("LOOP_VERIFY_CMD") {
-        cfg.loop_cfg.verify_cmd = v.trim().to_string();
-    }
-    if let Some(v) = env_fm("ORACLE_MODE") {
-        let m = v.trim().to_ascii_lowercase();
-        if matches!(m.as_str(), "off" | "confirm" | "auto") {
-            cfg.oracle.mode = m;
-        }
-    }
-    if let Some(v) = env_fm("ORACLE_MODEL") {
-        cfg.oracle.model = v.trim().to_string();
-    }
-    if let Some(v) = env_fm("ORACLE_AGENT") {
-        cfg.oracle.agent = v.trim().to_string();
-    }
-    if let Some(v) = env_fm("ORACLE_MAX_CALLS").and_then(|s| s.parse::<usize>().ok()) {
-        cfg.oracle.max_calls = v.clamp(1, 20);
-    }
-    if let Some(v) = env_fm("BASE_URL").filter(|s| !s.trim().is_empty()) {
-        cfg.base_url = v;
-    }
-    if let Some(v) = env_fm("MODEL").filter(|s| !s.trim().is_empty()) {
-        cfg.model = v;
-    }
-    if let Some(v) = env_fm("API_KEY") {
-        cfg.api_key = v.trim().to_string();
-    }
-    if let Some(v) = env_fm("REASONING_EFFORT") {
-        cfg.reasoning_effort = v.trim().to_string();
-    }
-    if let Some(v) = env_fm("MAX_TURNS").and_then(|s| s.parse().ok()) {
-        if v > 0 {
-            cfg.max_turns = v;
-        }
-    }
-    if let Some(v) = env_fm("TEMPERATURE").and_then(|s| s.parse::<f64>().ok()) {
-        if v.is_finite() && (0.0..=2.0).contains(&v) {
-            cfg.temperature = v;
-        }
-    }
-    if let Some(v) = env_fm("MAX_TOKENS").and_then(|s| s.parse().ok()) {
-        if v > 0 {
-            cfg.max_tokens = v;
-        }
-    }
-    if let Some(v) = env_fm("COMPACT") {
-        let low = v.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "0" | "false" | "off" | "no") {
-            cfg.compact = false;
-        } else if matches!(low.as_str(), "1" | "true" | "on" | "yes") {
-            cfg.compact = true;
-        }
-    }
-    if let Some(v) = env_fm("COMPACT_THRESHOLD").and_then(|s| s.parse().ok()) {
-        cfg.compact_threshold = v;
-    }
-    if let Some(v) = env_fm("WORKDIR").filter(|s| !s.trim().is_empty()) {
-        cfg.workdir = PathBuf::from(v);
-    }
+    cfg.apply_env(env_fm);
+    cfg.loop_cfg.max_passes = cfg.loop_cfg.max_passes.clamp(2, 4);
     // Layer 4: explicit CLI flags
     let mut i = 0;
     while i < args.len() {

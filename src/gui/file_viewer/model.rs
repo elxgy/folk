@@ -193,19 +193,29 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<(String, bool), St
 
 fn fetch_git_diff_text(workdir: &Path, rel: &str) -> Option<String> {
     let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
             .arg("--literal-pathspecs")
             .arg("-C")
             .arg(workdir)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
+            .args(args);
+        let (out, truncated) = folk::agent::bounded_output_truncated(
+            &mut cmd,
+            std::time::Duration::from_secs(5),
+            2 * FILE_VIEW_MAX_BYTES,
+        )
+        .ok()?;
         if !out.status.success() {
             return None;
         }
-        let s = String::from_utf8_lossy(&out.stdout).to_string();
-        (!s.trim().is_empty()).then_some(s)
+        let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+        if s.trim().is_empty() {
+            return None;
+        }
+        if truncated {
+            s.push_str("\n... [diff truncated at preview limit]\n");
+        }
+        Some(s)
     };
     if let Some(d) = run(&["diff", "HEAD", "--", rel]) {
         return Some(d);
@@ -217,15 +227,16 @@ fn fetch_git_diff_text(workdir: &Path, rel: &str) -> Option<String> {
         return Some(d);
     }
     // Check if untracked file and synthesize a bounded addition diff.
-    let untracked = std::process::Command::new("git")
+    let mut ls_cmd = std::process::Command::new("git");
+    ls_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("--literal-pathspecs")
         .arg("-C")
         .arg(workdir)
-        .args(["ls-files", "--others", "--exclude-standard", "--", rel])
-        .stdin(std::process::Stdio::null())
-        .output()
+        .args(["ls-files", "--others", "--exclude-standard", "--", rel]);
+    let untracked = folk::agent::bounded_output(&mut ls_cmd, std::time::Duration::from_secs(3), 64 * 1024)
         .ok()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false);
     if untracked {
         let full = workdir.join(rel);

@@ -37,11 +37,11 @@ impl FolkRoot {
         if self.app.toasts.is_empty() {
             return None;
         }
-        let _ = (rp_shown, rp_w);
+        let right_inset = if rp_shown { rp_w + 16.0 } else { 16.0 };
         let mut stack = div()
             .absolute()
-            .bottom(px(16.0))
-            .right(px(16.0))
+            .top(px(56.0))
+            .right(px(right_inset))
             .flex()
             .flex_col()
             .items_end()
@@ -396,8 +396,7 @@ impl FolkRoot {
                 let _ = self.app.open_new_no_project_thread();
             }
             PaletteAction::ToggleSidebar => {
-                self.app.side.open = !self.app.side.open;
-                self.app.side.dirty = true;
+                self.app.toggle_project_sidebar(vw);
             }
             PaletteAction::ToggleRightPanel => self.app.toggle_workspace_panel(vw),
             PaletteAction::ToggleChangesView => {
@@ -747,9 +746,9 @@ impl FolkRoot {
         let test_output = self.app.widget_editor.test_output.clone();
         let phase = self.spinner_phase();
 
-        // Live GPU preview when kind == "ui"
+        // Live GPU preview (or inline validation error) when kind == "ui"
         let preview_el: Option<AnyElement> = if kind == "ui" {
-            let parsed_view = if self.app.widget_editor.file_mode {
+            let parsed_res: Result<Value, String> = if self.app.widget_editor.file_mode {
                 let wd = self.app.cfg.workdir.clone();
                 let is_g = scope == "global";
                 let spec = self.app.widget_editor.spec.clone();
@@ -758,32 +757,53 @@ impl FolkRoot {
                     .native_widgets
                     .file_preview(&wd, is_g, &spec)
                     .cloned()
+                    .ok_or_else(|| "Layout file could not be loaded or is invalid JSON".to_string())
             } else {
-                json::parse(&self.app.widget_editor.spec).ok()
+                json::parse(&self.app.widget_editor.spec)
+                    .map_err(|e| format!("Layout JSON error: {e}"))
+                    .and_then(|v| {
+                        agent::validate_widget_view(&v)?;
+                        Ok(v)
+                    })
             };
             let sample_data = test_output
                 .as_ref()
                 .filter(|(ok, _)| *ok)
                 .and_then(|(_, out)| json::parse(out).ok())
                 .unwrap_or(Value::Null);
-            parsed_view.map(|view| {
-                let mut no_svg = |_: &str| None;
-                div()
+            Some(match parsed_res {
+                Ok(view) => {
+                    let mut no_svg = |_: &str| None;
+                    div()
+                        .w_full()
+                        .rounded(px(t.r_card))
+                        .bg(t.bg)
+                        .p(px(10.0))
+                        .child(render_native_view(
+                            "editor-preview",
+                            &view,
+                            &sample_data,
+                            false,
+                            t,
+                            &mut no_svg,
+                            cx,
+                            &|_, _, _| {},
+                        ))
+                        .into_any_element()
+                }
+                Err(val_err) => div()
                     .w_full()
                     .rounded(px(t.r_card))
-                    .bg(t.bg)
-                    .p(px(10.0))
-                    .child(render_native_view(
-                        "editor-preview",
-                        &view,
-                        &sample_data,
-                        false,
-                        t,
-                        &mut no_svg,
-                        cx,
-                        &|_, _, _| {},
-                    ))
-                    .into_any_element()
+                    .bg(with_alpha(t.red, 18))
+                    .border_1()
+                    .border_color(with_alpha(t.red, 90))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(T_CAPTION))
+                    .text_color(t.red)
+                    .whitespace_normal()
+                    .child(SharedString::from(val_err))
+                    .into_any_element(),
             })
         } else {
             None

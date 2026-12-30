@@ -124,7 +124,8 @@ pub(crate) fn apply_subagent_progress(list: &mut Vec<LiveSubagent>, role: &str, 
 impl FolkApp {
     pub(crate) fn drain_events(&mut self) -> bool {
         let mut any = false;
-        let mut finished: Vec<(PathBuf, bool, Option<(String, Vec<agent::Attachment>)>)> = Vec::new();
+        let mut finished: Vec<(PathBuf, bool, bool, Option<(String, Vec<agent::Attachment>)>)> =
+            Vec::new();
         let active_sd = self.cfg.session_dir.clone();
         let mut widgets_dirty = false;
         let mut server_error = false;
@@ -141,17 +142,32 @@ impl FolkApp {
             while let Ok(ev) = run.rx.try_recv() {
                 any = true;
                 match ev {
+                    GuiEvent::InitialContext(bd) => {
+                        let previous = run.ctx_breakdown.total();
+                        run.ctx_tokens = if run.ctx_tokens > 0 && previous > 0 {
+                            run.ctx_tokens.saturating_add(bd.total()).saturating_sub(previous)
+                        } else {
+                            bd.total()
+                        };
+                        run.ctx_breakdown = bd;
+                        run.ctx_measured = false;
+                        if is_active {
+                            self.rp.ctx_tokens = run.ctx_tokens;
+                            self.rp.ctx_breakdown = bd;
+                            self.rp.ctx_measured = false;
+                        }
+                    }
                     GuiEvent::Agent(AgentEvent::Turn {
                         context_tokens,
-                        prompt_tokens,
+                        context_measured,
+                        breakdown: bd,
                         completion_tokens,
                         elapsed_secs,
                         timings,
                         ..
                     }) => {
-                        let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
                         run.ctx_tokens = context_tokens;
-                        run.ctx_measured = prompt_tokens > 0;
+                        run.ctx_measured = context_measured;
                         if bd.total() > 0 {
                             run.ctx_breakdown = bd;
                         }
@@ -168,12 +184,6 @@ impl FolkApp {
                         {
                             run.last_tok_s = Some(completion_tokens as f32 / elapsed_secs as f32);
                         }
-                        persist_ctx_queue.push((
-                            sd.clone(),
-                            run.ctx_tokens,
-                            run.ctx_measured,
-                            run.last_timings.clone(),
-                        ));
                         if is_active {
                             self.rp.ctx_tokens = run.ctx_tokens;
                             self.rp.ctx_measured = run.ctx_measured;
@@ -372,7 +382,7 @@ impl FolkApp {
                         run.live_status = None;
                     }
                     GuiEvent::Agent(AgentEvent::Compaction { ok, detail }) => {
-                        let line = format!("[compacted: {detail}]");
+                        let line = if ok { format!("[compacted: {detail}]") } else { format!("@note {detail}") };
                         run.lines_cache.push(line.clone());
                         if ok {
                             let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
@@ -535,37 +545,29 @@ impl FolkApp {
                         }
                         server_error = true;
                     }
-                    GuiEvent::Compacted(res) => match res {
-                        Ok((detail, new_tokens)) => {
+                    GuiEvent::ContextUpdated { detail, breakdown, compacted } => {
+                        let tokens = breakdown.total();
+                        run.ctx_tokens = tokens;
+                        run.ctx_measured = false;
+                        run.ctx_breakdown = breakdown;
+                        run.last_timings = TurnTimings::default();
+                        if compacted {
                             let line = format!("[compacted: {detail}]");
-                            let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
-                            let eff_tokens = if bd.total() > 0 { bd.total() } else { new_tokens };
                             run.lines_cache.push(line.clone());
-                            run.ctx_tokens = eff_tokens;
-                            run.ctx_measured = false;
-                            run.ctx_breakdown = bd;
-                            run.last_timings = TurnTimings::default();
-                            persist_ctx_queue.push((
-                                sd.clone(),
-                                eff_tokens,
-                                false,
-                                TurnTimings::default(),
-                            ));
-                            if is_active {
-                                self.lines.push(line);
-                                self.rp.ctx_tokens = eff_tokens;
-                                self.rp.ctx_measured = false;
-                                self.rp.ctx_breakdown = bd;
-                                self.last_timings = TurnTimings::default();
-                            }
-                            toast_msg = Some((format!("Compacted: {detail}"), false));
+                            if is_active { self.lines.push(line); }
                         }
-                        Err(e) => {
-                            toast_msg = Some((format!("Compact failed: {e}"), true));
+                        persist_ctx_queue.push((sd.clone(), tokens, false, TurnTimings::default()));
+                        if is_active {
+                            self.rp.ctx_tokens = tokens;
+                            self.rp.ctx_measured = false;
+                            self.rp.ctx_breakdown = breakdown;
+                            self.last_timings = TurnTimings::default();
+                            toast_msg = Some((detail, false));
                         }
-                    },
-                    GuiEvent::Done => {
+                    }
+                    GuiEvent::Done | GuiEvent::Failed(_) => {
                         let was_stopped = run.cancel.load(Ordering::Relaxed);
+                        let failed = !was_stopped && matches!(&ev, GuiEvent::Failed(_));
                         if was_stopped {
                             if !run.reasoning.trim().is_empty() {
                                 let line = format!("thinking: {}", run.reasoning.trim());
@@ -587,13 +589,29 @@ impl FolkApp {
                             if is_active {
                                 self.lines.push("@note Stopped.".to_string());
                             }
+                        } else if let GuiEvent::Failed(message) = ev {
+                            let line = format!("ERROR: {message}");
+                            if run.lines_cache.last() != Some(&line) {
+                                run.lines_cache.push(line.clone());
+                                if is_active {
+                                    self.lines.push(line);
+                                }
+                            }
+                            let low = message.to_ascii_lowercase();
+                            if low.contains("connection")
+                                || low.contains("timed out")
+                                || low.contains("http 5")
+                                || low.contains("refused")
+                            {
+                                server_error = true;
+                            }
                         }
-                        let next_queued = if !was_stopped && !run.queued.is_empty() {
+                        let next_queued = if !failed && !was_stopped && !run.queued.is_empty() {
                             Some(run.queued.remove(0))
                         } else {
                             None
                         };
-                        finished.push((sd.clone(), was_stopped, next_queued));
+                        finished.push((sd.clone(), was_stopped, failed, next_queued));
                         break;
                     }
                 }
@@ -620,7 +638,7 @@ impl FolkApp {
             self.persist_session_context(&sd, tokens, measured, &timings);
         }
         if !finished.is_empty() {
-            for (sd, _stopped, next_prompt) in finished {
+            for (sd, was_stopped, was_failed, next_prompt) in finished {
                 let is_active = self.cfg.session_dir.as_deref() == Some(sd.as_path());
                 if is_active {
                     self.rp.goal_cache = None;
@@ -628,13 +646,31 @@ impl FolkApp {
                 }
                 let removed = self.runs.remove(&sd);
                 if let Some(ref r) = removed {
-                    let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
-                    let (final_tokens, final_measured) = if r.ctx_tokens > 0 && r.ctx_measured {
-                        (r.ctx_tokens, true)
-                    } else if bd.total() > 0 {
-                        (bd.total(), false)
+                    let is_goal_run = r
+                        .lines_cache
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .any(|l| l.starts_with("@goal "));
+                    let (bd, final_tokens, final_measured) = if is_goal_run {
+                        // Goal passes run in `goal-pass-N`; recompute root session transcript context
+                        // cleanly instead of overwriting root `meta.json` with a pass's token count.
+                        let root_bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
+                        (root_bd, root_bd.total(), false)
                     } else {
-                        (r.ctx_tokens, false)
+                        let bd = if r.ctx_breakdown.total() > 0 && r.ctx_tokens > 0 {
+                            r.ctx_breakdown
+                        } else {
+                            Self::read_session_wire_breakdown(&sd, oracle_enabled)
+                        };
+                        let (tok, meas) = if r.ctx_tokens > 0 {
+                            (r.ctx_tokens, r.ctx_measured)
+                        } else if bd.total() > 0 {
+                            (bd.total(), false)
+                        } else {
+                            (r.ctx_tokens, false)
+                        };
+                        (bd, tok, meas)
                     };
                     if final_tokens > 0 {
                         self.persist_session_context(&sd, final_tokens, final_measured, &r.last_timings);
@@ -656,8 +692,26 @@ impl FolkApp {
                     if let Some(r) = self.runs.get_mut(&sd) {
                         r.queued = remaining_queue;
                     }
-                } else if !is_active {
-                    self.unread_sessions.insert(sd.clone());
+                } else {
+                    if !remaining_queue.is_empty() {
+                        for (mut prompt, attachments) in remaining_queue.into_iter().rev() {
+                            for attachment in attachments {
+                                prompt.push_str(&format!("\nAttached file: {}", attachment.saved_path.display()));
+                            }
+                            self.composer.stashed_prompts.insert(0, prompt);
+                        }
+                        self.composer.stashed_prompts.truncate(10);
+                        if !self.demo.mode {
+                            let _ = save_settings(&self.settings_snapshot());
+                        }
+                        let msg = if was_failed && !was_stopped {
+                            "Run failed. Queued prompts paused and moved to stash."
+                        } else {
+                            "Run stopped. Queued prompts moved to stash."
+                        };
+                        self.toast(msg, true);
+                    }
+                    if !is_active { self.unread_sessions.insert(sd.clone()); }
                 }
             }
             if self.runs.is_empty() {

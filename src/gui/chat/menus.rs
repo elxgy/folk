@@ -479,6 +479,58 @@ impl FolkRoot {
                 .child(brow);
         }
 
+        let (obs_busy, local_busy, total_slots) = self.app.slot_telemetry();
+        let timings = &self.app.last_timings;
+        let kv_hit = (timings.cache_n + timings.prompt_n > 0).then(|| {
+            let pct = (timings.cache_n as f64 * 100.0
+                / (timings.cache_n + timings.prompt_n) as f64)
+                .round() as u32;
+            format!("{pct}%")
+        });
+        let speed = (timings.predicted_per_second > 0.5)
+            .then(|| format!("{:.1} tok/s", timings.predicted_per_second));
+        if total_slots > 0 || kv_hit.is_some() || speed.is_some() {
+            let mut diag = div().flex().flex_col().gap(px(2.5));
+            if total_slots > 0 {
+                let slot_detail = match obs_busy {
+                    Some(sb) => format!("{sb}/{total_slots} server · {local_busy} local"),
+                    None => format!("{local_busy}/{total_slots} local"),
+                };
+                diag = diag.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(T_CAPTION))
+                        .child(div().text_color(t.muted).child("Slots"))
+                        .child(div().text_color(t.soft).child(SharedString::from(slot_detail))),
+                );
+            }
+            if let Some(hit) = kv_hit {
+                diag = diag.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(T_CAPTION))
+                        .child(div().text_color(t.muted).child("KV cache hit"))
+                        .child(div().text_color(t.ok).child(SharedString::from(hit))),
+                );
+            }
+            if let Some(tps) = speed {
+                diag = diag.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(T_CAPTION))
+                        .child(div().text_color(t.muted).child("Throughput"))
+                        .child(div().text_color(t.soft).child(SharedString::from(tps))),
+                );
+            }
+            card = card.child(hairline_h(t)).child(diag);
+        }
+
         card = card.child(hairline_h(t)).child(
             div()
                 .id("mm-open-settings")
@@ -722,11 +774,7 @@ impl FolkRoot {
                 .child(card)
                 .into_any_element();
         }
-        let side_w = if self.app.side.open {
-            self.app.side.width.clamp(240.0, 420.0)
-        } else {
-            0.0
-        };
+        let side_w = self.app.sidebar_width(vw);
         let center_w = (vw - side_w - if rp_shown { rp_w } else { 0.0 }).max(240.0);
         let pad_x = if vw < 640.0 { 14.0 } else { 28.0 };
         let lane_inner = (center_w - pad_x * 2.0).min(self.app.theme_ui.chat_max_w).max(200.0);
@@ -1038,11 +1086,7 @@ impl FolkRoot {
                 .child(card)
                 .into_any_element();
         }
-        let left_pad = if self.app.side.open {
-            self.app.side.width.clamp(240.0, 420.0)
-        } else {
-            0.0
-        };
+        let left_pad = self.app.sidebar_width(self.last_vw);
         let right_pad = if rp_shown { rp_w } else { 0.0 };
         div()
             .size_full()

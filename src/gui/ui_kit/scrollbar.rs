@@ -260,7 +260,7 @@ impl FolkRoot {
             return false;
         }
 
-        if self.app.side.open && self.scroll_sidebar.bounds().contains(&pos) {
+        if self.app.sidebar_width(self.last_vw) > 0.0 && self.scroll_sidebar.bounds().contains(&pos) {
             return self.nudge_smooth_scroll(ScrollbarTarget::Sidebar, delta_lines_y, cx);
         }
         if self.app.rp_layout(self.last_vw).0 {

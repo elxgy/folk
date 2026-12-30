@@ -1,5 +1,6 @@
 // Core FolkApp state, event/domain types, and shared filesystem helpers.
 pub(crate) mod commands;
+mod context_ops;
 pub(crate) mod events;
 pub(crate) mod init;
 pub(crate) mod probes;
@@ -136,7 +137,12 @@ pub(crate) enum ProjectPathState {
 
 pub(crate) enum GuiEvent {
     Agent(AgentEvent),
-    Compacted(Result<(String, usize), String>),
+    InitialContext(agent::ContextBreakdown),
+    ContextUpdated {
+        detail: String,
+        breakdown: agent::ContextBreakdown,
+        compacted: bool,
+    },
     AskUser {
         req: UserQuestionRequest,
         reply: SyncSender<Result<String, String>>,
@@ -161,6 +167,7 @@ pub(crate) enum GuiEvent {
         result: Result<(String, usize), String>,
         elapsed_secs: u64,
     },
+    Failed(String),
     Done,
 }
 

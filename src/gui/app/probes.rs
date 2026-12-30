@@ -353,9 +353,9 @@ impl FolkApp {
         self.server.last_ctx_window_model.clear();
     }
 
-    /// Return `(busy_slots, total_slots)` combining live server `/slots` telemetry with
-    /// active local agent runs and running subagents across all sessions.
-    pub(crate) fn live_slot_usage(&self) -> (usize, usize) {
+    /// Return `(server_observed_busy, local_active_busy, total_slots)` separately
+    /// so telemetry views can distinguish real server observations from local activity.
+    pub(crate) fn slot_telemetry(&self) -> (Option<usize>, usize, usize) {
         let total = self.server.slots;
         let mut local_busy = 0usize;
         for run in self.runs.values() {
@@ -374,10 +374,15 @@ impl FolkApp {
                 local_busy += 1;
             }
         }
-        let combined = self
-            .server
-            .slots_busy
-            .map(|server_busy| server_busy.max(local_busy))
+        (self.server.slots_busy, local_busy, total)
+    }
+
+    /// Return `(busy_slots, total_slots)` combining live server `/slots` telemetry with
+    /// active local agent runs and running subagents across all sessions.
+    pub(crate) fn live_slot_usage(&self) -> (usize, usize) {
+        let (server_busy, local_busy, total) = self.slot_telemetry();
+        let combined = server_busy
+            .map(|sb| sb.max(local_busy))
             .unwrap_or(local_busy);
         let busy = if total > 0 {
             combined.min(total)

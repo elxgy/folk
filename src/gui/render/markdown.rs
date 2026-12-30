@@ -472,8 +472,8 @@ enum CachedMdBlock {
 }
 
 thread_local! {
-    static MD_CACHE: RefCell<HashMap<(u64, usize), Arc<Vec<CachedMdBlock>>>> =
-        RefCell::new(HashMap::new());
+    static MD_CACHE: RefCell<(u64, HashMap<(u64, usize), (u64, Arc<Vec<CachedMdBlock>>)>)> =
+        RefCell::new((0, HashMap::new()));
 }
 
 fn parse_inline_cached(src: &str) -> CachedInline {
@@ -606,7 +606,15 @@ fn push_inline_tokens(
 
 fn cached_blocks(src: &str) -> Arc<Vec<CachedMdBlock>> {
     let key = (hash_str("md", src), src.len());
-    if let Some(hit) = MD_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(hit) = MD_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        guard.0 = guard.0.wrapping_add(1);
+        let tick = guard.0;
+        guard.1.get_mut(&key).map(|entry| {
+            entry.0 = tick;
+            entry.1.clone()
+        })
+    }) {
         return hit;
     }
     let parsed: Vec<CachedMdBlock> = parse_blocks(src)
@@ -647,11 +655,17 @@ fn cached_blocks(src: &str) -> Arc<Vec<CachedMdBlock>> {
         .collect();
     let arc = Arc::new(parsed);
     MD_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 256 {
-            map.clear();
+        let mut guard = c.borrow_mut();
+        guard.0 = guard.0.wrapping_add(1);
+        let tick = guard.0;
+        if guard.1.len() >= 384 {
+            // Evict the oldest half so streaming partial messages never flush historical blocks.
+            let mut ticks: Vec<u64> = guard.1.values().map(|(t, _)| *t).collect();
+            ticks.sort_unstable();
+            let median = ticks[ticks.len() / 2];
+            guard.1.retain(|_, (t, _)| *t >= median);
         }
-        map.insert(key, arc.clone());
+        guard.1.insert(key, (tick, arc.clone()));
     });
     arc
 }

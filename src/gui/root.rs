@@ -106,8 +106,13 @@ pub(crate) struct FolkRoot {
     pub(crate) oracle_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 
     // Scroll handles
+    pub(crate) scroll_slashes: ScrollHandle,
     pub(crate) scroll_sidebar: ScrollHandle,
     pub(crate) scroll_transcript: ScrollHandle,
+    pub(crate) transcript_layout: Option<(Pixels, Pixels, bool, Option<PathBuf>)>,
+    pub(crate) transcript_row_keys: Vec<u64>,
+    #[cfg(test)]
+    pub(crate) transcript_spacers: usize,
     pub(crate) scroll_rp: ScrollHandle,
     pub(crate) scroll_rp_changes: ScrollHandle,
     pub(crate) scroll_rp_files: UniformListScrollHandle,
@@ -254,6 +259,7 @@ impl FolkRoot {
                     if !sl.is_empty() {
                         let sel = this.app.composer.slash_sel.min(sl.len() - 1);
                         this.app.composer.slash_sel = if sel == 0 { sl.len() - 1 } else { sel - 1 };
+                        this.scroll_slashes.scroll_to_item(this.app.composer.slash_sel);
                         cx.notify();
                     } else {
                         let mn = this.active_mention_matches();
@@ -270,6 +276,7 @@ impl FolkRoot {
                     if !sl.is_empty() {
                         let sel = this.app.composer.slash_sel.min(sl.len() - 1);
                         this.app.composer.slash_sel = (sel + 1) % sl.len();
+                        this.scroll_slashes.scroll_to_item(this.app.composer.slash_sel);
                         cx.notify();
                     } else {
                         let mn = this.active_mention_matches();
@@ -811,16 +818,26 @@ impl FolkRoot {
         .detach();
 
         // Zero-idle-CPU background wakeup loop bridged from std::thread workers via RepaintWake.
+        // Coalesces high-frequency streaming token bursts to ~60 Hz (16 ms) while repainting
+        // immediately on the first event so interactive latency stays crisp without 200 FPS churn.
         let wake = app.wake.clone();
         cx.spawn(async move |weak, cx| {
+            let mut last_paint = Instant::now() - Duration::from_secs(1);
             loop {
                 wake.wait().await;
+                let since = last_paint.elapsed();
+                if since < Duration::from_millis(16) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16) - since)
+                        .await;
+                }
                 let keep = weak
                     .update(cx, |this, cx| {
                         this.app.poll_background();
                         cx.notify();
                     })
                     .is_ok();
+                last_paint = Instant::now();
                 if !keep {
                     break;
                 }
@@ -834,14 +851,17 @@ impl FolkRoot {
             loop {
                 let (delay_ms, tick_elapsed) = weak
                     .read_with(cx, |this, _| {
-                        let has_run = !this.app.runs.is_empty();
+                        let active_run = this.app.active_is_running();
+                        let any_run = !this.app.runs.is_empty();
                         if this.app.demo.next_run_at.is_some() {
                             (250u64, true)
-                        } else if has_run
+                        } else if active_run
                             || !this.app.toasts.is_empty()
                             || this.app.composer.drafts_dirty
                         {
-                            (450u64, has_run)
+                            (450u64, active_run)
+                        } else if any_run {
+                            (900u64, false)
                         } else {
                             (1500u64, false)
                         }
@@ -889,8 +909,13 @@ impl FolkRoot {
             model_btn_bounds: Rc::new(Cell::new(None)),
             picker_btn_bounds: Rc::new(Cell::new(None)),
             oracle_btn_bounds: Rc::new(Cell::new(None)),
+            scroll_slashes: ScrollHandle::new(),
             scroll_sidebar: ScrollHandle::new(),
             scroll_transcript: ScrollHandle::new(),
+            transcript_layout: None,
+            transcript_row_keys: Vec::new(),
+            #[cfg(test)]
+            transcript_spacers: 0,
             scroll_rp: ScrollHandle::new(),
             scroll_rp_changes: ScrollHandle::new(),
             scroll_rp_files: UniformListScrollHandle::new(),
@@ -1182,11 +1207,7 @@ impl Render for FolkRoot {
         self.last_vw = vw;
         self.last_vh = vh;
         let (rp_shown, rp_lo, rp_hi, rp_want) = self.app.rp_layout(vw);
-        let side_w = if self.app.side.open {
-            self.app.side.width
-        } else {
-            0.0
-        };
+        let side_w = self.app.sidebar_width(vw);
         let center_w = (vw - side_w - if rp_shown { rp_want } else { 0.0 }).max(240.0);
         let show_empty = self.app.open_file.is_none()
             && self.app.lines.is_empty()
@@ -1202,6 +1223,9 @@ impl Render for FolkRoot {
             .flex_col()
             .child(self.render_header(rp_shown, vw, t, cx));
 
+        if self.app.open_file.is_some() || show_empty {
+            self.transcript_layout = None;
+        }
         if self.app.open_file.is_some() {
             center = center.child(self.render_file_viewer(t, cx));
         } else if show_empty {
@@ -1209,7 +1233,7 @@ impl Render for FolkRoot {
         } else {
             center = center
                 .child(self.render_transcript(vw, center_w, t, cx))
-                .child(self.render_dock(vw, t, cx));
+                .child(self.render_dock(vw, center_w, t, cx));
         }
 
         let mut root = div()
@@ -1248,10 +1272,9 @@ impl Render for FolkRoot {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            .on_action(cx.listener(move |this, _: &ToggleSidebar, _, cx| {
                 if !this.app.has_any_modal() {
-                    this.app.side.open = !this.app.side.open;
-                    this.app.side.dirty = true;
+                    this.app.toggle_project_sidebar(vw);
                     cx.notify();
                 }
             }))
@@ -1480,7 +1503,7 @@ impl Render for FolkRoot {
                 }),
             );
 
-        if self.app.side.open {
+        if side_w > 0.0 {
             root = root.child(self.render_sidebar(t, cx));
         }
 
@@ -1492,7 +1515,7 @@ impl Render for FolkRoot {
 
         // Zero-gap absolute panel resize handles straddling each 1px structural seam
         // (double-click resets width to default; positioned strictly beneath popovers & modals).
-        if self.app.side.open {
+        if side_w > 0.0 {
             let sb_x = self.app.side.width.clamp(240.0, 420.0);
             let dragging = self.dragging_sidebar;
             root = root.child(

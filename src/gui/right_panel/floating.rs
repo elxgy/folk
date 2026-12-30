@@ -443,7 +443,8 @@ impl FolkRoot {
             if h > 0.0 {
                 card = card.h(px(h));
             } else {
-                let max_auto_h = (vh - y - EDGE_MARGIN).clamp(FLOAT_MIN_H, FLOAT_MAX_H);
+                let avail_h = (vh - y - EDGE_MARGIN).max(48.0);
+                let max_auto_h = avail_h.min(FLOAT_MAX_H);
                 card = card.max_h(px(max_auto_h));
             }
         }

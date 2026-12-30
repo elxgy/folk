@@ -296,6 +296,7 @@ impl FolkRoot {
                             cx.stop_propagation();
                             this.cancel_smooth_scroll(ScrollbarTarget::Transcript);
                             this.app.follow = false;
+                            this.transcript_layout = None;
                             this.scroll_transcript.scroll_to_top_of_item(prev_ix);
                             cx.notify();
                         }),
@@ -345,6 +346,7 @@ impl FolkRoot {
                             cx.stop_propagation();
                             this.cancel_smooth_scroll(ScrollbarTarget::Transcript);
                             this.app.follow = false;
+                            this.transcript_layout = None;
                             this.scroll_transcript.scroll_to_top_of_item(target_item);
                             cx.notify();
                         }),
@@ -375,6 +377,7 @@ impl FolkRoot {
                             cx.stop_propagation();
                             this.cancel_smooth_scroll(ScrollbarTarget::Transcript);
                             this.app.follow = false;
+                            this.transcript_layout = None;
                             this.scroll_transcript.scroll_to_top_of_item(next_ix);
                             cx.notify();
                         }),

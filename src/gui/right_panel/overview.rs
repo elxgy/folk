@@ -1,6 +1,6 @@
 // Right panel Overview tab: Context & Slots (expanded by default), /goal live card,
 // Tasks, Subagents (with slot badges), and rich/GPU Widgets with single `…` menus.
-use crate::gui::app::{mtime_of, FolkApp};
+use crate::gui::app::mtime_of;
 use crate::gui::modals::new_widget::{
     GPU_VRAM_COMMAND, GPU_VRAM_LAYOUT, SYSTEM_COMMAND, SYSTEM_LAYOUT,
 };
@@ -13,70 +13,12 @@ use crate::gui::theme::{
     T_MICRO, T_SMALL,
 };
 use crate::gui::ui_kit::{
-    btn_compact, folk_tooltip, hairline_h, icon_btn, kv_row, popover_card,
-    ScrollbarTarget,
+    btn_compact, folk_tooltip, hairline_h, icon_btn, popover_card, ScrollbarTarget,
 };
 use folk::agent;
 use folk::json::{self, Value};
 use gpui::{div, point, prelude::*, AnyElement, Context, FontWeight, SharedString};
-use std::fs;
 use std::thread;
-
-impl FolkApp {
-    /// Locally prune redundant/superseded/bulky tool outputs in the active session
-    /// transcript using Folk's centralized semantic pruner (0 LLM tokens, archiving
-    /// pruned outputs under `<session>/outputs/`, and immediately refreshing UI metrics).
-    pub(crate) fn prune_session_tool_outputs(&mut self) {
-        let Some(sd) = self.cfg.session_dir.clone() else {
-            return;
-        };
-        if self.active_is_running() {
-            self.toast("Wait for the current run to finish first", true);
-            return;
-        }
-        let tx_path = sd.join("transcript.json");
-        let mut msgs = agent::load_transcript_file(&tx_path);
-        if msgs.is_empty() {
-            self.toast("Nothing to prune", false);
-            return;
-        }
-        let mut report =
-            agent::smart_prune_messages(&mut msgs, agent::PruneLevel::Aggressive, Some(&sd));
-        if report.pruned_count == 0 {
-            report =
-                agent::smart_prune_messages(&mut msgs, agent::PruneLevel::Emergency, Some(&sd));
-        }
-        if report.pruned_count == 0 {
-            self.toast("No reclaimable tool outputs to prune", false);
-            return;
-        }
-        let tmp = sd.join("transcript.json.tmp");
-        let body = msgs
-            .iter()
-            .map(|m| m.to_json())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Err(e) = fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &tx_path)) {
-            self.toast(&format!("Prune failed: {e}"), true);
-            return;
-        }
-        crate::gui::persistence::clear_session_context(&sd);
-        let loaded = self.read_session_context_state(&sd);
-        self.rp.ctx_tokens = loaded.tokens;
-        self.rp.ctx_measured = loaded.measured;
-        self.rp.ctx_breakdown = loaded.breakdown;
-        self.last_timings = loaded.timings;
-        self.toast(
-            &format!(
-                "Pruned {} tool output{} (~{} freed)",
-                report.pruned_count,
-                if report.pruned_count == 1 { "" } else { "s" },
-                fmt_tokens_compact(report.saved_tokens)
-            ),
-            false,
-        );
-    }
-}
 
 impl FolkRoot {
     pub(crate) fn dispatch_native_widget_action(&mut self, action: NativeAction) {
@@ -233,6 +175,7 @@ impl FolkRoot {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -251,11 +194,11 @@ impl FolkRoot {
                             .when(used > 0, |d| {
                                 d.child(
                                     div()
-                                        .px(px(4.5))
+                                        .px(px(5.0))
                                         .py(px(0.5))
-                                        .rounded(px(3.0))
-                                        .bg(t.side)
-                                        .text_size(px(9.5))
+                                        .rounded(px(t.r_chip))
+                                        .bg(t.chip_subtle)
+                                        .text_size(px(10.0))
                                         .text_color(if measured { t.muted } else { t.faint })
                                         .child(if measured { "measured" } else { "est." }),
                                 )
@@ -263,6 +206,7 @@ impl FolkRoot {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(T_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if ratio >= 0.75 { bar_col } else { t.muted })
@@ -289,18 +233,20 @@ impl FolkRoot {
                                     .w(gpui::relative(reserved_ratio))
                                     .bg(with_alpha(
                                         t.muted,
-                                        if t.is_light { 75 } else { 58 },
+                                        if t.is_light { 70 } else { 54 },
                                     )),
                             )
                         })
-                        .child(
-                            div()
-                                .relative()
-                                .h_full()
-                                .w(gpui::relative(ratio))
-                                .rounded(px(2.0))
-                                .bg(bar_col),
-                        ),
+                        .when(ratio > 0.0, |bar| {
+                            bar.child(
+                                div()
+                                    .relative()
+                                    .h_full()
+                                    .w(gpui::relative(ratio))
+                                    .rounded(px(2.0))
+                                    .bg(bar_col),
+                            )
+                        }),
                 )
             });
 
@@ -326,13 +272,46 @@ impl FolkRoot {
             let tps = (used > 0 && timings.predicted_per_second > 0.5)
                 .then(|| format!("{:.1} tok/s", timings.predicted_per_second));
 
-            // Group 1: Budget (Used / Reserved output / Available)
-            let mut budget_group = div().flex().flex_col().gap(px(1.5)).child(kv_row(
-                "Used",
-                format!("{est_prefix}{}", fmt_tokens_compact(used)),
-                if used > 0 { t.ink } else { t.muted },
-                t,
-            ));
+            // Edge-aligned 3-column summary: Used (left) · Reserved (center) · Available (right)
+            let metric_cell = |lbl: &'static str, val: String, val_col: gpui::Hsla, align: u8| {
+                let cell = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0));
+                let cell = match align {
+                    1 => cell.items_center(),
+                    2 => cell.items_end(),
+                    _ => cell.items_start(),
+                };
+                cell.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.faint)
+                        .truncate()
+                        .child(lbl),
+                )
+                .child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(val_col)
+                        .truncate()
+                        .child(SharedString::from(val)),
+                )
+            };
+            let mut budget_strip = div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(metric_cell(
+                    "Used",
+                    format!("{est_prefix}{}", fmt_tokens_compact(used)),
+                    if used > 0 { t.ink } else { t.muted },
+                    0,
+                ));
             if let Some(b) = budget {
                 let avail = b.available_for_input(used);
                 let avail_col = if avail == 0 {
@@ -342,72 +321,88 @@ impl FolkRoot {
                 } else {
                     t.soft
                 };
-                budget_group = budget_group
-                    .child(kv_row(
-                        "Reserved output",
+                budget_strip = budget_strip
+                    .child(metric_cell(
+                        "Reserved",
                         fmt_tokens_compact(b.reserved_output),
                         t.soft,
-                        t,
+                        1,
                     ))
-                    .child(kv_row(
+                    .child(metric_cell(
                         "Available",
                         format!("{est_prefix}{}", fmt_tokens_compact(avail)),
                         avail_col,
-                        t,
+                        2,
                     ));
             }
 
-            // Group 2: Category breakdown (Instructions / Conversation / Tool outputs / Reasoning)
-            let breakdown_group = div()
+            // Unified single-column flat rows so every label and value shares one clean axis.
+            let flat_row = |k: &'static str, v: String, val_col: gpui::Hsla| {
+                div()
+                    .w_full()
+                    .h(px(19.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(t.muted)
+                            .flex_shrink_0()
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(T_CAPTION))
+                            .text_color(val_col)
+                            .child(SharedString::from(v)),
+                    )
+            };
+
+            let breakdown_list = div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(1.5))
-                .child(kv_row(
+                .gap(px(1.0))
+                .child(flat_row(
                     "Instructions",
                     fmt_tokens_compact(sys_t),
                     if sys_t > 0 { t.soft } else { t.faint },
-                    t,
                 ))
-                .child(kv_row(
+                .child(flat_row(
                     "Conversation",
                     fmt_tokens_compact(chat_t),
                     if chat_t > 0 { t.soft } else { t.faint },
-                    t,
                 ))
-                .child(kv_row(
+                .child(flat_row(
                     "Tool outputs",
                     fmt_tokens_compact(tool_t),
                     if tool_t > 0 { t.soft } else { t.faint },
-                    t,
                 ))
-                .child(kv_row(
+                .child(flat_row(
                     "Reasoning",
                     fmt_tokens_compact(reasoning_t),
                     if reasoning_t > 0 { t.soft } else { t.faint },
-                    t,
                 ));
 
-            // Group 3: Reclaimable
             let reclaim_txt = if reclaimable > 0 {
                 format!("~{}", fmt_tokens_compact(reclaimable))
             } else {
                 "0".to_string()
             };
-            let reclaim_group = div().flex().flex_col().gap(px(1.5)).child(kv_row(
-                "Reclaimable",
-                reclaim_txt,
-                if reclaimable > 0 { t.warn } else { t.faint },
-                t,
-            ));
-
-            let mut details = div()
-                .pt(px(2.0))
+            let mut meta_list = div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
-                .child(budget_group)
-                .child(breakdown_group)
-                .child(reclaim_group);
+                .gap(px(1.0))
+                .child(flat_row(
+                    "Reclaimable",
+                    reclaim_txt,
+                    if reclaimable > 0 { t.warn } else { t.faint },
+                ));
 
             let show_slots_row = slots > 0
                 || is_loading
@@ -417,11 +412,12 @@ impl FolkRoot {
                     && !self.app.server.ok
                     && self.app.server.probed_once);
             if show_slots_row || kv_hit.is_some() || tps.is_some() {
-                let mut runtime_group = div().flex().flex_col().gap(px(1.5));
+                let mut parts: Vec<String> = Vec::new();
+                let mut status_col = t.soft;
                 if show_slots_row {
-                    let (slot_txt, slot_col) = if is_loading {
+                    let (slot_txt, col) = if is_loading {
                         let lbl = match h_opt.and_then(|h| h.percent) {
-                            Some(p) => format!("Loading {p}%…"),
+                            Some(p) => format!("Loading {p}%"),
                             None => "Loading…".to_string(),
                         };
                         (lbl, t.warn)
@@ -445,18 +441,64 @@ impl FolkRoot {
                         } else {
                             t.ok
                         };
-                        (format!("{avail} / {total} available"), col)
+                        (format!("{avail}/{total} slots"), col)
                     };
-                    runtime_group = runtime_group.child(kv_row("Server slots", slot_txt, slot_col, t));
+                    status_col = col;
+                    parts.push(slot_txt);
                 }
                 if let Some(hit) = kv_hit {
-                    runtime_group = runtime_group.child(kv_row("KV cache hit", hit, t.ok, t));
+                    parts.push(format!("KV {hit}"));
                 }
                 if let Some(speed) = tps {
-                    runtime_group = runtime_group.child(kv_row("Throughput", speed, t.soft, t));
+                    parts.push(speed);
                 }
-                details = details.child(runtime_group);
+                if !parts.is_empty() {
+                    let server_val = parts.join(" · ");
+                    meta_list = meta_list.child(
+                        div()
+                            .id("rp-ctx-server")
+                            .w_full()
+                            .h(px(19.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .tooltip(folk_tooltip(server_val.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(t.muted)
+                                    .flex_shrink_0()
+                                    .child("Server"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(T_CAPTION))
+                                    .text_color(status_col)
+                                    .child(SharedString::from(server_val)),
+                            ),
+                    );
+                }
             }
+
+            let inset_divider = div().w_full().px(px(6.0)).child(
+                div()
+                    .w_full()
+                    .h(gpui::px(1.0))
+                    .bg(t.hair),
+            );
+
+            let details = div()
+                .pt(px(2.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(budget_strip)
+                .child(inset_divider)
+                .child(breakdown_list)
+                .child(meta_list);
 
             let can_act = self.app.cfg.session_dir.is_some() && !self.app.active_is_running();
             let has_prune = bd.prunable_count > 0 && can_act;
@@ -464,15 +506,11 @@ impl FolkRoot {
             card = card.child(details);
             if has_prune || has_compact {
                 let mut act_row = div()
-                    .pt(px(5.0))
+                    .pt(px(3.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0));
-                if has_prune && has_compact {
-                    act_row = act_row.justify_between();
-                } else {
-                    act_row = act_row.justify_end();
-                }
+                    .justify_end()
+                    .gap(px(6.0));
                 if has_prune {
                     let tip = format!(
                         "Trim redundant & bulky tool outputs locally (~{} saved, 0 LLM tokens)",
@@ -1183,11 +1221,15 @@ impl FolkRoot {
                             ),
                         );
                     } else if let Some(err) = st.error {
+                        let prefix = if st.stale { "Stale data · " } else { "" };
                         body = body.child(
                             div()
                                 .text_size(px(T_CAPTION))
-                                .text_color(t.red)
-                                .child(SharedString::from(truncate(&err, 160))),
+                                .text_color(if st.stale { t.warn } else { t.red })
+                                .child(SharedString::from(format!(
+                                    "{prefix}{}",
+                                    truncate(&err, 150)
+                                ))),
                         );
                     } else if !st.updated {
                         body = body.child(
@@ -1246,7 +1288,7 @@ impl FolkRoot {
                 let text_body = if let Some(frel) = file {
                     let full = wd.join(frel);
                     self.app.cached(format!("wtxt:{}", full.display()), || {
-                        fs::read_to_string(&full)
+                        std::fs::read_to_string(&full)
                             .unwrap_or_else(|e| format!("Cannot read {frel}: {e}"))
                     })
                 } else {

@@ -64,17 +64,19 @@ impl FolkApp {
         thread::spawn(move || {
             let res = (|| -> Result<String, String> {
                 let mut cmd = std::process::Command::new("git");
-                cmd.arg("-C")
+                cmd.env("GIT_OPTIONAL_LOCKS", "0")
+                    .arg("-C")
                     .arg(&wd)
                     .args(["--literal-pathspecs", "diff", "HEAD", "--"]);
                 for f in &files {
                     cmd.arg(f);
                 }
-                let out = cmd
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .map_err(|e| format!("git diff failed: {e}"))?;
+                let (out, _) = folk::agent::bounded_output_truncated(
+                    &mut cmd,
+                    Duration::from_secs(8),
+                    256 * 1024,
+                )
+                .map_err(|e| format!("git diff failed: {e}"))?;
                 let mut diff = String::from_utf8_lossy(&out.stdout).to_string();
                 if diff.trim().is_empty() {
                     diff = format!("Changed files: {}", files.join(", "));
@@ -369,13 +371,15 @@ impl FolkApp {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         if let Some(mut out) = child.stdout.take() {
             thread::spawn(move || {
+                const CLIP_MAX_BYTES: usize = 20 * 1024 * 1024 + 1;
                 let mut chunk = [0u8; 8192];
                 loop {
                     match out.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut g) = b.lock() {
-                                g.extend_from_slice(&chunk[..n]);
+                                let rem = CLIP_MAX_BYTES.saturating_sub(g.len());
+                                g.extend_from_slice(&chunk[..n.min(rem)]);
                             }
                         }
                     }

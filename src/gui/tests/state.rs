@@ -26,14 +26,21 @@ fn transcript_mouse_wheel_animates_without_panicking() {
         };
         let mut app = FolkApp::new(cfg);
         app.demo.mode = true;
-        app.lines = (0..60)
+        app.lines = (0..160)
             .map(|index| format!("You: Message {index}"))
             .collect();
         app.scroll_to_bottom_now = false;
         FolkRoot::from_app(app, cx)
     });
     window.draw();
+    let max_y = window.update(|root, _, cx| {
+        cx.notify();
+        root.scroll_transcript.max_offset().y
+    });
+    window.draw();
     let (position, before) = window.update(|root, _, _| {
+        assert!(root.transcript_spacers > 64);
+        assert_eq!(root.scroll_transcript.max_offset().y, max_y);
         let scroll = &root.scroll_transcript;
         assert!(scroll.max_offset().y > px(200.0));
         let bounds = scroll.bounds();
@@ -374,8 +381,16 @@ fn workspace_panel_responsive_geometry() {
     assert!(shown);
     assert_eq!((lo, hi), (320.0, 600.0));
     assert_eq!(want, 384.0);
+    assert_eq!(app.sidebar_width(938.0), 0.0);
+    assert!(app.rp_layout(938.0).0);
+    assert!(app.rp_layout(800.0).0);
+    assert_eq!(app.sidebar_width(1400.0), 320.0);
+    app.toggle_project_sidebar(938.0);
+    assert_eq!(app.sidebar_width(938.0), 320.0);
     assert!(!app.rp_layout(938.0).0);
-    assert!(!app.rp_layout(800.0).0);
+    app.toggle_workspace_panel(938.0);
+    assert_eq!(app.sidebar_width(938.0), 0.0);
+    assert!(!app.rp_layout(600.0).0);
     app.side.open = false;
     let (shown, lo, hi, want) = app.rp_layout(900.0);
     assert!(shown);
@@ -1029,6 +1044,8 @@ fn context_persists_across_thread_switch_and_app_reopen() {
         predicted_per_second: 64.2,
     };
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
+        context_measured: true,
+        breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 1,
         context_tokens: 48_200,
         prompt_tokens: 47_500,
@@ -1167,6 +1184,8 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
     );
 
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
+        context_measured: true,
+        breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 1,
         context_tokens: 33_400,
         prompt_tokens: 33_000,
@@ -1194,6 +1213,8 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
     // Switch back to sd_b while sd_a finishes in the background.
     app.open_session(&sd_b);
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
+        context_measured: true,
+        breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 2,
         context_tokens: 39_100,
         prompt_tokens: 72_000,
@@ -1523,6 +1544,12 @@ fn markdown_links_file_tree_thread_find_and_local_prune_work() {
     app.open_session(&sd);
     let before_tokens = app.rp.ctx_tokens;
     app.prune_session_tool_outputs();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.active_is_running() {
+        app.drain_events();
+        assert!(Instant::now() < deadline, "local pruning timed out");
+        std::thread::yield_now();
+    }
     assert!(app.rp.ctx_tokens < before_tokens);
     let after_raw = fs::read_to_string(sd.join("transcript.json")).unwrap();
     assert!(after_raw.contains("[Pruned earlier tool output]"));
@@ -2407,4 +2434,64 @@ fn pending_question_select_custom_submit_and_dismiss() {
     assert!(app.dismiss_pending_question());
     assert!(!app.composer.ask_collapsed);
     assert!(rx3.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn failed_run_pauses_queue_and_slot_telemetry_separates_sources() {
+    let base = std::env::temp_dir().join(format!("folk-fail-queue-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("sess");
+    fs::create_dir_all(&sd).unwrap();
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.workdir = base.clone();
+    cfg.session_dir = Some(sd.clone());
+    let mut app = FolkApp::new(cfg);
+    app.demo.mode = true;
+    app.server.slots = 4;
+    app.server.slots_busy = Some(2);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (steer_tx, _) = std::sync::mpsc::channel();
+    app.runs.insert(
+        sd.clone(),
+        ActiveRun {
+            rx,
+            steer_tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: Vec::new(),
+            active_delegate_header: None,
+            turn_count: 1,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 1000,
+            ctx_measured: false,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: Vec::new(),
+            queued: vec![("Follow-up after check".to_string(), Vec::new())],
+            last_prompt: "initial".to_string(),
+            pending_question: None,
+            pending_oracle: None,
+            pending_bash: None,
+        },
+    );
+    assert_eq!(app.slot_telemetry(), (Some(2), 1, 4));
+
+    tx.send(GuiEvent::Failed("Auto verification failed".into())).unwrap();
+    app.drain_events();
+    assert!(!app.runs.contains_key(&sd), "failed run must NOT auto-start queued follow-up");
+    assert_eq!(
+        app.composer.stashed_prompts.first().map(String::as_str),
+        Some("Follow-up after check")
+    );
+    assert!(app.lines.iter().any(|l| l.contains("Auto verification failed")));
+    let _ = fs::remove_dir_all(&base);
 }

@@ -194,7 +194,25 @@ impl FolkRoot {
 
         let folk_root = folk_dir();
         let sessions_dir = folk_root.join("sessions");
-        let (_, sess_bytes) = dir_usage(&sessions_dir);
+        let (_, sess_bytes) = {
+            use std::cell::RefCell;
+            use std::time::{Duration, Instant};
+            thread_local! {
+                static USAGE_CACHE: RefCell<Option<(Instant, std::path::PathBuf, (usize, u64))>> =
+                    RefCell::new(None);
+            }
+            USAGE_CACHE.with(|c| {
+                let mut g = c.borrow_mut();
+                if let Some((at, path, val)) = g.as_ref() {
+                    if *path == sessions_dir && at.elapsed() < Duration::from_secs(5) {
+                        return *val;
+                    }
+                }
+                let fresh = dir_usage(&sessions_dir);
+                *g = Some((Instant::now(), sessions_dir.clone(), fresh));
+                fresh
+            })
+        };
         let threads = self.app.sessions.len();
         let themes_path = folk_root.join("themes");
         let settings_path = folk_root.join("settings.json");

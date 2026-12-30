@@ -216,33 +216,6 @@ impl FolkApp {
             self.read_session_context_state(sd)
         };
         let transcript_path = sd.join("transcript.json");
-        let initial = agent::load_or_init_messages_with_attachments(
-            &transcript_path,
-            &cfg.workdir,
-            task.clone(),
-            &attachments,
-            !echo_user,
-            cfg.oracle.is_enabled(),
-            true,
-        );
-        let init_tool_tok = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
-        let init_bd = agent::wire_context_breakdown(&initial, init_tool_tok);
-        let (init_tokens, init_measured, init_breakdown) = if init_bd.total() > 0 {
-            let est_total = if seed_ctx.tokens > 0 {
-                let delta = init_bd.total().saturating_sub(seed_ctx.breakdown.total());
-                seed_ctx.tokens.saturating_add(delta)
-            } else {
-                init_bd.total()
-            };
-            (est_total, false, init_bd)
-        } else {
-            (seed_ctx.tokens, seed_ctx.measured, seed_ctx.breakdown)
-        };
-        if sync_active_ui && init_tokens > 0 {
-            self.rp.ctx_tokens = init_tokens;
-            self.rp.ctx_measured = init_measured;
-            self.rp.ctx_breakdown = init_breakdown;
-        }
         let run = ActiveRun {
             rx,
             steer_tx,
@@ -259,13 +232,13 @@ impl FolkApp {
             tok_chars: 0,
             first_tok_at: None,
             last_tok_s: None,
-            ctx_tokens: init_tokens,
-            ctx_measured: init_measured,
-            ctx_breakdown: init_breakdown,
+            ctx_tokens: seed_ctx.tokens,
+            ctx_measured: seed_ctx.measured,
+            ctx_breakdown: seed_ctx.breakdown,
             last_timings: seed_ctx.timings,
             lines_cache,
             queued: Vec::new(),
-            last_prompt: task,
+            last_prompt: task.clone(),
             pending_question: None,
             pending_oracle: None,
             pending_bash: None,
@@ -343,28 +316,43 @@ impl FolkApp {
             });
         let wake_bg = self.wake.clone();
         thread::spawn(move || {
-            let _ = agent::run_agent_with_loop(
-                &cfg,
-                initial,
-                &|e: &AgentEvent| {
-                    let _ = tx_sync
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .send(GuiEvent::Agent(e.clone()));
-                    wake_bg.notify();
-                },
-                AgentHooks {
-                    cancel: Some(cancel),
-                    steer_rx: Some(steer_rx),
-                    confirm_oracle: Some(confirm_oracle_hook),
-                    confirm_bash: Some(confirm_bash_hook),
-                    ask_user: Some(ask_user_hook),
-                },
-            );
+            let outcome = agent::session_writer(&cfg).and_then(|_guard| {
+                let initial = agent::load_or_init_messages_with_attachments(
+                    &transcript_path,
+                    &cfg.workdir,
+                    task,
+                    &attachments,
+                    !echo_user,
+                    cfg.oracle.is_enabled(),
+                    true,
+                );
+                let tools = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+                let bd = agent::wire_context_breakdown(&initial, tools);
+                let _ = tx_sync.lock().unwrap_or_else(|e| e.into_inner()).send(GuiEvent::InitialContext(bd));
+                wake_bg.notify();
+                agent::run_agent_with_loop(
+                    &cfg,
+                    initial,
+                    &|e: &AgentEvent| {
+                        let _ = tx_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .send(GuiEvent::Agent(e.clone()));
+                        wake_bg.notify();
+                    },
+                    AgentHooks {
+                        cancel: Some(cancel),
+                        steer_rx: Some(steer_rx),
+                        confirm_oracle: Some(confirm_oracle_hook),
+                        confirm_bash: Some(confirm_bash_hook),
+                        ask_user: Some(ask_user_hook),
+                    },
+                )
+            });
             let _ = tx_sync
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .send(GuiEvent::Done);
+                .send(outcome.err().map(GuiEvent::Failed).unwrap_or(GuiEvent::Done));
             wake_bg.notify();
         });
     }
@@ -488,33 +476,6 @@ impl FolkApp {
         let (steer_tx, steer_rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let transcript_path = sd.join("transcript.json");
-        let initial = agent::load_or_init_messages_with_attachments(
-            &transcript_path,
-            &cfg.workdir,
-            user_prompt.clone(),
-            &[],
-            false,
-            cfg.oracle.is_enabled(),
-            true,
-        );
-        let init_tool_tok = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
-        let init_bd = agent::wire_context_breakdown(&initial, init_tool_tok);
-        let (init_tokens, init_measured, init_breakdown) = if init_bd.total() > 0 {
-            let est_total = if self.rp.ctx_tokens > 0 {
-                let delta = init_bd.total().saturating_sub(self.rp.ctx_breakdown.total());
-                self.rp.ctx_tokens.saturating_add(delta)
-            } else {
-                init_bd.total()
-            };
-            (est_total, false, init_bd)
-        } else {
-            (self.rp.ctx_tokens, self.rp.ctx_measured, self.rp.ctx_breakdown)
-        };
-        if init_tokens > 0 {
-            self.rp.ctx_tokens = init_tokens;
-            self.rp.ctx_measured = init_measured;
-            self.rp.ctx_breakdown = init_breakdown;
-        }
         let run = ActiveRun {
             rx,
             steer_tx,
@@ -531,13 +492,13 @@ impl FolkApp {
             tok_chars: 0,
             first_tok_at: None,
             last_tok_s: None,
-            ctx_tokens: init_tokens,
-            ctx_measured: init_measured,
-            ctx_breakdown: init_breakdown,
+            ctx_tokens: self.rp.ctx_tokens,
+            ctx_measured: self.rp.ctx_measured,
+            ctx_breakdown: self.rp.ctx_breakdown,
             last_timings: self.last_timings.clone(),
             lines_cache,
             queued: Vec::new(),
-            last_prompt: user_prompt,
+            last_prompt: user_prompt.clone(),
             pending_question: None,
             pending_oracle: None,
             pending_bash: None,
@@ -615,34 +576,44 @@ impl FolkApp {
             });
         let wake_bg = self.wake.clone();
         thread::spawn(move || {
-            if let Err(err) = agent::run_goal_loop(
-                &cfg,
-                initial,
-                mode,
-                &|e: &AgentEvent| {
-                    let _ = tx_sync
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .send(GuiEvent::Agent(e.clone()));
-                    wake_bg.notify();
-                },
-                AgentHooks {
-                    cancel: Some(cancel),
-                    steer_rx: Some(steer_rx),
-                    confirm_oracle: Some(confirm_oracle_hook),
-                    confirm_bash: Some(confirm_bash_hook),
-                    ask_user: Some(ask_user_hook),
-                },
-            ) {
-                let _ = tx_sync
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send(GuiEvent::Agent(AgentEvent::Error { message: err }));
-            }
+            let outcome = agent::session_writer(&cfg).and_then(|_guard| {
+                let initial = agent::load_or_init_messages_with_attachments(
+                    &transcript_path,
+                    &cfg.workdir,
+                    user_prompt,
+                    &[],
+                    false,
+                    cfg.oracle.is_enabled(),
+                    true,
+                );
+                let tools = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+                let bd = agent::wire_context_breakdown(&initial, tools);
+                let _ = tx_sync.lock().unwrap_or_else(|e| e.into_inner()).send(GuiEvent::InitialContext(bd));
+                wake_bg.notify();
+                agent::run_goal_loop(
+                    &cfg,
+                    initial,
+                    mode,
+                    &|e: &AgentEvent| {
+                        let _ = tx_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .send(GuiEvent::Agent(e.clone()));
+                        wake_bg.notify();
+                    },
+                    AgentHooks {
+                        cancel: Some(cancel),
+                        steer_rx: Some(steer_rx),
+                        confirm_oracle: Some(confirm_oracle_hook),
+                        confirm_bash: Some(confirm_bash_hook),
+                        ask_user: Some(ask_user_hook),
+                    },
+                )
+            });
             let _ = tx_sync
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .send(GuiEvent::Done);
+                .send(outcome.err().map(GuiEvent::Failed).unwrap_or(GuiEvent::Done));
             wake_bg.notify();
         });
     }

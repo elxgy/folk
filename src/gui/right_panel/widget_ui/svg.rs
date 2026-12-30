@@ -655,7 +655,31 @@ pub(super) fn render_svg_element(
     current_color: Hsla,
     t: Theme,
 ) -> AnyElement {
-    let parsed = parse_svg_root(&markup);
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    thread_local! {
+        static SVG_CACHE: RefCell<HashMap<(u64, usize), Option<Arc<SvgNode>>>> =
+            RefCell::new(HashMap::new());
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in markup.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let key = (h, markup.len());
+    let parsed = SVG_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        let doc = parse_svg_root(&markup).map(Arc::new);
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, doc.clone());
+        doc
+    });
     div()
         .w_full()
         .h(spx(height.clamp(24.0, 260.0)))
