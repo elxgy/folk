@@ -1,9 +1,32 @@
-// Drafts persistence and project path normalization helpers.
-use super::{atomic_write, drafts_file};
+// Drafts persistence, scratch ("No project") workspace, and project path normalization helpers.
+use super::{atomic_write, drafts_file, folk_dir};
 use folk::json::{self, Value};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Sentinel project key for standalone ("No project") threads and drafts.
+pub(crate) const NO_PROJECT_KEY: &str = "";
+
+pub(crate) fn scratch_workdir() -> PathBuf {
+    folk_dir().join("scratch")
+}
+
+pub(crate) fn ensure_scratch_workdir() -> PathBuf {
+    let dir = scratch_workdir();
+    let _ = fs::create_dir_all(&dir);
+    fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+pub(crate) fn is_scratch_workdir(path: &Path) -> bool {
+    let raw = scratch_workdir();
+    if path == raw {
+        return true;
+    }
+    let canon_scratch = fs::canonicalize(&raw).unwrap_or(raw);
+    let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path == canon_scratch
+}
 
 pub(crate) fn load_saved_drafts() -> Vec<(String, String)> {
     let raw = fs::read_to_string(drafts_file()).unwrap_or_default();
@@ -13,9 +36,14 @@ pub(crate) fn load_saved_drafts() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(Value::Arr(items)) = v.get("drafts") {
         for item in items {
-            let p = item.get_str("project").unwrap_or("").trim().to_string();
+            let no_proj = matches!(item.get("no_project"), Some(Value::Bool(true)));
+            let p = if no_proj {
+                String::new()
+            } else {
+                item.get_str("project").unwrap_or("").trim().to_string()
+            };
             let t = item.get_str("text").unwrap_or("").to_string();
-            if !p.is_empty() && !t.trim().is_empty() {
+            if !t.trim().is_empty() && (no_proj || !p.is_empty()) {
                 out.push((p, t));
             }
         }
@@ -30,12 +58,16 @@ pub(crate) fn save_saved_drafts(drafts: &[(String, String)]) -> Result<(), Strin
     }
     let items: Vec<Value> = drafts
         .iter()
-        .filter(|(p, t)| !p.trim().is_empty() && !t.trim().is_empty())
+        .filter(|(_, t)| !t.trim().is_empty())
         .map(|(p, t)| {
-            Value::obj(vec![
+            let mut fields = vec![
                 ("project".into(), Value::str(p.clone())),
                 ("text".into(), Value::str(t.clone())),
-            ])
+            ];
+            if p.trim().is_empty() {
+                fields.push(("no_project".into(), Value::Bool(true)));
+            }
+            Value::obj(fields)
         })
         .collect();
     let doc = Value::obj(vec![("drafts".into(), Value::arr(items))]);
@@ -65,7 +97,7 @@ pub(crate) fn normalize_project(path: &Path) -> Result<String, String> {
 
 pub(crate) fn ensure_project(list: &mut Vec<String>, path: &str) {
     let raw = path.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || is_scratch_workdir(Path::new(raw)) {
         return;
     }
     let key = fs::canonicalize(raw)

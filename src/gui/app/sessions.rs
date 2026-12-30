@@ -125,38 +125,80 @@ impl FolkApp {
         );
     }
 
-
     pub(crate) fn open_diff_view(&mut self, rel: &str) {
         self.close_all_popups();
         self.open_file = Some(load_diff_view(&self.cfg.workdir, rel));
         self.settings.open = false;
     }
 
-
     pub(crate) fn clear_project_caches(&mut self) {
         self.caches.dir.clear();
         self.caches.io.clear();
+        self.caches.canonical_path.clear();
+        self.caches.attachments.clear();
         self.rp.list_cache.clear();
+        self.rp.plan_cache = None;
+        self.rp.goal_cache = None;
         self.side.expanded.clear();
         self.rp.file_index_at = None;
+        self.rp.file_index_pending = false;
         self.git.next_refresh = Instant::now();
     }
 
     pub(crate) fn ensure_file_index(&mut self) {
-        let root = &self.cfg.workdir;
-        let fresh = self.rp.file_index_root.as_deref() == Some(root.as_path())
+        let root = self.cfg.workdir.clone();
+        let same_root = self.rp.file_index_root.as_deref() == Some(root.as_path());
+        let fresh = same_root
             && self
-                .rp.file_index_at
+                .rp
+                .file_index_at
                 .map(|t| t.elapsed() < FILE_INDEX_TTL)
                 .unwrap_or(false);
         if fresh {
             return;
         }
-        let mut out = Vec::new();
-        walk_files(root, root, &mut out, FILE_INDEX_CAP);
-        self.rp.file_index = out;
-        self.rp.file_index_root = Some(root.clone());
-        self.rp.file_index_at = Some(Instant::now());
+        if !same_root {
+            self.rp.file_index.clear();
+            self.rp.file_index_root = Some(root.clone());
+        }
+        if self.rp.file_index_pending {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let mut out = Vec::new();
+            walk_files(&root, &root, &mut out, FILE_INDEX_CAP);
+            self.rp.file_index = out;
+            self.rp.file_index_root = Some(root);
+            self.rp.file_index_at = Some(Instant::now());
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            self.rp.file_index_pending = true;
+            let tx = self.rp.file_index_tx.clone();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                walk_files(&root, &root, &mut out, FILE_INDEX_CAP);
+                let _ = tx.send((root, out));
+                wake.notify();
+            });
+        }
+    }
+
+    pub(crate) fn cached_attachment_path(&mut self, name: &str) -> Option<PathBuf> {
+        let key = (self.cfg.session_dir.clone(), name.to_string());
+        if let Some(hit) = self.caches.attachments.get(&key) {
+            return hit.clone();
+        }
+        let resolved =
+            resolve_attachment_path(self.cfg.session_dir.as_deref(), &self.cfg.workdir, name);
+        if self.caches.attachments.len() >= 256 {
+            self.caches.attachments.clear();
+        }
+        self.caches.attachments.insert(key, resolved.clone());
+        resolved
     }
 
     pub(crate) fn close_all_popups(&mut self) {
@@ -166,6 +208,8 @@ impl FolkApp {
         self.composer.stash_popup_open = false;
         self.oracle.picker_open = false;
         self.oracle.filter.clear();
+        self.rp.add_widget_menu_open = false;
+        self.rp.open_widget_menu = None;
     }
 
     pub(crate) fn close_settings(&mut self) {
@@ -195,6 +239,8 @@ impl FolkApp {
     }
 
     pub(crate) fn reset_view_state(&mut self) {
+        self.rp.goal_cache = None;
+        self.rp.plan_cache = None;
         self.close_all_popups();
         self.auto_expanded_tools.clear();
         self.thread_find.open = false;
@@ -206,7 +252,6 @@ impl FolkApp {
         self.dialogs.widget_agent_request = None;
     }
 
-
     pub(crate) fn mark_drafts_dirty(&mut self) {
         self.composer.drafts_dirty = true;
         if self.composer.drafts_dirty_at.is_none() {
@@ -215,38 +260,58 @@ impl FolkApp {
     }
 
     pub(crate) fn persist_drafts(&mut self) {
-        if !self.demo.mode {
-            let list: Vec<(String, String)> = self
-                .side.pending_drafts
-                .iter()
-                .filter(|d| !d.text.trim().is_empty())
-                .map(|d| (d.project.clone(), d.text.clone()))
-                .collect();
-            let _ = save_saved_drafts(&list);
+        if self.demo.mode {
+            self.composer.drafts.clear();
+            self.composer.drafts_dirty = false;
+            self.composer.drafts_dirty_at = None;
+            return;
         }
-        self.composer.drafts_dirty = false;
-        self.composer.drafts_dirty_at = None;
+        let list: Vec<(String, String)> = self
+            .side
+            .pending_drafts
+            .iter()
+            .filter(|d| !d.text.trim().is_empty())
+            .map(|d| (d.project.clone(), d.text.clone()))
+            .collect();
+        let mut saved = save_saved_drafts(&list).is_ok();
+        let pending_sessions: Vec<(String, String)> = self
+            .composer
+            .drafts
+            .iter()
+            .map(|(session, draft)| (session.clone(), draft.clone()))
+            .collect();
+        let mut persisted_sessions = Vec::new();
+        for (session, draft) in pending_sessions {
+            if write_session_draft(Path::new(&session), &draft).is_ok() {
+                persisted_sessions.push(session);
+            } else {
+                saved = false;
+            }
+        }
+        for session in persisted_sessions {
+            self.composer.drafts.remove(&session);
+        }
+        if saved {
+            self.composer.drafts_dirty = false;
+            self.composer.drafts_dirty_at = None;
+        } else {
+            self.composer.drafts_dirty_at = Some(Instant::now());
+        }
     }
 
     pub(crate) fn save_current_input(&mut self) {
-        if let Some(id) = self.side.active_draft {
-            let text = self.composer.input.clone();
-            let mut changed = false;
-            if let Some(d) = self.side.pending_drafts.iter_mut().find(|d| d.id == id) {
-                if d.text != text {
-                    d.text = text;
-                    changed = true;
+        self.sync_active_draft_text();
+        if !self.demo.mode {
+            if let Some(sd) = &self.cfg.session_dir {
+                let key = sd.display().to_string();
+                if write_session_draft(sd, &self.composer.input).is_ok() {
+                    self.composer.drafts.remove(&key);
+                } else {
+                    self.composer
+                        .drafts
+                        .insert(key, self.composer.input.clone());
+                    self.mark_drafts_dirty();
                 }
-            }
-            if changed {
-                self.mark_drafts_dirty();
-            }
-        } else if let Some(sd) = &self.cfg.session_dir {
-            let k = sd.display().to_string();
-            if self.composer.input.is_empty() {
-                self.composer.drafts.remove(&k);
-            } else {
-                self.composer.drafts.insert(k, self.composer.input.clone());
             }
         }
     }
@@ -264,6 +329,20 @@ impl FolkApp {
             if changed {
                 self.mark_drafts_dirty();
             }
+        } else if let Some(sd) = &self.cfg.session_dir {
+            let key = sd.display().to_string();
+            let text = self.composer.input.clone();
+            let previous = self
+                .composer
+                .drafts
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| read_session_draft(sd));
+            let changed = previous != text;
+            if changed {
+                self.composer.drafts.insert(key, text);
+                self.mark_drafts_dirty();
+            }
         }
     }
 
@@ -274,23 +353,38 @@ impl FolkApp {
             .as_ref()
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| "none".into());
-        self.composer.input = self.composer.drafts.get(&k).cloned().unwrap_or_default();
+        let draft = self.composer.drafts.get(&k).cloned().or_else(|| {
+            self.cfg
+                .session_dir
+                .as_deref()
+                .map(read_session_draft)
+                .filter(|draft| !draft.is_empty())
+        });
+        self.composer.input = draft.unwrap_or_default();
     }
 
     pub(crate) fn activate_draft_inner(&mut self, id: u64) {
         let Some((project, text)) = self
-            .side.pending_drafts
+            .side
+            .pending_drafts
             .iter()
             .find(|d| d.id == id)
             .map(|d| (d.project.clone(), d.text.clone()))
         else {
             return;
         };
+        let is_no_proj = project.is_empty() || is_scratch_workdir(Path::new(&project));
         self.side.active_draft = Some(id);
         self.cfg.session_dir = None;
-        self.cfg.workdir = PathBuf::from(&project);
-        self.default_project = project.clone();
-        ensure_project(&mut self.projects, &project);
+        self.no_project_active = is_no_proj;
+        if is_no_proj {
+            self.cfg.workdir = ensure_scratch_workdir();
+            self.git.status = None;
+        } else {
+            self.cfg.workdir = PathBuf::from(&project);
+            self.default_project = project.clone();
+            ensure_project(&mut self.projects, &project);
+        }
         self.clear_project_caches();
         self.open_file = None;
         self.settings.open = false;
@@ -308,12 +402,56 @@ impl FolkApp {
         self.composer.input = text;
         self.composer.reset_undo = true;
         self.side.find_text.clear();
-        self.side.expanded_projects.insert(project.clone());
-        self.side.expanded_projects
-            .insert(self.default_project.clone());
-        self.side.scroll_to_project = Some(project);
+        if is_no_proj {
+            self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+            self.side.scroll_to_project = Some(NO_PROJECT_KEY.to_string());
+        } else {
+            self.side.expanded_projects.insert(project.clone());
+            self.side
+                .expanded_projects
+                .insert(self.default_project.clone());
+            self.side.scroll_to_project = Some(project);
+        }
         self.composer.want_focus = true;
         self.save_settings_live();
+    }
+
+    pub(crate) fn open_new_no_project_thread(&mut self) -> bool {
+        self.save_current_input();
+        if let Some(id) = self.side.active_draft {
+            if let Some(d) = self.side.pending_drafts.iter().find(|d| d.id == id) {
+                if d.project.is_empty() && d.text.trim().is_empty() && self.lines.is_empty() {
+                    self.no_project_active = true;
+                    self.cfg.workdir = ensure_scratch_workdir();
+                    self.git.status = None;
+                    self.composer.want_focus = true;
+                    self.side.find_text.clear();
+                    self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+                    return true;
+                }
+            }
+        }
+        if let Some(id) = self
+            .side
+            .pending_drafts
+            .iter()
+            .find(|d| d.project.is_empty() && d.text.trim().is_empty())
+            .map(|d| d.id)
+        {
+            self.activate_draft_inner(id);
+            return true;
+        }
+        let id = self.side.next_draft_id;
+        self.side.next_draft_id += 1;
+        let seq = self.side.next_draft_id;
+        self.side.pending_drafts.push(ProjectDraft {
+            id,
+            project: NO_PROJECT_KEY.to_string(),
+            text: String::new(),
+            created_seq: seq,
+        });
+        self.activate_draft_inner(id);
+        true
     }
 
     #[allow(dead_code)]
@@ -343,7 +481,8 @@ impl FolkApp {
             }
         }
         if let Some(id) = self
-            .side.pending_drafts
+            .side
+            .pending_drafts
             .iter()
             .find(|d| d.project == path && d.text.trim().is_empty())
             .map(|d| d.id)
@@ -372,6 +511,18 @@ impl FolkApp {
         self.mark_drafts_dirty();
         if self.side.active_draft == Some(id) {
             self.side.active_draft = None;
+            if draft.project.is_empty() {
+                let latest = self
+                    .sessions
+                    .iter()
+                    .find_map(|(d, _, _)| session_is_no_project(d).then(|| d.clone()));
+                if let Some(dir) = latest {
+                    self.open_session(&dir);
+                } else {
+                    let _ = self.open_new_no_project_thread();
+                }
+                return;
+            }
             let latest = self.sessions.iter().find_map(|(d, _, _)| {
                 if session_cwd(d).as_deref() == Some(draft.project.as_str()) {
                     Some(d.clone())
@@ -388,24 +539,28 @@ impl FolkApp {
         }
     }
 
-    pub(crate) fn materialize_active_draft(&mut self, fallback_title: Option<&str>) -> Result<(), String> {
+    pub(crate) fn materialize_active_draft(
+        &mut self,
+        fallback_title: Option<&str>,
+    ) -> Result<(), String> {
         let Some(id) = self.side.active_draft else {
             return Err("No active draft".to_string());
         };
         self.sync_active_draft_text();
         let Some(project) = self
-            .side.pending_drafts
+            .side
+            .pending_drafts
             .iter()
             .find(|d| d.id == id)
             .map(|d| d.project.clone())
         else {
             return Err("No active draft".to_string());
         };
-        let canon = normalize_project(Path::new(&project))
-            .map_err(|_| format!("Project folder missing — choose another project: {project}"))?;
+        let is_no_proj = project.is_empty() || is_scratch_workdir(Path::new(&project));
         let sd = agent::new_session_dir(None);
         let draft_title = self
-            .side.pending_drafts
+            .side
+            .pending_drafts
             .iter()
             .find(|d| d.id == id)
             .and_then(|d| {
@@ -422,20 +577,37 @@ impl FolkApp {
                 })
             })
             .unwrap_or_else(|| "New thread".to_string());
-        write_session_meta_title(&sd, Path::new(&canon), &draft_title);
-        if !sd.join("meta.json").exists() {
-            return Err("Could not create the session folder".to_string());
+        if is_no_proj {
+            let scratch = ensure_scratch_workdir();
+            write_session_meta_no_project(&sd, &draft_title);
+            if !sd.join("meta.json").exists() {
+                return Err("Could not create the session folder".to_string());
+            }
+            self.migrate_pending_attachments(&sd);
+            self.no_project_active = true;
+            self.cfg.workdir = scratch;
+            self.cfg.session_dir = Some(sd);
+            self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+        } else {
+            let canon = normalize_project(Path::new(&project))
+                .map_err(|_| format!("Project folder missing — choose another project: {project}"))?;
+            write_session_meta_title(&sd, Path::new(&canon), &draft_title);
+            if !sd.join("meta.json").exists() {
+                return Err("Could not create the session folder".to_string());
+            }
+            self.migrate_pending_attachments(&sd);
+            self.no_project_active = false;
+            self.cfg.workdir = PathBuf::from(&canon);
+            self.default_project = canon;
+            self.cfg.session_dir = Some(sd);
+            self.side
+                .expanded_projects
+                .insert(self.cfg.workdir.display().to_string());
         }
-        self.migrate_pending_attachments(&sd);
-        self.cfg.workdir = PathBuf::from(&canon);
-        self.default_project = canon;
-        self.cfg.session_dir = Some(sd);
         self.side.pending_drafts.retain(|d| d.id != id);
         self.mark_drafts_dirty();
         self.side.active_draft = None;
         self.sessions = load_sessions(self.cfg.session_dir.as_deref());
-        self.side.expanded_projects
-            .insert(self.cfg.workdir.display().to_string());
         let _ = save_settings(&self.settings_snapshot());
         Ok(())
     }
@@ -466,10 +638,14 @@ impl FolkApp {
                     .iter()
                     .find_map(|l| l.strip_prefix("You: ").map(clean_thread_title))
                 {
-                    let cwd = session_cwd(dir)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.cfg.workdir.clone());
-                    write_session_meta_title(dir, &cwd, &first);
+                    if session_is_no_project(dir) {
+                        write_session_meta_no_project(dir, &first);
+                    } else {
+                        let cwd = session_cwd(dir)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| self.cfg.workdir.clone());
+                        write_session_meta_title(dir, &cwd, &first);
+                    }
                 }
             }
             let loaded = self.read_session_context_state(dir);
@@ -497,7 +673,14 @@ impl FolkApp {
         self.cfg.session_dir = Some(dir.to_path_buf());
         self.load_session_draft();
         self.composer.reset_undo = true;
-        if let Some(cwd) = session_cwd(dir) {
+        if session_is_no_project(dir) {
+            self.no_project_active = true;
+            self.cfg.workdir = ensure_scratch_workdir();
+            self.git.status = None;
+            self.clear_project_caches();
+            self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+        } else if let Some(cwd) = session_cwd(dir) {
+            self.no_project_active = false;
             if let Ok(canon) = fs::canonicalize(&cwd) {
                 if canon.is_dir() {
                     let key = canon.display().to_string();
@@ -509,9 +692,12 @@ impl FolkApp {
                     self.save_settings_live();
                 }
             }
+        } else {
+            self.no_project_active = false;
+            self.side
+                .expanded_projects
+                .insert(self.cfg.workdir.display().to_string());
         }
-        self.side.expanded_projects
-            .insert(self.cfg.workdir.display().to_string());
         self.composer.want_focus = false;
     }
 
@@ -590,8 +776,11 @@ impl FolkApp {
         self.settings.open = false;
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn cached_session_cwd(&mut self, dir: &Path) -> Option<String> {
+    /// Cached session project key:
+    /// - `Some("")` (`NO_PROJECT_KEY`): explicit "No project" thread
+    /// - `Some(canon_path)`: thread belonging to a real project folder
+    /// - `None`: no `meta.json` (legacy fallback to default project)
+    pub(crate) fn cached_session_project_key(&mut self, dir: &Path) -> Option<String> {
         let now = Instant::now();
         if let Some((checked_at, mt, cached)) = self.caches.session_cwd.get(dir) {
             if checked_at.elapsed() < Duration::from_secs(3) {
@@ -600,15 +789,27 @@ impl FolkApp {
             let cur_mt = mtime_of(&dir.join("meta.json"));
             if cur_mt == *mt {
                 let res = cached.clone();
-                self.caches.session_cwd
+                self.caches
+                    .session_cwd
                     .insert(dir.to_path_buf(), (now, cur_mt, res.clone()));
                 return res;
             }
         }
         let mt = mtime_of(&dir.join("meta.json"));
-        let val = session_cwd(dir);
-        self.caches.session_cwd
+        let val = if session_is_no_project(dir) {
+            Some(NO_PROJECT_KEY.to_string())
+        } else {
+            session_cwd(dir)
+        };
+        self.caches
+            .session_cwd
             .insert(dir.to_path_buf(), (now, mt, val.clone()));
         val
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cached_session_cwd(&mut self, dir: &Path) -> Option<String> {
+        self.cached_session_project_key(dir)
+            .filter(|s| !s.is_empty())
     }
 }

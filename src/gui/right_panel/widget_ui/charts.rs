@@ -1,6 +1,6 @@
 // Hardware-accelerated GPUI `canvas()` + `PathBuilder` native widget charts, gauges, and progress bars.
 use super::data::{fmt_compact_num, resolve_tone, Data};
-use crate::gui::theme::{with_alpha, Theme, T_CAPTION, T_MICRO, UI_FONT};
+use crate::gui::theme::{sc, spx, with_alpha, Theme, T_CAPTION, T_MICRO, UI_FONT};
 use folk::json::Value;
 use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, Bounds, FontWeight, Hsla, LineCap, LineJoin,
@@ -47,22 +47,35 @@ pub(super) fn render_progress(node: &Value, data: Data<'_>, t: Theme) -> AnyElem
             .number(node.get("max"))
             .filter(|m| *m > 0.0)
             .unwrap_or(total.max(1.0));
+        let r = spx(height * 0.5);
         let mut bar = div()
             .w_full()
-            .h(px(height))
-            .rounded(px(height * 0.5))
+            .h(spx(height))
+            .rounded(r)
             .bg(t.track)
             .overflow_hidden()
             .flex()
             .flex_row()
-            .gap(px(1.5));
-        for (_, v, col) in &parsed {
-            let pct = (*v / denom).clamp(0.0, 1.0);
-            if pct > 0.005 {
-                bar = bar.child(div().h_full().w(gpui::relative(pct)).bg(*col));
+            .gap(spx(1.5));
+        let vis: Vec<(f32, Hsla)> = parsed
+            .iter()
+            .filter_map(|(_, v, col)| {
+                let pct = (*v / denom).clamp(0.0, 1.0);
+                (pct > 0.005).then_some((pct, *col))
+            })
+            .collect();
+        let last_idx = vis.len().saturating_sub(1);
+        for (idx, (pct, col)) in vis.into_iter().enumerate() {
+            let mut seg = div().h_full().w(gpui::relative(pct)).bg(col);
+            if idx == 0 {
+                seg = seg.rounded_tl(r).rounded_bl(r);
             }
+            if idx == last_idx {
+                seg = seg.rounded_tr(r).rounded_br(r);
+            }
+            bar = bar.child(seg);
         }
-        let mut legend = div().flex().flex_wrap().gap(px(8.0));
+        let mut legend = div().flex().flex_wrap().gap(spx(8.0));
         let mut has_legend = false;
         for (lbl, v, col) in parsed {
             if !lbl.is_empty() {
@@ -71,11 +84,11 @@ pub(super) fn render_progress(node: &Value, data: Data<'_>, t: Theme) -> AnyElem
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
-                        .child(div().size(px(6.0)).rounded(px(99.0)).bg(col))
+                        .gap(spx(4.0))
+                        .child(div().size(spx(6.0)).rounded(spx(99.0)).bg(col))
                         .child(
                             div()
-                                .text_size(px(T_CAPTION))
+                                .text_size(spx(T_CAPTION))
                                 .text_color(t.muted)
                                 .child(SharedString::from(format!(
                                     "{lbl} {}",
@@ -89,22 +102,29 @@ pub(super) fn render_progress(node: &Value, data: Data<'_>, t: Theme) -> AnyElem
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(spx(4.0))
             .when(label.is_some() || value_text.is_some(), |d| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(spx(8.0))
                         .child(
                             div()
-                                .text_size(px(T_CAPTION))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(spx(T_CAPTION))
                                 .text_color(t.muted)
                                 .child(SharedString::from(label.unwrap_or_default())),
                         )
                         .child(
                             div()
-                                .text_size(px(T_CAPTION))
+                                .flex_shrink_0()
+                                .text_size(spx(T_CAPTION))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.soft)
                                 .child(SharedString::from(value_text.unwrap_or_default())),
@@ -127,22 +147,29 @@ pub(super) fn render_progress(node: &Value, data: Data<'_>, t: Theme) -> AnyElem
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(spx(4.0))
         .when(label.is_some() || !right_txt.is_empty(), |d| {
             d.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(spx(8.0))
                     .child(
                         div()
-                            .text_size(px(T_CAPTION))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(spx(T_CAPTION))
                             .text_color(t.muted)
                             .child(SharedString::from(label.unwrap_or_default())),
                     )
                     .child(
                         div()
-                            .text_size(px(T_CAPTION))
+                            .flex_shrink_0()
+                            .text_size(spx(T_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.soft)
                             .child(SharedString::from(right_txt)),
@@ -152,15 +179,15 @@ pub(super) fn render_progress(node: &Value, data: Data<'_>, t: Theme) -> AnyElem
         .child(
             div()
                 .w_full()
-                .h(px(height))
-                .rounded(px(height * 0.5))
+                .h(spx(height))
+                .rounded(spx(height * 0.5))
                 .bg(t.track)
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .w(gpui::relative(ratio))
-                        .rounded(px(height * 0.5))
+                        .rounded(spx(height * 0.5))
                         .bg(col),
                 ),
         )
@@ -190,6 +217,8 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
         .unwrap_or_else(|| format!("{}%", (ratio * 100.0).round() as i32));
     let sublabel = data.string_field(node, "sublabel");
 
+    let th_scaled = sc(thickness);
+    let pad_scaled = sc(2.5);
     let gauge_canvas = canvas(
         move |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
@@ -197,7 +226,7 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
             let cy: f32 = bounds.center().y.into();
             let bw: f32 = bounds.size.width.into();
             let bh: f32 = bounds.size.height.into();
-            let r = (bw.min(bh) * 0.5 - thickness * 0.55 - 2.5).max(10.0);
+            let r = (bw.min(bh) * 0.5 - th_scaled * 0.55 - pad_scaled).max(10.0);
 
             let (start_a, total_sweep) = if is_ring {
                 (-FRAC_PI_2, TAU)
@@ -228,13 +257,13 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
                 }
             };
 
-            paint_arc(window, start_a, total_sweep, thickness, track_col);
+            paint_arc(window, start_a, total_sweep, th_scaled, track_col);
             if show_ticks {
                 let tick_n = 8usize;
                 for i in 0..=tick_n {
                     let a = start_a + total_sweep * (i as f32 / tick_n as f32);
-                    let r0 = r - thickness * 0.78;
-                    let r1 = r - thickness * 0.42;
+                    let r0 = r - th_scaled * 0.78;
+                    let r1 = r - th_scaled * 0.42;
                     let mut pb = rounded_stroke(1.0);
                     pb.move_to(point(px(cx + r0 * a.cos()), px(cy + r0 * a.sin())));
                     pb.line_to(point(px(cx + r1 * a.cos()), px(cy + r1 * a.sin())));
@@ -246,7 +275,7 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
             if ratio > 0.001 {
                 // Ensure tiny non-zero ratios still draw a neat rounded cap pill on the track
                 let val_sweep = (total_sweep * ratio).max(0.02);
-                paint_arc(window, start_a, val_sweep, thickness, col);
+                paint_arc(window, start_a, val_sweep, th_scaled, col);
             }
         },
     )
@@ -262,11 +291,11 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(1.5))
+        .gap(spx(1.5))
         .when_some(label, |d, lbl| {
             d.child(
                 div()
-                    .text_size(px(9.5))
+                    .text_size(spx(9.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.muted)
                     .child(SharedString::from(lbl)),
@@ -274,7 +303,7 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
         })
         .child(
             div()
-                .text_size(px(val_px))
+                .text_size(spx(val_px))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.ink)
                 .child(SharedString::from(value_text)),
@@ -282,7 +311,7 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
         .when_some(sublabel, |d, sub| {
             d.child(
                 div()
-                    .text_size(px(sub_px))
+                    .text_size(spx(sub_px))
                     .text_color(t.muted)
                     .child(SharedString::from(sub)),
             )
@@ -290,8 +319,8 @@ pub(super) fn render_gauge(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
 
     div()
         .relative()
-        .w(px(sz))
-        .h(px(if is_ring { sz } else { sz * 0.92 }))
+        .w(spx(sz))
+        .h(spx(if is_ring { sz } else { sz * 0.92 }))
         .flex_shrink_0()
         .child(gauge_canvas)
         .child(center_overlay)
@@ -335,13 +364,13 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
     if series_list.is_empty() {
         return div()
             .w_full()
-            .h(px(height))
-            .rounded(px(t.r_ctrl))
+            .h(spx(height))
+            .rounded(spx(t.r_ctrl))
             .bg(t.bg)
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(T_CAPTION))
+            .text_size(spx(T_CAPTION))
             .text_color(t.faint)
             .child("No chart data")
             .into_any_element();
@@ -384,6 +413,9 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
     let fill_area = kind == "area" || kind == "sparkline" || kind == "spark";
     let grid_col = with_alpha(t.hair, 140);
     let series_paint = series_list.clone();
+    let pad_y = sc(4.0);
+    let stroke_w = sc(1.8).max(1.2);
+    let bar_rad = spx(2.0);
 
     let plot = canvas(
         move |_, _, _| {},
@@ -395,14 +427,12 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
             if w < 8.0 || h < 8.0 {
                 return;
             }
-            let pad_t = 4.0;
-            let pad_b = 4.0;
-            let ph = (h - pad_t - pad_b).max(4.0);
+            let ph = (h - pad_y * 2.0).max(4.0);
             let span = (max_v - min_v).max(0.001);
 
             // Subtle mid & bottom horizontal hairlines
             for frac in [0.0f32, 0.5, 1.0] {
-                let gy = y0 + pad_t + ph * frac;
+                let gy = y0 + pad_y + ph * frac;
                 let mut pb = PathBuilder::stroke(px(1.0));
                 pb.move_to(point(px(x0), px(gy)));
                 pb.line_to(point(px(x0 + w), px(gy)));
@@ -420,10 +450,10 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
                         let norm = ((v - min_v) / span).clamp(0.0, 1.0);
                         let bh = (norm * ph).max(2.0);
                         let bx = x0 + i as f32 * (bw + gap);
-                        let by = y0 + pad_t + (ph - bh);
+                        let by = y0 + pad_y + (ph - bh);
                         window.paint_quad(gpui::quad(
                             Bounds::new(point(px(bx), px(by)), gpui::size(px(bw), px(bh))),
-                            gpui::Corners::all(px(2.0)),
+                            gpui::Corners::all(bar_rad),
                             *scol,
                             gpui::Edges::default(),
                             gpui::transparent_black(),
@@ -444,14 +474,14 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
                             let norm = ((v - min_v) / span).clamp(0.0, 1.0);
                             point(
                                 px(x0 + i as f32 * step_x),
-                                px(y0 + pad_t + (1.0 - norm) * ph),
+                                px(y0 + pad_y + (1.0 - norm) * ph),
                             )
                         })
                         .collect();
 
                     if fill_area {
                         let mut fill_pb = PathBuilder::fill();
-                        let base_y = px(y0 + pad_t + ph);
+                        let base_y = px(y0 + pad_y + ph);
                         fill_pb.move_to(point(pts[0].x, base_y));
                         for &p in &pts {
                             fill_pb.line_to(p);
@@ -463,7 +493,7 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
                         }
                     }
 
-                    let mut line_pb = rounded_stroke(1.8);
+                    let mut line_pb = rounded_stroke(stroke_w);
                     for (i, &p) in pts.iter().enumerate() {
                         if i == 0 {
                             line_pb.move_to(p);
@@ -484,28 +514,35 @@ pub(super) fn render_chart(node: &Value, data: Data<'_>, t: Theme) -> AnyElement
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(spx(4.0))
         .when(label.is_some(), |d| {
             d.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(spx(8.0))
                     .child(
                         div()
-                            .text_size(px(T_CAPTION))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(spx(T_CAPTION))
                             .text_color(t.muted)
                             .child(SharedString::from(label.unwrap_or_default())),
                     )
                     .child(
                         div()
-                            .text_size(px(T_MICRO))
+                            .flex_shrink_0()
+                            .text_size(spx(T_MICRO))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.soft)
                             .child(SharedString::from(last_val)),
                     ),
             )
         })
-        .child(div().w_full().h(px(height)).child(plot))
+        .child(div().w_full().h(spx(height)).child(plot))
         .into_any_element()
 }

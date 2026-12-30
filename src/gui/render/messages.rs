@@ -1,17 +1,21 @@
 // Transcript stream grouping & rendering: User bubbles with native GPUI image thumbnails,
 // Assistant markdown with hover actions, collapsible WorkLog groups, Subagent/Oracle/Error cards,
 // and live streaming turn indicator.
-use crate::gui::app::{resolve_attachment_path, SubagentState, ThoughtKey};
+use crate::gui::app::{SubagentState, ThoughtKey};
 use crate::gui::chat::{latest_thinking_headline, stable_thinking_tail};
 use crate::gui::render::markdown::{hash_str, render_markdown};
+use crate::gui::render::tool_output::ToolOutput;
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
-    collapse_ws, icon, truncate, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_PROSE, T_SMALL,
+    collapse_ws, icon, spx as px, truncate, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO,
+    T_PROSE, T_SMALL,
 };
-use crate::gui::ui_kit::arc_spinner;
+use crate::gui::ui_kit::{
+    arc_spinner, btn_compact, folk_tooltip, ScrollbarTarget, SelectableText, SelectableTextCtx,
+};
 use gpui::{
-    div, img, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, ObjectFit,
-    SharedString,
+    div, img, prelude::*, AnyElement, ClipboardItem, Context, FontWeight, ObjectFit, SharedString,
+    StyledText,
 };
 use std::path::PathBuf;
 
@@ -94,8 +98,16 @@ pub(crate) fn parse_subagent_sections(hdr: &str, body: &str) -> Vec<(String, Str
     sections
 }
 
+pub(crate) fn strip_final_prefix(line: &str) -> Option<&str> {
+    line.strip_prefix("--- final ---\n")
+        .or_else(|| line.strip_prefix("Final: "))
+}
+
 fn is_work_line(line: &str) -> bool {
-    line.starts_with("Tool: ")
+    line.starts_with("$ ")
+        || line.starts_with("> ")
+        || line.starts_with("thinking: ")
+        || line.starts_with("Tool: ")
         || line.starts_with("@tool ")
         || line.starts_with("@thought ")
         || line.starts_with("@step ")
@@ -104,37 +116,71 @@ fn is_work_line(line: &str) -> bool {
 }
 
 impl FolkRoot {
+    fn pause_transcript_follow(&mut self) {
+        self.app.follow = false;
+        self.app.scroll_to_bottom_now = false;
+        self.cancel_smooth_scroll(ScrollbarTarget::Transcript);
+    }
+
+    fn tool_output(&self, id: u64, text: &str, sel: &SelectableTextCtx, theme: Theme) -> ToolOutput {
+        let thread = self
+            .app
+            .cfg
+            .session_dir
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .unwrap_or("");
+        ToolOutput {
+            id: id.wrapping_add(hash_str("tool-output", thread)),
+            text: SharedString::from(truncate(text.trim(), 3000)),
+            selection: sel.clone(),
+            regions: self.inline_scroll_regions.clone(),
+            theme,
+        }
+    }
+
     pub(crate) fn render_transcript_items(
-        &self,
+        &mut self,
+        active_find_line: Option<usize>,
         t: Theme,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<(usize, usize)>) {
         let mut items: Vec<AnyElement> = Vec::new();
-        let lines = &self.app.lines;
-        let find_q = if self.app.thread_find.open && !self.app.thread_find.query.trim().is_empty() {
-            Some(self.app.thread_find.query.trim().to_lowercase())
-        } else {
-            None
-        };
-        let last_final_idx = lines.iter().rposition(|l| l.starts_with("Final: "));
+        let mut line_to_item: Vec<(usize, usize)> = Vec::new();
+        let lines = self.app.lines.clone();
+        let sel_ctx = self.text_selection_ctx(t, cx);
+        let last_final_idx = lines.iter().rposition(|l| strip_final_prefix(l).is_some());
         let is_running = self.app.active_is_running();
 
+        let mut final_ordinal = 0usize;
         let mut i = 0usize;
         while i < lines.len() {
             let line = &lines[i];
-            let is_match = find_q
-                .as_ref()
-                .is_some_and(|q| line.to_lowercase().contains(q));
+            let is_active_match = active_find_line == Some(i);
 
             if let Some(rest) = line.strip_prefix("You: ") {
-                items.push(self.render_you_bubble(i, rest, is_match, t, cx));
+                line_to_item.push((i, items.len()));
+                items.push(self.render_you_bubble(i, rest, is_active_match, &sel_ctx, t, cx));
                 i += 1;
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("Final: ") {
+            if let Some(rest) = strip_final_prefix(line) {
+                let ord = final_ordinal;
+                final_ordinal += 1;
                 let is_latest = last_final_idx == Some(i);
                 let show_regen = is_latest && !is_running;
-                items.push(self.render_final_message(i, rest, is_latest, show_regen, is_match, t, cx));
+                line_to_item.push((i, items.len()));
+                items.push(self.render_final_message(
+                    i,
+                    ord,
+                    rest,
+                    is_latest,
+                    show_regen,
+                    is_active_match,
+                    &sel_ctx,
+                    t,
+                    cx,
+                ));
                 i += 1;
                 continue;
             }
@@ -143,25 +189,79 @@ impl FolkRoot {
                 while i < lines.len() && is_work_line(&lines[i]) {
                     i += 1;
                 }
-                items.push(self.render_work_group(start, &lines[start..i], t, cx));
+                line_to_item.push((start, items.len()));
+                let active_detail = active_find_line.filter(|line| (start..i).contains(line));
+                items.push(self.render_work_group(
+                    start, &lines[start..i], active_detail, &sel_ctx, t, cx,
+                ));
+                continue;
+            }
+            line_to_item.push((i, items.len()));
+            if let Some(rest) = line.strip_prefix("@steer ") {
+                items.push(
+                    div()
+                        .w_full()
+                        .my(px(4.0))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .max_w(gpui::relative(0.8))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(t.r_ctrl))
+                                .bg(with_alpha(t.link, if t.is_light { 20 } else { 28 }))
+                                .flex()
+                                .items_start()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .pt(px(1.5))
+                                        .text_size(px(T_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.link_prose)
+                                        .child("Steered"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_size(px(T_SMALL))
+                                        .text_color(t.ink)
+                                        .child(SharedString::from(rest.trim().to_string())),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+                i += 1;
                 continue;
             }
             if let Some(rest) = line.strip_prefix("@subagent ") {
-                items.push(self.render_subagent_card(i, rest, t, cx));
+                items.push(self.render_subagent_card(i, rest, &sel_ctx, t, cx));
                 i += 1;
                 continue;
             }
             if let Some(rest) = line.strip_prefix("@oracle ") {
-                items.push(self.render_oracle_card(rest, t));
+                items.push(self.render_oracle_card(i, rest, &sel_ctx, t));
                 i += 1;
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("@compact ") {
+            if let Some(rest) = line
+                .strip_prefix("@compact ")
+                .or_else(|| line.strip_prefix("[compacted: ").and_then(|s| s.strip_suffix(']')))
+            {
                 items.push(self.render_compact_divider(rest, t));
                 i += 1;
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("@summary ") {
+            if let Some(rest) = line
+                .strip_prefix("@summary ")
+                .or_else(|| line.strip_prefix("@turn "))
+            {
                 items.push(
                     div()
                         .pt(px(2.0))
@@ -175,6 +275,7 @@ impl FolkRoot {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("@note ") {
+                let raw = SharedString::from(rest.to_string());
                 items.push(
                     div()
                         .my(px(4.0))
@@ -184,7 +285,12 @@ impl FolkRoot {
                         .bg(t.raised)
                         .text_size(px(T_SMALL))
                         .text_color(t.muted)
-                        .child(SharedString::from(rest.to_string()))
+                        .child(SelectableText::new(
+                            hash_str("note", rest).wrapping_add(i as u64),
+                            raw.clone(),
+                            StyledText::new(raw),
+                            sel_ctx.clone(),
+                        ))
                         .into_any_element(),
                 );
                 i += 1;
@@ -192,47 +298,54 @@ impl FolkRoot {
             }
             if let Some(rest) = line
                 .strip_prefix("@error ")
+                .or_else(|| line.strip_prefix("ERROR: "))
                 .or_else(|| line.strip_prefix("Error: "))
             {
-                items.push(self.render_error_card(rest, t));
+                items.push(self.render_error_card(i, rest, &sel_ctx, t, cx));
                 i += 1;
                 continue;
             }
             // Fallback plain line (assistant note / legacy)
+            let raw = SharedString::from(line.clone());
             items.push(
                 div()
                     .py(px(4.0))
                     .text_size(px(T_SMALL))
                     .text_color(t.soft)
-                    .child(SharedString::from(line.clone()))
+                    .child(SelectableText::new(
+                        hash_str("plain", line).wrapping_add(i as u64),
+                        raw.clone(),
+                        StyledText::new(raw),
+                        sel_ctx.clone(),
+                    ))
                     .into_any_element(),
             );
             i += 1;
         }
 
-        if let Some(live) = self.render_live_run(t, cx) {
+        if let Some(live) = self.render_live_run(&sel_ctx, t, cx) {
             items.push(live);
         }
 
-        items
+        (items, line_to_item)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_you_bubble(
-        &self,
+        &mut self,
         idx: usize,
         rest: &str,
-        is_match: bool,
+        is_active_match: bool,
+        sel_ctx: &SelectableTextCtx,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (badges, body_text) = parse_you_attachments(rest);
-        let sd = self.app.cfg.session_dir.as_deref();
-        let wd = &self.app.cfg.workdir;
         let thumbs: Vec<(String, PathBuf)> = badges
             .iter()
             .filter(|(k, _)| k == "IMG")
             .filter_map(|(_, name)| {
-                let p = resolve_attachment_path(sd, wd, name)?;
+                let p = self.app.cached_attachment_path(name)?;
                 Some((name.clone(), p))
             })
             .collect();
@@ -240,8 +353,11 @@ impl FolkRoot {
         let mut bubble = div()
             .max_w(gpui::relative(0.82))
             .rounded(px(t.r_modal))
-            .bg(t.message)
-            .when(is_match, |d| d.border_1().border_color(t.find_active))
+            .bg(if is_active_match {
+                with_alpha(t.find_active, if t.is_light { 36 } else { 44 })
+            } else {
+                t.message
+            })
             .px(px(14.0))
             .py(px(9.0))
             .flex()
@@ -311,69 +427,82 @@ impl FolkRoot {
         }
 
         if !body_text.is_empty() {
+            let raw = SharedString::from(body_text.to_string());
             bubble = bubble.child(
                 div()
                     .text_size(px(T_PROSE))
                     .line_height(px(22.0))
                     .text_color(t.ink)
-                    .child(SharedString::from(body_text.to_string())),
+                    .child(SelectableText::new(
+                        hash_str("you", body_text).wrapping_add(idx as u64),
+                        raw.clone(),
+                        StyledText::new(raw),
+                        sel_ctx.clone(),
+                    )),
             );
         }
 
+        let compact = self.app.theme_ui.density_compact;
         div()
             .w_full()
-            .pt(px(if idx == 0 { 4.0 } else { 18.0 }))
-            .pb(px(10.0))
+            .pt(px(if idx == 0 {
+                4.0
+            } else if compact {
+                11.0
+            } else {
+                18.0
+            }))
+            .pb(px(if compact { 6.0 } else { 10.0 }))
             .flex()
             .justify_end()
             .child(bubble)
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_final_message(
         &self,
         idx: usize,
+        final_ordinal: usize,
         rest: &str,
         is_latest: bool,
         show_regen: bool,
-        is_match: bool,
+        is_active_match: bool,
+        sel_ctx: &SelectableTextCtx,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let compact = self.app.theme_ui.density_compact;
         let salt = hash_str("final", rest).wrapping_add(idx as u64);
         let text_copy = rest.to_string();
         let text_quote = rest.to_string();
 
-        let action_btn = |id: String, ico: Ico, label: &'static str| {
+        let action_btn = |id: String, ico: Ico, tip: &'static str| {
             div()
                 .id(SharedString::from(id))
-                .h(px(26.0))
-                .px(px(6.0))
+                .size(px(26.0))
                 .rounded(px(t.r_chip))
                 .cursor_pointer()
+                .tooltip(folk_tooltip(tip))
                 .hover(|s| s.bg(t.hover_side))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .justify_center()
                 .child(icon(ico, 14.0, t.muted))
-                .when(!label.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.muted)
-                            .child(label),
-                    )
-                })
         };
 
+        let msg_grp = SharedString::from(format!("msg-final-grp-{idx}"));
         let mut bar = div()
             .pt(px(6.0))
+            .pb(px(2.0))
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .when(!is_latest, |d| d.opacity(0.65).hover(|s| s.opacity(1.0)))
+            .gap(px(6.0))
+            .when(!is_latest, |d| {
+                d.opacity(0.0).group_hover(msg_grp.clone(), |s| s.opacity(1.0))
+            })
             .child(
-                action_btn(format!("msg-copy-{idx}"), Ico::Copy, "").on_mouse_down(
+                action_btn(format!("msg-copy-{idx}"), Ico::Copy, "Copy message").on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
@@ -383,57 +512,59 @@ impl FolkRoot {
                 ),
             )
             .child(
-                action_btn(format!("msg-branch-{idx}"), Ico::GitBranch, "").on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.app.branch_current_session(Some(idx));
-                        cx.notify();
-                    }),
-                ),
+                action_btn(format!("msg-branch-{idx}"), Ico::GitFork, "Branch thread from here")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app.branch_current_session(Some(final_ordinal));
+                            cx.notify();
+                        }),
+                    ),
             )
             .child(
-                action_btn(format!("msg-quote-{idx}"), Ico::Reply, "").on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        let quoted: String = text_quote
-                            .lines()
-                            .take(6)
-                            .map(|l| format!("> {l}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !this.app.composer.input.is_empty() {
+                action_btn(format!("msg-quote-{idx}"), Ico::Reply, "Quote in composer")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let quoted: String = text_quote
+                                .lines()
+                                .take(6)
+                                .map(|l| format!("> {l}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !this.app.composer.input.is_empty() {
+                                this.app.composer.input.push_str("\n\n");
+                            }
+                            this.app.composer.input.push_str(&quoted);
                             this.app.composer.input.push_str("\n\n");
-                        }
-                        this.app.composer.input.push_str(&quoted);
-                        this.app.composer.input.push_str("\n\n");
-                        this.app.composer.want_focus = true;
-                        this.app.composer.cursor_end = true;
-                        cx.notify();
-                    }),
-                ),
+                            this.app.composer.want_focus = true;
+                            this.app.composer.cursor_end = true;
+                            cx.notify();
+                        }),
+                    ),
             );
 
         if show_regen {
             bar = bar.child(
-                action_btn(format!("msg-regen-{idx}"), Ico::Refresh, "").on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.app.regenerate_last();
-                        cx.notify();
-                    }),
-                ),
+                action_btn(format!("msg-regen-{idx}"), Ico::Refresh, "Regenerate reply")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.app.regenerate_last();
+                            cx.notify();
+                        }),
+                    ),
             );
         }
 
         div()
+            .group(msg_grp)
             .w_full()
-            .py(px(6.0))
-            .when(is_match, |d| {
-                d.pl(px(10.0)).border_l_2().border_color(t.find_active)
-            })
+            .py(px(if compact { 4.0 } else { 6.0 }))
+            .when(is_active_match, |d| d.rounded(px(t.r_ctrl)).bg(t.find_row_bg))
             .flex()
             .flex_col()
-            .child(render_markdown(rest, salt, false, t))
+            .child(render_markdown(rest, salt, compact, t, sel_ctx))
             .child(bar)
             .into_any_element()
     }
@@ -442,17 +573,19 @@ impl FolkRoot {
         &self,
         start_idx: usize,
         slice: &[String],
+        active_detail: Option<usize>,
+        sel_ctx: &SelectableTextCtx,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_open = self.app.expanded_tools.contains(&start_idx);
+        let is_open = active_detail.is_some() || self.app.expanded_tools.contains(&start_idx);
         let mut tool_count = 0usize;
         let mut thought_count = 0usize;
         let mut loop_notes: Vec<&str> = Vec::new();
         for l in slice {
-            if l.starts_with("Tool: ") || l.starts_with("@tool ") {
+            if l.starts_with("$ ") || l.starts_with("Tool: ") || l.starts_with("@tool ") {
                 tool_count += 1;
-            } else if l.starts_with("@thought ") {
+            } else if l.starts_with("thinking: ") || l.starts_with("@thought ") {
                 thought_count += 1;
             } else if let Some(ln) = l.strip_prefix("@loop ") {
                 loop_notes.push(ln);
@@ -509,6 +642,7 @@ impl FolkRoot {
                         } else {
                             this.app.expanded_tools.insert(start_idx);
                         }
+                        this.pause_transcript_follow();
                         cx.notify();
                     }),
                 )
@@ -545,14 +679,91 @@ impl FolkRoot {
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
-            for (offset, entry) in slice.iter().enumerate() {
+            let mut offset = 0usize;
+            while offset < slice.len() {
+                let entry = &slice[offset];
+                if let Some(cmd) = entry.strip_prefix("$ ") {
+                    // Pair `$ command` with an immediately following `> output` line
+                    let output_tail = slice
+                        .get(offset + 1)
+                        .and_then(|next| next.strip_prefix("> "))
+                        .unwrap_or("");
+                    let row_key = ThoughtKey::Work(start_idx, offset);
+                    let row_open = self.app.open_thoughts.contains(&row_key)
+                        || active_detail == Some(start_idx + offset)
+                        || (!output_tail.is_empty() && active_detail == Some(start_idx + offset + 1));
+                    let has_tail = !output_tail.trim().is_empty();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("wg-t-{start_idx}-{offset}")))
+                                    .h(px(24.0))
+                                    .px(px(6.0))
+                                    .rounded(px(t.r_chip))
+                                    .when(has_tail, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(t.hover_side))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if has_tail {
+                                                if this.app.open_thoughts.contains(&row_key) {
+                                                    this.app.open_thoughts.remove(&row_key);
+                                                } else {
+                                                    this.app.open_thoughts.insert(row_key);
+                                                }
+                                                this.pause_transcript_follow();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(icon(Ico::Terminal, 12.0, t.faint))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(t.soft)
+                                            .child(SharedString::from(collapse_ws(cmd))),
+                                    )
+                                    .when(has_tail, |d| {
+                                        d.child(icon(
+                                            if row_open { Ico::ChevDown } else { Ico::ChevRight },
+                                            12.0,
+                                            t.muted,
+                                        ))
+                                    }),
+                            )
+                            .when(row_open && has_tail, |d| {
+                                let id = hash_str("wg-cmd", cmd)
+                                    .wrapping_add((start_idx * 97 + offset) as u64);
+                                d.child(self.tool_output(id, output_tail, sel_ctx, t))
+                            }),
+                    );
+                    offset += if has_tail || slice.get(offset + 1).is_some_and(|n| n.starts_with("> ")) {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
                 if let Some(rest) = entry
                     .strip_prefix("@tool ")
                     .or_else(|| entry.strip_prefix("Tool: "))
                 {
                     let (first, tail) = rest.split_once('\n').unwrap_or((rest, ""));
                     let row_key = ThoughtKey::Work(start_idx, offset);
-                    let row_open = self.app.open_thoughts.contains(&row_key);
+                    let row_open = self.app.open_thoughts.contains(&row_key)
+                        || active_detail == Some(start_idx + offset);
                     body = body.child(
                         div()
                             .flex()
@@ -578,6 +789,7 @@ impl FolkRoot {
                                             } else {
                                                 this.app.open_thoughts.insert(row_key);
                                             }
+                                                this.pause_transcript_follow();
                                             cx.notify();
                                         }),
                                     )
@@ -591,26 +803,28 @@ impl FolkRoot {
                                             .text_size(px(T_CAPTION))
                                             .text_color(t.soft)
                                             .child(SharedString::from(collapse_ws(first))),
-                                    ),
+                                    )
+                                    .when(!tail.trim().is_empty(), |d| {
+                                        d.child(icon(
+                                            if row_open { Ico::ChevDown } else { Ico::ChevRight },
+                                            12.0,
+                                            t.muted,
+                                        ))
+                                    }),
                             )
                             .when(row_open && !tail.trim().is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .ml(px(18.0))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(t.r_chip))
-                                        .bg(t.code_bg)
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(T_CAPTION))
-                                        .text_color(t.muted)
-                                        .child(SharedString::from(truncate(tail.trim(), 1200))),
-                                )
+                                let id = hash_str("wg-tool", first)
+                                    .wrapping_add((start_idx * 97 + offset) as u64);
+                                d.child(self.tool_output(id, tail, sel_ctx, t))
                             }),
                     );
-                } else if let Some(rest) = entry.strip_prefix("@thought ") {
+                } else if let Some(rest) = entry
+                    .strip_prefix("thinking: ")
+                    .or_else(|| entry.strip_prefix("@thought "))
+                {
                     let row_key = ThoughtKey::Work(start_idx, offset);
-                    let row_open = self.app.open_thoughts.contains(&row_key);
+                    let row_open = self.app.open_thoughts.contains(&row_key)
+                        || active_detail == Some(start_idx + offset);
                     let headline = latest_thinking_headline(rest);
                     body = body.child(
                         div()
@@ -636,6 +850,7 @@ impl FolkRoot {
                                             } else {
                                                 this.app.open_thoughts.insert(row_key);
                                             }
+                                            this.pause_transcript_follow();
                                             cx.notify();
                                         }),
                                     )
@@ -659,6 +874,7 @@ impl FolkRoot {
                                     ),
                             )
                             .when(row_open, |d| {
+                                let txt = SharedString::from(truncate(rest.trim(), 1800));
                                 d.child(
                                     div()
                                         .ml(px(18.0))
@@ -668,10 +884,31 @@ impl FolkRoot {
                                         .bg(t.raised)
                                         .text_size(px(T_MICRO))
                                         .text_color(t.muted)
-                                        .child(SharedString::from(truncate(rest.trim(), 1800))),
+                                        .child(SelectableText::new(
+                                            hash_str("wg-th", &txt)
+                                                .wrapping_add((start_idx * 97 + offset) as u64),
+                                            txt.clone(),
+                                            StyledText::new(txt),
+                                            sel_ctx.clone(),
+                                        )),
                                 )
                             }),
                     );
+                } else if let Some(rest) = entry.strip_prefix("> ") {
+                    if !rest.trim().is_empty() {
+                        body = body.child(
+                            div()
+                                .ml(px(18.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(t.r_chip))
+                                .bg(t.code_bg)
+                                .font_family(MONO_FONT)
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child(SharedString::from(truncate(rest.trim(), 800))),
+                        );
+                    }
                 } else if let Some(rest) = entry
                     .strip_prefix("@loop ")
                     .or_else(|| entry.strip_prefix("@step "))
@@ -686,6 +923,7 @@ impl FolkRoot {
                             .child(SharedString::from(rest.trim().to_string())),
                     );
                 }
+                offset += 1;
             }
             wrap = wrap.child(body);
         }
@@ -696,6 +934,7 @@ impl FolkRoot {
         &self,
         idx: usize,
         rest: &str,
+        sel_ctx: &SelectableTextCtx,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -768,11 +1007,15 @@ impl FolkRoot {
                             .child(
                                 div()
                                     .size(px(6.5))
+                                    .flex_shrink_0()
                                     .rounded(px(99.0))
                                     .bg(if *failed { t.red } else { t.ok }),
                             )
                             .child(
                                 div()
+                                    .max_w(gpui::relative(0.45))
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(T_SMALL))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.ink)
@@ -803,7 +1046,7 @@ impl FolkRoot {
                             div()
                                 .pl(px(18.0))
                                 .pb(px(4.0))
-                                .child(render_markdown(reply, salt, true, t)),
+                                .child(render_markdown(reply, salt, true, t, sel_ctx)),
                         )
                     }),
             );
@@ -811,12 +1054,18 @@ impl FolkRoot {
         card.into_any_element()
     }
 
-    fn render_oracle_card(&self, rest: &str, t: Theme) -> AnyElement {
+    fn render_oracle_card(
+        &self,
+        idx: usize,
+        rest: &str,
+        sel_ctx: &SelectableTextCtx,
+        t: Theme,
+    ) -> AnyElement {
         let (hdr, body) = match rest.split_once('\n') {
             Some((h, b)) => (h, b),
             None => (rest, ""),
         };
-        let salt = hash_str("oracle", rest);
+        let salt = hash_str("oracle", rest).wrapping_add(idx as u64);
         div()
             .w_full()
             .my(px(4.0))
@@ -829,12 +1078,15 @@ impl FolkRoot {
             .gap(px(6.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .child(icon(Ico::ArrowUpRight, 14.0, t.muted))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(T_MICRO))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.soft)
@@ -842,13 +1094,16 @@ impl FolkRoot {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(T_CAPTION))
                             .text_color(t.faint)
                             .child(SharedString::from(hdr.trim().to_string())),
                     ),
             )
             .when(!body.trim().is_empty(), |d| {
-                d.child(render_markdown(body.trim(), salt, true, t))
+                d.child(render_markdown(body.trim(), salt, true, t, sel_ctx))
             })
             .into_any_element()
     }
@@ -856,45 +1111,98 @@ impl FolkRoot {
     fn render_compact_divider(&self, rest: &str, t: Theme) -> AnyElement {
         div()
             .w_full()
+            .min_w_0()
             .my(px(10.0))
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(div().flex_1().h(px(1.0)).bg(t.hair))
+            .child(div().flex_1().h(gpui::px(1.0)).bg(t.hair))
             .child(
                 div()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.8))
+                    .truncate()
                     .text_size(px(T_CAPTION))
                     .text_color(t.faint)
                     .child(SharedString::from(format!("Compacted · {}", rest.trim()))),
             )
-            .child(div().flex_1().h(px(1.0)).bg(t.hair))
+            .child(div().flex_1().h(gpui::px(1.0)).bg(t.hair))
             .into_any_element()
     }
 
-    fn render_error_card(&self, rest: &str, t: Theme) -> AnyElement {
+    fn render_error_card(
+        &self,
+        idx: usize,
+        rest: &str,
+        sel_ctx: &SelectableTextCtx,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let trimmed = rest.trim().to_string();
+        let copy_val = trimmed.clone();
+        let raw = SharedString::from(trimmed);
         div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .my(px(6.0))
             .rounded(px(t.r_card))
             .bg(t.err_bg)
+            .border_1()
+            .border_color(with_alpha(t.red, if t.is_light { 75 } else { 65 }))
             .px(px(12.0))
             .py(px(9.0))
             .flex()
             .items_start()
             .gap(px(8.0))
-            .child(div().mt(px(2.0)).child(icon(Ico::Shield, 14.0, t.red)))
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .flex_shrink_0()
+                    .child(icon(Ico::Shield, 14.0, t.red)),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_normal()
                     .text_size(px(T_SMALL))
                     .text_color(t.ink)
-                    .child(SharedString::from(rest.trim().to_string())),
+                    .child(SelectableText::new(
+                        hash_str("err", &raw).wrapping_add(idx as u64),
+                        raw.clone(),
+                        StyledText::new(raw),
+                        sel_ctx.clone(),
+                    )),
+            )
+            .child(
+                btn_compact(
+                    SharedString::from(format!("err-copy-{idx}")),
+                    "Copy details",
+                    Some(Ico::Copy),
+                    false,
+                    t,
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                        this.app.toast("Error details copied", false);
+                        cx.notify();
+                    }),
+                ),
             )
             .into_any_element()
     }
 
-    fn render_live_run(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_live_run(
+        &self,
+        sel_ctx: &SelectableTextCtx,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let sd = self.app.cfg.session_dir.as_ref()?;
         let run = self.app.runs.get(sd)?;
         let phase = self.spinner_phase();
@@ -919,7 +1227,14 @@ impl FolkRoot {
             "Working…".to_string()
         };
 
-        let elapsed = run.started.elapsed().as_secs();
+        let elapsed_secs = run.started.elapsed().as_secs();
+        let elapsed_txt = if elapsed_secs < 60 {
+            format!("{elapsed_secs}s")
+        } else if elapsed_secs < 3600 {
+            format!("{}m {:02}s", elapsed_secs / 60, elapsed_secs % 60)
+        } else {
+            format!("{}h {:02}m", elapsed_secs / 3600, (elapsed_secs % 3600) / 60)
+        };
         let mut block = div()
             .w_full()
             .pt(px(8.0))
@@ -928,13 +1243,13 @@ impl FolkRoot {
             .flex_col()
             .gap(px(8.0));
 
-        // Status header with smooth GPU arc spinner
+        // Status header with T3 LoaderCircle GPU spinner
         block = block.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(arc_spinner(15.0, 1.8, phase, t.link))
+                .child(arc_spinner(15.0, 2.0, phase, t.link))
                 .child(
                     div()
                         .flex_1()
@@ -950,7 +1265,7 @@ impl FolkRoot {
                         .font_family(MONO_FONT)
                         .text_size(px(T_CAPTION))
                         .text_color(t.faint)
-                        .child(SharedString::from(format!("{elapsed}s"))),
+                        .child(SharedString::from(elapsed_txt)),
                 ),
         );
 
@@ -978,6 +1293,7 @@ impl FolkRoot {
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.app.live_thinking_open = !this.app.live_thinking_open;
+                                    this.pause_transcript_follow();
                                     cx.notify();
                                 }),
                             )
@@ -1011,6 +1327,9 @@ impl FolkRoot {
             let out_tail = run.live_tool_out.trim();
             block = block.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .rounded(px(t.r_card))
                     .bg(t.code_bg)
                     .px(px(12.0))
@@ -1020,6 +1339,8 @@ impl FolkRoot {
                     .gap(px(4.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -1038,6 +1359,11 @@ impl FolkRoot {
                     .when(!out_tail.is_empty(), |d| {
                         d.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(160.0))
+                                .overflow_hidden()
+                                .whitespace_normal()
                                 .font_family(MONO_FONT)
                                 .text_size(px(T_CAPTION))
                                 .text_color(t.muted)
@@ -1092,10 +1418,10 @@ impl FolkRoot {
             block = block.child(srow);
         }
 
-        // Live streamed Markdown partial answer
+        // Live streamed Markdown partial answer (stable salt keeps drag-selection intact while streaming)
         if !run.partial.trim().is_empty() {
-            let salt = hash_str("live-partial", &run.partial);
-            block = block.child(render_markdown(&run.partial, salt, false, t));
+            let salt = hash_str("live-partial", "active");
+            block = block.child(render_markdown(&run.partial, salt, false, t, sel_ctx));
         }
 
         Some(block.into_any_element())

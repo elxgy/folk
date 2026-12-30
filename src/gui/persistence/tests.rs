@@ -73,6 +73,74 @@ use std::fs;
     }
 
     #[test]
+    fn session_composer_draft_survives_restart_and_clears_when_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-composer-draft-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let draft = "inspect this\nthen fix it";
+        write_session_draft(&dir, draft).unwrap();
+        assert_eq!(read_session_draft(&dir), draft);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join("composer-draft.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        write_session_draft(&dir, "").unwrap();
+        assert_eq!(read_session_draft(&dir), "");
+        let missing_session = dir.join("removed-session");
+        assert!(write_session_draft(&missing_session, draft).is_err());
+        assert!(!missing_session.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_composer_draft_loads_on_start_and_clears_after_send() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "folk-open-composer-draft-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let draft = "continue this thread";
+        write_session_draft(&dir, draft).unwrap();
+
+        let mut cfg = folk::agent::Config::default();
+        cfg.workdir = dir.clone();
+        cfg.session_dir = Some(dir.clone());
+        let mut app = crate::gui::app::FolkApp::new(cfg.clone());
+        assert_eq!(app.composer.input, draft);
+
+        app.composer.input.clear();
+        app.save_current_input();
+        let reopened = crate::gui::app::FolkApp::new(cfg);
+        assert!(reopened.composer.input.is_empty());
+
+        app.demo.mode = true;
+        app.composer.input = "demo draft".into();
+        app.save_current_input();
+        assert!(read_session_draft(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rewind_transcript_removes_last_answer_only() {
         let dir = std::env::temp_dir().join(format!(
             "folk-rewind-{}-{}",
@@ -338,4 +406,40 @@ use std::fs;
             .iter()
             .any(|l| l == "@oracle review · Oracle\n## Verdict\nSound deferral."));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floating_widget_layouts_roundtrip_and_clamp_on_load() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = load_settings();
+        s.floating_widgets.clear();
+        s.floating_widgets.insert(
+            "gpu-vram".into(),
+            FloatingWidgetLayout {
+                x: 420.0,
+                y: 88.0,
+                w: 360.0,
+                h: 280.0,
+                z: 5,
+            },
+        );
+        s.floating_widgets.insert(
+            "auto-height".into(),
+            FloatingWidgetLayout {
+                x: 120.0,
+                y: 64.0,
+                w: 340.0,
+                h: 0.0,
+                z: 6,
+            },
+        );
+        save_settings(&s).unwrap();
+        let loaded = load_settings();
+        let g = loaded.floating_widgets.get("gpu-vram").expect("gpu-vram saved");
+        assert_eq!((g.x, g.y, g.w, g.h, g.z), (420.0, 88.0, 360.0, 280.0, 5));
+        let a = loaded
+            .floating_widgets
+            .get("auto-height")
+            .expect("auto-height saved");
+        assert_eq!((a.x, a.y, a.w, a.h, a.z), (120.0, 64.0, 340.0, 0.0, 6));
     }

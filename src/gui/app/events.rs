@@ -218,6 +218,10 @@ impl FolkApp {
                         }
                         run.partial.clear();
                         run.live_subagents.clear();
+                        if is_active && mode == "goal" {
+                            self.rp.goal_cache = None;
+                            self.rp.plan_cache = None;
+                        }
                         let (status_txt, log_line) = if total == 0 {
                             if pass > 0 {
                                 (
@@ -245,7 +249,11 @@ impl FolkApp {
                     GuiEvent::AskUser { req, reply } => {
                         let len = req.options.len();
                         run.pending_question = Some((req, reply, vec![false; len], String::new()));
-                        if !is_active {
+                        if is_active {
+                            self.composer.ask_collapsed = false;
+                            self.composer.ask_auto_submit_seq =
+                                self.composer.ask_auto_submit_seq.wrapping_add(1);
+                        } else {
                             self.unread_sessions.insert(sd.clone());
                             let title = session_title(&sd).unwrap_or_else(|| "background thread".to_string());
                             toast_msg = Some((format!("Input needed in {}", truncate(&title, 36)), false));
@@ -326,10 +334,27 @@ impl FolkApp {
                                     "@oracle plan · {model} · {elapsed_secs}s{note}\n{reply}"
                                 );
                                 run.lines_cache.push(line.clone());
+                                let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
+                                if bd.total() > 0 {
+                                    run.ctx_tokens = bd.total();
+                                    run.ctx_measured = false;
+                                    run.ctx_breakdown = bd;
+                                    persist_ctx_queue.push((
+                                        sd.clone(),
+                                        run.ctx_tokens,
+                                        false,
+                                        run.last_timings.clone(),
+                                    ));
+                                }
                                 if is_active {
                                     self.lines.push(line);
                                     self.caches.io.clear();
                                     self.follow = true;
+                                    if bd.total() > 0 {
+                                        self.rp.ctx_tokens = run.ctx_tokens;
+                                        self.rp.ctx_measured = false;
+                                        self.rp.ctx_breakdown = run.ctx_breakdown;
+                                    }
                                 }
                                 let exec_prompt = format!(
                                     "Execute the Oracle plan above step by step for: {task}. Update each step with the plan tool (in_progress / completed) and verify your changes."
@@ -346,16 +371,40 @@ impl FolkApp {
                         }
                         run.live_status = None;
                     }
-                    GuiEvent::Agent(AgentEvent::Compaction { ok: _, detail }) => {
+                    GuiEvent::Agent(AgentEvent::Compaction { ok, detail }) => {
                         let line = format!("[compacted: {detail}]");
                         run.lines_cache.push(line.clone());
+                        if ok {
+                            let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
+                            if bd.total() > 0 {
+                                run.ctx_tokens = bd.total();
+                                run.ctx_measured = false;
+                                run.ctx_breakdown = bd;
+                                run.last_timings = TurnTimings::default();
+                                persist_ctx_queue.push((
+                                    sd.clone(),
+                                    run.ctx_tokens,
+                                    false,
+                                    TurnTimings::default(),
+                                ));
+                            }
+                        }
                         if is_active {
                             self.lines.push(line);
+                            if ok && run.ctx_breakdown.total() > 0 {
+                                self.rp.ctx_tokens = run.ctx_tokens;
+                                self.rp.ctx_measured = run.ctx_measured;
+                                self.rp.ctx_breakdown = run.ctx_breakdown;
+                                self.last_timings = TurnTimings::default();
+                            }
                         }
                     }
                     GuiEvent::Agent(AgentEvent::ToolCall { name, command, .. }) => {
                         if name == "widget" {
                             widgets_dirty = true;
+                        }
+                        if is_active && name == "plan" {
+                            self.rp.plan_cache = None;
                         }
                         if !run.reasoning.trim().is_empty() {
                             let line = format!("thinking: {}", run.reasoning.trim());
@@ -396,9 +445,12 @@ impl FolkApp {
                         }
                     }
                     GuiEvent::Agent(AgentEvent::ToolResult { output, .. }) => {
+                        if is_active {
+                            self.rp.plan_cache = None;
+                            self.rp.goal_cache = None;
+                        }
                         run.live_tool_cmd = None;
                         run.live_tool_out.clear();
-                        run.live_status = None;
                         let line = if let Some(hdr) = run.active_delegate_header.take() {
                             run.live_subagents.clear();
                             format!("@subagent {hdr}\n{}", truncate(&output, 6000))
@@ -414,6 +466,10 @@ impl FolkApp {
                         apply_subagent_progress(&mut run.live_subagents, &role, &detail);
                     }
                     GuiEvent::Agent(AgentEvent::Final { text }) => {
+                        if is_active {
+                            self.rp.goal_cache = None;
+                            self.rp.plan_cache = None;
+                        }
                         if !run.reasoning.trim().is_empty() {
                             let line = format!("thinking: {}", run.reasoning.trim());
                             run.lines_cache.push(line.clone());
@@ -566,24 +622,27 @@ impl FolkApp {
         if !finished.is_empty() {
             for (sd, _stopped, next_prompt) in finished {
                 let is_active = self.cfg.session_dir.as_deref() == Some(sd.as_path());
+                if is_active {
+                    self.rp.goal_cache = None;
+                    self.rp.plan_cache = None;
+                }
                 let removed = self.runs.remove(&sd);
                 if let Some(ref r) = removed {
                     let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
-                    let final_tokens = if r.ctx_tokens > 0 {
-                        r.ctx_tokens
+                    let (final_tokens, final_measured) = if r.ctx_tokens > 0 && r.ctx_measured {
+                        (r.ctx_tokens, true)
+                    } else if bd.total() > 0 {
+                        (bd.total(), false)
                     } else {
-                        bd.total()
+                        (r.ctx_tokens, false)
                     };
-                    let final_measured = r.ctx_tokens > 0 && r.ctx_measured;
                     if final_tokens > 0 {
                         self.persist_session_context(&sd, final_tokens, final_measured, &r.last_timings);
                     }
                     if is_active {
-                        if final_tokens > 0 {
-                            self.rp.ctx_tokens = final_tokens;
-                            self.rp.ctx_measured = final_measured;
-                        }
-                        if bd.total() > 0 {
+                        self.rp.ctx_tokens = final_tokens;
+                        self.rp.ctx_measured = final_measured;
+                        if bd.total() > 0 || final_tokens == 0 {
                             self.rp.ctx_breakdown = bd;
                         }
                         if r.last_timings.has_data() {
@@ -601,6 +660,10 @@ impl FolkApp {
                     self.unread_sessions.insert(sd.clone());
                 }
             }
+            if self.runs.is_empty() {
+                self.server.slots_busy = None;
+            }
+            self.server.next_auto_probe = Instant::now();
             self.sessions = load_sessions(self.cfg.session_dir.as_deref());
             self.git.session_artifacts_cache = None;
             self.git.next_refresh = Instant::now();

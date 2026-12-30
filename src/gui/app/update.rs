@@ -41,6 +41,25 @@ impl FolkApp {
             self.apply_oracle_probe(res);
             changed = true;
         }
+        while let Ok(st) = self.searxng.probe_rx.try_recv() {
+            self.searxng.probe_pending = false;
+            if st.url != agent::normalized_searxng_url(&self.cfg.search_url) {
+                self.start_searxng_probe();
+                continue;
+            }
+            self.searxng.probed_once = true;
+            self.searxng.status = Some(st);
+            changed = true;
+        }
+        while let Ok(res) = self.searxng.action_rx.try_recv() {
+            self.searxng.action_pending = None;
+            match res {
+                Ok(msg) => self.toast(&msg, false),
+                Err(e) => self.toast(&format!("SearXNG: {e}"), true),
+            }
+            self.start_searxng_probe();
+            changed = true;
+        }
         while let Ok((id, ok, out)) = self.rp.list_rx.try_recv() {
             self.rp.list_pending.remove(&id);
             self.rp.list_cache.insert(id, (Instant::now(), ok, out));
@@ -63,6 +82,15 @@ impl FolkApp {
             self.git.worktree_pending = false;
             self.git.session_artifacts_cache = Some((sd, Instant::now(), wts, rcs));
             changed = true;
+        }
+        while let Ok((root, files)) = self.rp.file_index_rx.try_recv() {
+            self.rp.file_index_pending = false;
+            if root == self.cfg.workdir {
+                self.rp.file_index = files;
+                self.rp.file_index_root = Some(root);
+                self.rp.file_index_at = Some(Instant::now());
+                changed = true;
+            }
         }
         while let Ok(paths) = self.composer.attach_rx.try_recv() {
             for p in paths {
@@ -95,7 +123,8 @@ impl FolkApp {
         if self.rp.native_widgets.drain(&self.rp.custom) {
             changed = true;
         }
-        if self.rp.open && self.rp.tab == RpTab::Overview {
+        let has_floating_widgets = !self.rp.floating_widgets.is_empty() && !self.settings.open;
+        if (self.rp.open && self.rp.tab == RpTab::Overview) || has_floating_widgets {
             let wd = self.cfg.workdir.clone();
             let wake = self.wake.clone();
             if self.rp.native_widgets.poll_due(&wake, &wd, &self.rp.custom) {
@@ -165,6 +194,9 @@ impl FolkApp {
     }
 
     pub(crate) fn composer_popup_active(&self) -> bool {
+        if self.has_pending_question() {
+            return false;
+        }
         let dismissed =
             self.composer.popup_dismissed_for.as_deref() == Some(self.composer.input.as_str());
         let slash_open = self.composer.input.starts_with('/')
@@ -272,7 +304,7 @@ impl FolkApp {
             None => "New thread".to_string(),
         };
         let run_prefix = if self.active_is_running() { "● " } else { "" };
-        let desired = if proj_name.eq_ignore_ascii_case("folk") {
+        let desired = if self.no_project_active || proj_name.eq_ignore_ascii_case("folk") {
             format!("{run_prefix}{thr_name} — folk")
         } else {
             format!("{run_prefix}{thr_name} · {proj_name} — folk")
@@ -291,6 +323,16 @@ impl FolkApp {
             None => 1.0,
         };
         self.theme_ui.ui_scale = (next * 20.0).round() / 20.0;
+        set_ui_scale(self.theme_ui.ui_scale);
         self.save_settings_live();
+    }
+
+    pub(crate) fn set_ui_scale_exact(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.85, 1.5);
+        if (clamped - self.theme_ui.ui_scale).abs() > 0.001 {
+            self.theme_ui.ui_scale = clamped;
+            set_ui_scale(self.theme_ui.ui_scale);
+            self.save_settings_live();
+        }
     }
 }

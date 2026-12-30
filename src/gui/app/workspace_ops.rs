@@ -5,13 +5,18 @@ use crate::gui::theme::{collapse_ws, truncate};
 use folk::agent;
 use folk::snapshots;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 impl FolkApp {
     pub(crate) fn request_git_refresh(&mut self, force: bool) {
+        if self.no_project_active || crate::gui::persistence::is_scratch_workdir(&self.cfg.workdir) {
+            self.git.status = None;
+            return;
+        }
         if self.git.pending {
             return;
         }
@@ -29,10 +34,10 @@ impl FolkApp {
         });
     }
 
-
     pub(crate) fn open_commit_modal(&mut self) {
         self.commit.selected = self
-            .git.status
+            .git
+            .status
             .as_ref()
             .filter(|g| g.workdir == self.cfg.workdir)
             .map(|g| g.changed.iter().map(|cf| cf.rel.clone()).collect())
@@ -51,14 +56,17 @@ impl FolkApp {
         }
         let base_url = self.cfg.base_url.clone();
         let model = self.cfg.model.clone();
-        let api_key = (!self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.trim().to_string());
+        let api_key =
+            (!self.cfg.api_key.trim().is_empty()).then(|| self.cfg.api_key.trim().to_string());
         let tx = self.commit.draft_tx.clone();
         let wake = self.wake.clone();
         self.commit.draft_pending = true;
         thread::spawn(move || {
             let res = (|| -> Result<String, String> {
                 let mut cmd = std::process::Command::new("git");
-                cmd.arg("-C").arg(&wd).args(["diff", "HEAD", "--"]);
+                cmd.arg("-C")
+                    .arg(&wd)
+                    .args(["--literal-pathspecs", "diff", "HEAD", "--"]);
                 for f in &files {
                     cmd.arg(f);
                 }
@@ -144,7 +152,9 @@ impl FolkApp {
             return;
         }
         let mut add = std::process::Command::new("git");
-        add.arg("-C").arg(&self.cfg.workdir).args(["add", "-A", "--"]);
+        add.arg("-C")
+            .arg(&self.cfg.workdir)
+            .args(["--literal-pathspecs", "add", "-A", "--"]);
         for f in &files {
             add.arg(f);
         }
@@ -160,7 +170,10 @@ impl FolkApp {
             return;
         }
         let mut commit = std::process::Command::new("git");
-        commit.arg("-C").arg(&self.cfg.workdir);
+        commit
+            .arg("-C")
+            .arg(&self.cfg.workdir)
+            .arg("--literal-pathspecs");
         if self.commit.unsigned {
             commit.args(["-c", "commit.gpgsign=false", "commit", "--no-gpg-sign"]);
         } else {
@@ -205,67 +218,35 @@ impl FolkApp {
     }
 
     pub(crate) fn revert_changed_file(&mut self, rel: &str, status: &str) {
-        let rel_trim = rel.trim();
-        let p = Path::new(rel_trim);
-        if rel_trim.is_empty() || p.is_absolute() || rel_trim.contains("..") {
-            self.toast("Refusing to revert invalid path", true);
-            return;
-        }
+        let (root, relative, rel) = match validate_revert_path(&self.cfg.workdir, rel) {
+            Ok(path) => path,
+            Err(error) => {
+                self.toast(&format!("Failed to revert file: {error}"), true);
+                return;
+            }
+        };
         let mut snap_note = "";
         if let Some(sd) = self.cfg.session_dir.clone() {
-            if snapshots::checkpoint(&self.cfg.workdir, &sd, &format!("before revert {rel_trim}")).is_ok() {
+            if snapshots::checkpoint(&self.cfg.workdir, &sd, &format!("before revert {rel}"))
+                .is_ok()
+            {
                 snap_note = " (checkpoint saved)";
             }
         }
-        let ok = if status == "?" {
-            let root = fs::canonicalize(&self.cfg.workdir).unwrap_or_else(|_| self.cfg.workdir.clone());
-            let target = root.join(p);
-            match fs::canonicalize(&target) {
-                Ok(c) if c.starts_with(&root) && c.is_file() => fs::remove_file(c).is_ok(),
-                Ok(c) if c.starts_with(&root) && c.is_dir() => fs::remove_dir_all(c).is_ok(),
-                _ => false,
-            }
-        } else {
-            let _ = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.cfg.workdir)
-                .args(["reset", "HEAD", "--", rel_trim])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            let checkout = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.cfg.workdir)
-                .args(["checkout", "HEAD", "--", rel_trim])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if checkout {
-                true
-            } else if status == "A" {
-                let target = self.cfg.workdir.join(p);
-                !target.exists() || fs::remove_file(target).is_ok()
-            } else {
-                false
-            }
-        };
-        if ok {
-            if self.open_file.as_ref().map(|fv| fv.rel == rel_trim).unwrap_or(false) {
-                self.open_file = None;
-            }
-            self.request_git_refresh(true);
-            self.toast(&format!("Reverted {rel_trim}{snap_note}"), false);
-        } else {
-            self.toast(&format!("Failed to revert {rel_trim}"), true);
+        if !revert_git_path(&root, &relative, status) {
+            self.toast(&format!("Failed to revert {rel}"), true);
+            return;
         }
+        if self.open_file.as_ref().is_some_and(|fv| fv.rel == rel) {
+            self.open_file = None;
+        }
+        self.request_git_refresh(true);
+        self.toast(&format!("Reverted {rel}{snap_note}"), false);
     }
 
     pub(crate) fn migrate_pending_attachments(&mut self, sd: &Path) {
-        let pending_root = std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()));
+        let pending_root =
+            std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()));
         if self.composer.pending_attachments.is_empty() {
             return;
         }
@@ -354,11 +335,9 @@ impl FolkApp {
     }
 
     pub(crate) fn attach_path(&mut self, path: &Path) {
-        let target_dir = self
-            .cfg
-            .session_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("folk-pending-{}", std::process::id())));
+        let target_dir = self.cfg.session_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()))
+        });
         let path_owned = path.to_path_buf();
         let tx = self.composer.attach_ready_tx.clone();
         let wake = self.wake.clone();
@@ -434,13 +413,9 @@ impl FolkApp {
         if bytes.is_empty() {
             return;
         }
-        let target_dir = self
-            .cfg
-            .session_dir
-            .clone()
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()))
-            });
+        let target_dir = self.cfg.session_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()))
+        });
         self.composer.clipboard_paste_seq += 1;
         let next_idx = self.composer.clipboard_paste_seq;
         let tx = self.composer.attach_ready_tx.clone();
@@ -454,11 +429,9 @@ impl FolkApp {
     }
 
     pub(crate) fn paste_clipboard_image(&mut self) {
-        let target_dir = self
-            .cfg
-            .session_dir
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("folk-pending-{}", std::process::id())));
+        let target_dir = self.cfg.session_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()))
+        });
         self.composer.clipboard_paste_seq += 1;
         let next_idx = self.composer.clipboard_paste_seq;
         let tx = self.composer.attach_ready_tx.clone();
@@ -481,16 +454,18 @@ impl FolkApp {
             };
             let timeout = Duration::from_secs(3);
             let mut read_img: Option<(&'static str, Vec<u8>)> = None;
-            if let Some(t_bytes) = Self::run_clip_cmd_timeout("wl-paste", &["--list-types"], timeout) {
+            if let Some(t_bytes) =
+                Self::run_clip_cmd_timeout("wl-paste", &["--list-types"], timeout)
+            {
                 let mime_list = String::from_utf8_lossy(&t_bytes);
-                if let Some((mime, ext)) = MIMES
-                    .iter()
-                    .copied()
-                    .find(|(m, _)| has_mime(&mime_list, m))
+                if let Some((mime, ext)) =
+                    MIMES.iter().copied().find(|(m, _)| has_mime(&mime_list, m))
                 {
-                    if let Some(data) =
-                        Self::run_clip_cmd_timeout("wl-paste", &["--no-newline", "--type", mime], timeout)
-                    {
+                    if let Some(data) = Self::run_clip_cmd_timeout(
+                        "wl-paste",
+                        &["--no-newline", "--type", mime],
+                        timeout,
+                    ) {
                         read_img = Some((ext, data));
                     }
                 }
@@ -502,10 +477,8 @@ impl FolkApp {
                     timeout,
                 ) {
                     let mime_list = String::from_utf8_lossy(&t_bytes);
-                    if let Some((mime, ext)) = MIMES
-                        .iter()
-                        .copied()
-                        .find(|(m, _)| has_mime(&mime_list, m))
+                    if let Some((mime, ext)) =
+                        MIMES.iter().copied().find(|(m, _)| has_mime(&mime_list, m))
                     {
                         if let Some(data) = Self::run_clip_cmd_timeout(
                             "xclip",
@@ -549,5 +522,382 @@ impl FolkApp {
             let _ = tx.send((sd_owned, wts, rcs));
             wake.notify();
         });
+    }
+}
+
+fn validate_revert_path(workdir: &Path, rel: &str) -> Result<(PathBuf, PathBuf, String), String> {
+    let path = Path::new(rel);
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Refusing to revert an invalid path".to_string());
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err("Refusing to revert an invalid path".to_string());
+    }
+
+    let root = fs::canonicalize(workdir).map_err(|err| err.to_string())?;
+    let target = root.join(&relative);
+    let mut ancestor = target.parent();
+    loop {
+        let Some(path) = ancestor else {
+            return Err("Refusing to revert a path outside the project".to_string());
+        };
+        match fs::canonicalize(path) {
+            Ok(canonical) if canonical.starts_with(&root) => break,
+            Ok(_) => return Err("Refusing to revert a path outside the project".to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = path.parent();
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    Ok((
+        root,
+        relative.clone(),
+        relative.to_string_lossy().into_owned(),
+    ))
+}
+
+fn revert_git_path(root: &Path, relative: &Path, status: &str) -> bool {
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(root)
+            .arg("--literal-pathspecs")
+            .stdin(Stdio::null());
+        cmd
+    };
+    let run_git = |args: &[&str]| {
+        git()
+            .args(args)
+            .arg("--")
+            .arg(relative)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+
+    match status {
+        "?" => {
+            let output = git()
+                .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+                .arg(relative)
+                .output();
+            let relative_bytes = relative.to_string_lossy();
+            let still_untracked = output.is_ok_and(|output| {
+                output.status.success()
+                    && output
+                        .stdout
+                        .split(|byte| *byte == 0)
+                        .any(|record| record == relative_bytes.as_bytes())
+            });
+            let target = root.join(relative);
+            still_untracked
+                && fs::symlink_metadata(&target).is_ok_and(|metadata| {
+                    metadata.file_type().is_file() || metadata.file_type().is_symlink()
+                })
+                && fs::remove_file(target).is_ok()
+        }
+        "A" if git()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.code() == Some(1)) =>
+        {
+            run_git(&["rm", "--force"])
+        }
+        _ => run_git(&["restore", "--source=HEAD", "--staged", "--worktree"]),
+    }
+}
+
+#[cfg(test)]
+mod revert_tests {
+    use super::{revert_git_path, validate_revert_path};
+    use crate::gui::app::FolkApp;
+    use crate::gui::persistence::TEST_SETTINGS_LOCK;
+    use folk::agent::Config;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_REPO: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestRepo(PathBuf);
+
+    impl TestRepo {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "folk-revert-test-{}-{}",
+                std::process::id(),
+                NEXT_REPO.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            let repo = Self(path);
+            let init = repo.git(&[
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "init",
+                "-q",
+            ]);
+            assert!(
+                init.status.success(),
+                "{}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+            let name = repo.git(&["config", "user.name", "Folk revert test"]);
+            assert!(name.status.success());
+            let email = repo.git(&["config", "user.email", "folk-revert@example.invalid"]);
+            assert!(email.status.success());
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> Output {
+            Command::new("git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        }
+
+        fn commit(&self) {
+            let add = self.git(&["add", "--all"]);
+            assert!(
+                add.status.success(),
+                "{}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+            let commit = self.git(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ]);
+            assert!(
+                commit.status.success(),
+                "{}",
+                String::from_utf8_lossy(&commit.stderr)
+            );
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn target(repo: &TestRepo, rel: &str) -> (PathBuf, PathBuf) {
+        let (root, path, _) = validate_revert_path(&repo.0, rel).unwrap();
+        (root, path)
+    }
+
+    #[test]
+    fn revert_uses_literal_paths_and_keeps_valid_filename_whitespace() {
+        let repo = TestRepo::new();
+        for (name, body) in [
+            ("*.txt", "wildcard original"),
+            ("alpha.txt", "adjacent original"),
+            (" padded ", "space original"),
+            ("version..bak", "dots original"),
+        ] {
+            fs::write(repo.0.join(name), body).unwrap();
+        }
+        repo.commit();
+
+        fs::write(repo.0.join("*.txt"), "wildcard changed").unwrap();
+        fs::write(repo.0.join("alpha.txt"), "adjacent changed").unwrap();
+        fs::write(repo.0.join(" padded "), "space changed").unwrap();
+        fs::write(repo.0.join("version..bak"), "dots changed").unwrap();
+
+        let (root, path) = target(&repo, "*.txt");
+        assert!(revert_git_path(&root, &path, "M"));
+        let (root, path) = target(&repo, " padded ");
+        assert!(revert_git_path(&root, &path, "M"));
+        let (root, path) = target(&repo, "version..bak");
+        assert!(revert_git_path(&root, &path, "M"));
+
+        assert_eq!(
+            fs::read_to_string(repo.0.join("*.txt")).unwrap(),
+            "wildcard original"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join("alpha.txt")).unwrap(),
+            "adjacent changed"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join(" padded ")).unwrap(),
+            "space original"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join("version..bak")).unwrap(),
+            "dots original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverting_untracked_symlink_removes_link_and_preserves_target() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TestRepo::new();
+        repo.commit();
+        let external_dir = repo.0.with_extension("outside");
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_file = external_dir.join("important.txt");
+        fs::write(&external_file, "keep this").unwrap();
+        symlink(&external_file, repo.0.join("linked-file")).unwrap();
+
+        let (root, path) = target(&repo, "linked-file");
+        assert!(revert_git_path(&root, &path, "?"));
+
+        assert!(!repo.0.join("linked-file").exists());
+        assert_eq!(fs::read_to_string(external_file).unwrap(), "keep this");
+        fs::remove_dir_all(external_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_paths_through_external_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TestRepo::new();
+        repo.commit();
+        let external_dir = repo.0.with_extension("outside");
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_file = external_dir.join("important.txt");
+        fs::write(&external_file, "keep this").unwrap();
+        symlink(&external_dir, repo.0.join("outside-link")).unwrap();
+
+        assert!(validate_revert_path(&repo.0, "outside-link/important.txt").is_err());
+        assert_eq!(fs::read_to_string(external_file).unwrap(), "keep this");
+        fs::remove_dir_all(external_dir).unwrap();
+    }
+
+    #[test]
+    fn reverts_staged_addition_in_repository_without_head() {
+        let repo = TestRepo::new();
+        let added = repo.0.join("first-file.txt");
+        fs::write(&added, "new file").unwrap();
+        let stage = repo.git(&["add", "--", "first-file.txt"]);
+        assert!(
+            stage.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stage.stderr)
+        );
+
+        let (root, path) = target(&repo, "first-file.txt");
+        assert!(revert_git_path(&root, &path, "A"));
+
+        assert!(!added.exists());
+        let status = repo.git(&["status", "--porcelain"]);
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+    }
+
+    #[test]
+    fn reverting_a_stale_added_row_restores_the_committed_file() {
+        let repo = TestRepo::new();
+        let file = repo.0.join("added.txt");
+        fs::write(&file, "now committed").unwrap();
+        repo.commit();
+        fs::write(&file, "unstaged after commit").unwrap();
+
+        let (root, path) = target(&repo, "added.txt");
+        assert!(revert_git_path(&root, &path, "A"));
+        assert_eq!(fs::read_to_string(file).unwrap(), "now committed");
+    }
+
+    #[test]
+    fn commit_only_stages_the_selected_wildcard_filename() {
+        let _g = TEST_SETTINGS_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let repo = TestRepo::new();
+        fs::write(repo.0.join("*.txt"), "wildcard original").unwrap();
+        fs::write(repo.0.join("alpha.txt"), "adjacent original").unwrap();
+        repo.commit();
+        fs::write(repo.0.join("*.txt"), "wildcard changed").unwrap();
+        fs::write(repo.0.join("alpha.txt"), "adjacent changed").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.workdir = repo.0.clone();
+        let mut app = FolkApp::new(cfg);
+        app.commit.message = "Update literal wildcard file".to_string();
+        app.commit.selected.insert("*.txt".to_string());
+        app.execute_git_commit();
+
+        let show = Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["--literal-pathspecs", "show", "HEAD:*.txt"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            show.status.success(),
+            "{}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "wildcard changed");
+        assert_eq!(
+            fs::read_to_string(repo.0.join("alpha.txt")).unwrap(),
+            "adjacent changed"
+        );
+        let status = repo.git(&["status", "--porcelain"]);
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim_end(),
+            " M alpha.txt"
+        );
+    }
+
+    #[test]
+    fn untracked_directories_and_paths_staged_after_preview_are_preserved() {
+        let repo = TestRepo::new();
+        repo.commit();
+        let staged = repo.0.join("staged-after-preview.txt");
+        fs::write(&staged, "keep staged file").unwrap();
+        let stage = repo.git(&["add", "--", "staged-after-preview.txt"]);
+        assert!(stage.status.success());
+
+        let (root, path) = target(&repo, "staged-after-preview.txt");
+        assert!(!revert_git_path(&root, &path, "?"));
+        assert_eq!(fs::read_to_string(staged).unwrap(), "keep staged file");
+
+        fs::create_dir_all(repo.0.join("untracked/subdir")).unwrap();
+        fs::write(repo.0.join("untracked/subdir/file"), "keep directory").unwrap();
+        let (root, path) = target(&repo, "untracked");
+        assert!(!revert_git_path(&root, &path, "?"));
+        assert_eq!(
+            fs::read_to_string(repo.0.join("untracked/subdir/file")).unwrap(),
+            "keep directory"
+        );
+    }
+
+    #[test]
+    fn invalid_relative_paths_are_rejected() {
+        let repo = TestRepo::new();
+        for path in ["", "../outside", "nested/../../outside", "/etc/passwd", "."] {
+            assert!(
+                validate_revert_path(&repo.0, path).is_err(),
+                "accepted unsafe path {path:?}"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 // Pure-Rust theme-aware native SVG renderer painted directly on the GPU via GPUI `canvas()` + `PathBuilder`.
 // Supports viewBox, <g>, <path> (M/L/H/V/C/Q/Z), <rect>, <circle>, <ellipse>, <line>, <polyline>,
 // <polygon>, translate/scale transforms, and Folk CSS variables (var(--accent), var(--ink), ...).
-use crate::gui::theme::{rgba_hex, with_alpha, Theme};
+use crate::gui::theme::{rgba_hex, spx, with_alpha, Theme};
 use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, Bounds, Hsla, LineCap, LineJoin, PathBuilder,
     PathStyle, Pixels, StrokeOptions,
@@ -658,7 +658,7 @@ pub(super) fn render_svg_element(
     let parsed = parse_svg_root(&markup);
     div()
         .w_full()
-        .h(px(height.clamp(24.0, 260.0)))
+        .h(spx(height.clamp(24.0, 260.0)))
         .child(
             canvas(
                 move |_, _, _| {},

@@ -53,53 +53,27 @@ pub(crate) fn resolve_gui_config(
         },
         loop_cfg: agent::LoopConfig {
             mode: agent::LoopMode::parse_opt(&settings.loop_mode).unwrap_or(agent::LoopMode::Auto),
-            max_passes: settings.loop_max_passes.clamp(2, 5),
+            max_passes: settings.loop_max_passes.clamp(2, 4),
             verify_cmd: settings.loop_verify_cmd.clone(),
         },
-        search_provider: settings.search_provider.clone(),
-        search_url: settings.search_url.clone(),
+        search_provider: if matches!(settings.search_provider.as_str(), "" | "auto") {
+            "searxng".to_string()
+        } else {
+            settings.search_provider.clone()
+        },
+        search_url: agent::normalized_searxng_url(&settings.search_url),
         search_api_key: settings.search_api_key.clone(),
         ..Config::default()
     };
     // Layer 3: FOLK_* env overrides
-    if let Some(v) = env_fm("SEARCH_PROVIDER") {
-        let p = v.trim().to_ascii_lowercase();
-        if matches!(p.as_str(), "" | "auto" | "searxng" | "brave" | "tavily" | "exa") {
-            cfg.search_provider = p;
-        }
-    }
-    if let Some(v) = env_fm("SEARCH_URL") {
-        if !v.trim().is_empty() {
-            cfg.search_url = v.trim().to_string();
-        }
-    }
-    if let Some(v) = env_fm("SEARCH_API_KEY") {
-        cfg.search_api_key = v.trim().to_string();
-    } else if cfg.search_api_key.is_empty() {
-        if let Some(v) = env_fm("BRAVE_API_KEY") {
-            if !v.trim().is_empty() {
-                cfg.search_provider = "brave".to_string();
-                cfg.search_api_key = v.trim().to_string();
-            }
-        } else if let Some(v) = env_fm("TAVILY_API_KEY") {
-            if !v.trim().is_empty() {
-                cfg.search_provider = "tavily".to_string();
-                cfg.search_api_key = v.trim().to_string();
-            }
-        } else if let Some(v) = env_fm("EXA_API_KEY") {
-            if !v.trim().is_empty() {
-                cfg.search_provider = "exa".to_string();
-                cfg.search_api_key = v.trim().to_string();
-            }
-        }
-    }
+    cfg.apply_search_env(env_fm);
     if let Some(v) = env_fm("LOOP_MODE") {
         if let Some(m) = agent::LoopMode::parse_opt(&v) {
             cfg.loop_cfg.mode = m;
         }
     }
     if let Some(v) = env_fm("LOOP_PASSES").and_then(|s| s.parse::<usize>().ok()) {
-        cfg.loop_cfg.max_passes = v.clamp(2, 5);
+        cfg.loop_cfg.max_passes = v.clamp(2, 4);
     }
     if let Some(v) = env_fm("LOOP_VERIFY_CMD") {
         cfg.loop_cfg.verify_cmd = v.trim().to_string();
@@ -231,8 +205,12 @@ pub(crate) fn resolve_gui_config(
 impl FolkApp {
     pub(crate) fn new(mut cfg: Config) -> Self {
         let launch_workdir = fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+        let mut no_project_active = false;
         if let Some(d) = &cfg.session_dir {
-            if let Some(cwd) = session_cwd(d) {
+            if session_is_no_project(d) {
+                no_project_active = true;
+                cfg.workdir = ensure_scratch_workdir();
+            } else if let Some(cwd) = session_cwd(d) {
                 if let Ok(c) = fs::canonicalize(&cwd) {
                     if c.is_dir() {
                         cfg.workdir = c;
@@ -250,6 +228,9 @@ impl FolkApp {
         let (basalt_action_tx, basalt_action_rx) = std::sync::mpsc::channel();
         let (commit_draft_tx, commit_draft_rx) = std::sync::mpsc::channel();
         let (worktree_tx, worktree_rx) = std::sync::mpsc::channel();
+        let (file_index_tx, file_index_rx) = std::sync::mpsc::channel();
+        let (searxng_probe_tx, searxng_probe_rx) = std::sync::mpsc::channel();
+        let (searxng_action_tx, searxng_action_rx) = std::sync::mpsc::channel();
         let basalt_bin_present = agent::find_basalt_bin().is_some();
         let sessions = load_sessions(cfg.session_dir.as_deref());
         let server_model = cfg.model.clone();
@@ -284,16 +265,20 @@ impl FolkApp {
             }
             seeded
         };
-        ensure_project(&mut projects, &wd_key);
+        projects.retain(|p| !p.trim().is_empty() && !is_scratch_workdir(Path::new(p)));
+        if !no_project_active {
+            ensure_project(&mut projects, &wd_key);
+        }
         let mut default_project = launch_workdir.display().to_string();
-        if !Path::new(&default_project).is_dir() {
-            default_project = wd_key.clone();
+        if !Path::new(&default_project).is_dir() || is_scratch_workdir(Path::new(&default_project)) {
+            default_project = projects.first().cloned().unwrap_or_else(|| wd_key.clone());
         }
         ensure_project(&mut projects, &default_project);
         let demo_env = |suffix: &str| -> Option<String> {
             env::var(format!("FOLK_UI_DEMO_{suffix}")).ok()
         };
         let ui_scale = gui_settings.ui_scale.clamp(0.85, 1.5);
+        set_ui_scale(ui_scale);
         let chat_max_w = gui_settings.chat_max_w.clamp(680.0, 1200.0);
         let density_compact = gui_settings.density_compact;
         let themes = all_themes();
@@ -354,7 +339,9 @@ impl FolkApp {
         };
         let mut next_draft_id = 1u64;
         for (p, t) in load_saved_drafts() {
-            ensure_project(&mut projects, &p);
+            if !p.is_empty() {
+                ensure_project(&mut projects, &p);
+            }
             pending_drafts.push(ProjectDraft {
                 id: next_draft_id,
                 project: p,
@@ -407,6 +394,7 @@ impl FolkApp {
             expanded_tools: HashSet::new(),
             auto_expanded_tools: HashSet::new(),
             last_timings: initial_ctx.timings,
+            no_project_active,
             default_project: default_project.clone(),
             projects,
             project_settings: gui_settings.project_settings,
@@ -440,6 +428,8 @@ impl FolkApp {
                 stash_popup_open: false,
                 loop_menu_open: false,
                 model_menu_open: false,
+                ask_collapsed: false,
+                ask_auto_submit_seq: 0,
                 last_prompt: None,
                 drafts: HashMap::new(),
                 drafts_dirty: false,
@@ -479,7 +469,8 @@ impl FolkApp {
                 open_widget_menu: None,
                 widgets_unseen: false,
                 tasks_collapsed: false,
-                plan_completed_at: HashMap::new(),
+                tasks_show_all_for: None,
+                plan_cache: None,
                 goal_collapsed: false,
                 goal_cache: None,
                 subagents_collapsed: false,
@@ -493,11 +484,22 @@ impl FolkApp {
                 file_index: Vec::new(),
                 file_index_root: None,
                 file_index_at: None,
+                file_index_tx,
+                file_index_rx,
+                file_index_pending: false,
                 custom: agent::load_custom_widgets(),
                 native_widgets: Default::default(),
                 widgets_mtime: mtime_of(&agent::widgets_path()),
                 last_widgets_poll: Instant::now(),
                 widgets_collapsed: HashSet::new(),
+                next_widget_z: gui_settings
+                    .floating_widgets
+                    .values()
+                    .map(|l| l.z)
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+                floating_widgets: gui_settings.floating_widgets,
                 list_tx,
                 list_rx,
                 list_pending: HashSet::new(),
@@ -516,6 +518,7 @@ impl FolkApp {
                 basalt_bin_present,
                 ctx_window,
                 slots: server_slots,
+                slots_busy: None,
                 last_ctx_window_base,
                 last_ctx_window_model,
                 model: server_model,
@@ -546,6 +549,8 @@ impl FolkApp {
             },
             caches: UiCaches {
                 session_cwd: HashMap::new(),
+                canonical_path: HashMap::new(),
+                attachments: HashMap::new(),
                 custom_commands: None,
                 project_file: HashMap::new(),
                 project_check: HashMap::new(),
@@ -573,6 +578,7 @@ impl FolkApp {
                 advanced_open: HashSet::new(),
                 search: String::new(),
                 oracle_revealed: false,
+                pi_presets_available: pi_models_file().exists(),
             },
             oracle: OracleUiState {
                 model_field: cfg.oracle.model.clone(),
@@ -586,7 +592,18 @@ impl FolkApp {
                 catalog: None,
                 probe_error: None,
                 picker_open: false,
+                picker_sel: 0,
                 filter: String::new(),
+            },
+            searxng: SearxngUiState {
+                probe_tx: searxng_probe_tx,
+                probe_rx: searxng_probe_rx,
+                probe_pending: false,
+                probed_once: false,
+                status: None,
+                action_tx: searxng_action_tx,
+                action_rx: searxng_action_rx,
+                action_pending: None,
             },
             widget_editor: WidgetEditorState {
                 open: demo_env("NEWWIDGET").is_some(),
@@ -633,12 +650,13 @@ impl FolkApp {
             picker: ProjectPickerState {
                 open: false,
                 query: String::new(),
-                sel: 0,
+                sel: None,
             },
             thread_find: ThreadFindState {
                 open: false,
                 query: String::new(),
                 idx: 0,
+                scroll_to: false,
             },
             dialogs: DialogsState {
                 rename_target: None,
@@ -660,9 +678,20 @@ impl FolkApp {
             },
             cfg,
         };
-        app.side.expanded_projects
-            .insert(app.cfg.workdir.display().to_string());
+        if app.cfg.session_dir.is_some() {
+            app.load_session_draft();
+        }
+        if no_project_active {
+            app.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+        } else {
+            app.side
+                .expanded_projects
+                .insert(app.cfg.workdir.display().to_string());
+        }
         app.side.expanded_projects.insert(app.default_project.clone());
+        if app.sessions.iter().any(|(d, _, _)| session_is_no_project(d)) {
+            app.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+        }
         if app.side.active_draft.is_some() {
             app.composer.want_focus = true;
         }
@@ -832,8 +861,9 @@ impl FolkApp {
             app.rp.ctx_measured = true;
             app.rp.ctx_breakdown = agent::ContextBreakdown {
                 system_tokens: 2_600,
-                chat_tokens: 16_400,
+                chat_tokens: 12_800,
                 tool_tokens: 25_800,
+                reasoning_tokens: 3_600,
                 prunable_count: 2,
                 prunable_tokens: 14_200,
             };

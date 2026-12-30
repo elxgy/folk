@@ -220,6 +220,7 @@ impl ThemeInfo {
 
 thread_local! {
     static ACTIVE_THEME: Cell<Theme> = Cell::new(theme_storm_slate_dark());
+    static ACTIVE_UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
 
 pub(crate) fn theme() -> Theme {
@@ -228,6 +229,31 @@ pub(crate) fn theme() -> Theme {
 
 pub(crate) fn set_active_theme(t: Theme) {
     ACTIVE_THEME.with(|slot| slot.set(t));
+}
+
+pub(crate) fn ui_scale() -> f32 {
+    ACTIVE_UI_SCALE.with(|s| s.get())
+}
+
+pub(crate) fn set_ui_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.85, 1.5)
+    } else {
+        1.0
+    };
+    ACTIVE_UI_SCALE.with(|slot| slot.set(clamped));
+}
+
+/// Scale a design-pixel scalar by the active UI scale (`0.85..=1.5`).
+#[inline]
+pub(crate) fn sc(v: f32) -> f32 {
+    v * ui_scale()
+}
+
+/// Scale a design-pixel length into GPUI `Pixels` honoring the active UI scale.
+#[inline]
+pub(crate) fn spx(v: f32) -> gpui::Pixels {
+    gpui::px(v * ui_scale())
 }
 
 // Crisp desktop type ramp matching T3 Code density.

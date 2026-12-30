@@ -14,8 +14,24 @@ impl FolkApp {
             .to_string()
     }
 
+    pub(crate) fn cached_project_key(&mut self, path: &Path) -> String {
+        if let Some((at, val)) = self.caches.canonical_path.get(path) {
+            if at.elapsed() < Duration::from_secs(5) {
+                return val.clone();
+            }
+        }
+        let val = Self::canonical_project_key(path);
+        if self.caches.canonical_path.len() >= 128 {
+            self.caches.canonical_path.clear();
+        }
+        self.caches
+            .canonical_path
+            .insert(path.to_path_buf(), (Instant::now(), val.clone()));
+        val
+    }
+
     pub(crate) fn cached_project_file(&mut self, path: &Path) -> Option<agent::ProjectConfig> {
-        let key = Self::canonical_project_key(path);
+        let key = self.cached_project_key(path);
         let ttl = Duration::from_millis(2000);
         if let Some((t, v)) = self.caches.project_file.get(&key) {
             if t.elapsed() < ttl {
@@ -28,7 +44,7 @@ impl FolkApp {
     }
 
     pub(crate) fn cached_auto_check_label(&mut self, path: &Path) -> Option<String> {
-        let key = Self::canonical_project_key(path);
+        let key = self.cached_project_key(path);
         let ttl = Duration::from_millis(2000);
         if let Some((t, v)) = self.caches.project_check.get(&key) {
             if t.elapsed() < ttl {
@@ -43,10 +59,11 @@ impl FolkApp {
     pub(crate) fn invalidate_project_caches(&mut self) {
         self.caches.project_file.clear();
         self.caches.project_check.clear();
+        self.caches.canonical_path.clear();
     }
 
     pub(crate) fn effective_loop_mode_for(&mut self, workdir: &Path) -> (agent::LoopMode, &'static str) {
-        let key = Self::canonical_project_key(workdir);
+        let key = self.cached_project_key(workdir);
         if let Some(m) = self.project_settings.get(&key).and_then(|p| p.loop_mode) {
             return (m, "override");
         }
@@ -57,7 +74,7 @@ impl FolkApp {
     }
 
     pub(crate) fn effective_reasoning_effort_for(&mut self, workdir: &Path) -> (String, &'static str) {
-        let key = Self::canonical_project_key(workdir);
+        let key = self.cached_project_key(workdir);
         if let Some(e) = self
             .project_settings
             .get(&key)
@@ -75,7 +92,7 @@ impl FolkApp {
     }
 
     pub(crate) fn effective_verify_for(&mut self, workdir: &Path) -> (Option<String>, &'static str) {
-        let key = Self::canonical_project_key(workdir);
+        let key = self.cached_project_key(workdir);
         let local = self
             .project_settings
             .get(&key)
@@ -190,11 +207,16 @@ impl FolkApp {
         self.settings.workdir_field = self.default_project.clone();
         self.settings.search.clear();
         self.settings.oracle_revealed = false;
+        self.settings.pi_presets_available = pi_models_file().exists();
         self.oracle.picker_open = false;
+        self.oracle.picker_sel = 0;
         self.oracle.filter.clear();
         self.settings.open = true;
         if self.cfg.oracle.mode != "off" && !self.oracle.probed_once && !self.oracle.probe_pending {
             self.start_oracle_probe(false);
+        }
+        if !self.demo.mode && !self.searxng.probe_pending {
+            self.start_searxng_probe();
         }
     }
 
@@ -422,6 +444,7 @@ impl FolkApp {
                         d.project = path.to_string();
                     }
                     self.mark_drafts_dirty();
+                    self.no_project_active = false;
                     self.cfg.workdir = PathBuf::from(path);
                     self.default_project = path.to_string();
                     self.cfg.session_dir = None;
@@ -452,6 +475,7 @@ impl FolkApp {
                             }
                             self.mark_drafts_dirty();
                         }
+                        self.no_project_active = false;
                         self.cfg.workdir = PathBuf::from(path);
                         self.default_project = path.to_string();
                         self.clear_project_caches();

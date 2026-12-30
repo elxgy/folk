@@ -88,6 +88,52 @@ impl FileView {
             _ => None,
         }
     }
+
+    pub(crate) fn select_line(&mut self, line: usize, deleted: bool, extend: bool) {
+        if !extend || self.sel_start.is_none() || self.sel_is_deleted != deleted {
+            self.sel_start = Some(line);
+            self.sel_is_deleted = deleted;
+        }
+        self.sel_end = Some(line);
+    }
+
+    pub(crate) fn line_is_selected(&self, line: &DisplayLine) -> bool {
+        let Some((first, last)) = self.sel_range() else {
+            return false;
+        };
+        let Some(number) = line.logical_line else {
+            return false;
+        };
+        (first..=last).contains(&number)
+            && (!self.is_diff || (line.diff_kind == -1) == self.sel_is_deleted)
+    }
+
+    /// Return the text covered by the active selected line range (for Ctrl+C copy).
+    pub(crate) fn selected_lines_text(&self) -> Option<String> {
+        let (a, b) = self.sel_range()?;
+        if self.is_diff {
+            let (_, _, _, rows, _, _) = self.wrapped_cache.as_ref()?;
+            let mut result = String::new();
+            let mut last_line = None;
+            for row in rows.iter().filter(|row| self.line_is_selected(row)) {
+                if last_line.is_some() && last_line != row.logical_line {
+                    result.push('\n');
+                }
+                for (text, _) in &row.segs {
+                    result.push_str(text);
+                }
+                last_line = row.logical_line;
+            }
+            return last_line.map(|_| result);
+        }
+        let picked: Vec<&str> = self
+            .text
+            .lines()
+            .skip(a.saturating_sub(1))
+            .take(b.saturating_sub(a).saturating_add(1))
+            .collect();
+        (!picked.is_empty()).then(|| picked.join("\n"))
+    }
 }
 
 pub(crate) fn count_diff_lines(diff: &str) -> (usize, usize) {
@@ -148,6 +194,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<(String, bool), St
 fn fetch_git_diff_text(workdir: &Path, rel: &str) -> Option<String> {
     let run = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("git")
+            .arg("--literal-pathspecs")
             .arg("-C")
             .arg(workdir)
             .args(args)
@@ -160,6 +207,9 @@ fn fetch_git_diff_text(workdir: &Path, rel: &str) -> Option<String> {
         let s = String::from_utf8_lossy(&out.stdout).to_string();
         (!s.trim().is_empty()).then_some(s)
     };
+    if let Some(d) = run(&["diff", "HEAD", "--", rel]) {
+        return Some(d);
+    }
     if let Some(d) = run(&["diff", "--", rel]) {
         return Some(d);
     }
@@ -168,6 +218,7 @@ fn fetch_git_diff_text(workdir: &Path, rel: &str) -> Option<String> {
     }
     // Check if untracked file and synthesize a bounded addition diff.
     let untracked = std::process::Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("-C")
         .arg(workdir)
         .args(["ls-files", "--others", "--exclude-standard", "--", rel])
@@ -550,4 +601,83 @@ pub(crate) fn search_match_rows(lines: &[DisplayLine], query: &str) -> Vec<usize
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn diff_includes_staged_and_unstaged_edits_to_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("folk-mixed-diff-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let path = dir.join("example.txt");
+        fs::write(&path, "original\n").unwrap();
+        git(&["add", "example.txt"]);
+        assert!(fetch_git_diff_text(&dir, "example.txt")
+            .unwrap()
+            .contains("+original"));
+        git(&[
+            "-c",
+            "user.name=Folk Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "Initial",
+        ]);
+        fs::write(&path, "original\nstaged\n").unwrap();
+        git(&["add", "example.txt"]);
+        fs::write(&path, "original\nstaged\nunstaged\n").unwrap();
+        let patch = fetch_git_diff_text(&dir, "example.txt").unwrap();
+        assert!(patch.contains("\n+staged\n+unstaged\n"), "{patch}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn diff_selection_copies_only_the_selected_side() {
+        let patch = "@@ -1,2 +1,2 @@\n-previous text with a wrapped continuation\n+replacement text with a wrapped continuation\n trailing context\n";
+        let rows = build_display_lines_mode(patch, "text", true, 23, true);
+        let mut file =
+            FileView::with_error(Path::new("example.txt"), "example.txt", 0, String::new());
+        file.is_diff = true;
+        file.wrapped_cache = Some((23, true, true, rows, 0, 2));
+
+        file.select_line(1, true, false);
+        assert_eq!(
+            file.selected_lines_text().as_deref(),
+            Some("-previous text with a wrapped continuation")
+        );
+        file.select_line(1, false, true);
+        file.select_line(2, false, true);
+        assert_eq!(
+            file.selected_lines_text().as_deref(),
+            Some("+replacement text with a wrapped continuation\n trailing context")
+        );
+
+        file.is_diff = false;
+        file.text = "\tleading tab\n  two spaces\n".into();
+        assert_eq!(
+            file.selected_lines_text().as_deref(),
+            Some("\tleading tab\n  two spaces")
+        );
+    }
 }

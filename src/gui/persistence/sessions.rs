@@ -1,5 +1,5 @@
 // Session metadata, transcript replay, rewind, branch, and search text extraction.
-use super::{atomic_write, field_str, folk_dir};
+use super::{atomic_write, field_str, folk_dir, is_scratch_workdir};
 use crate::gui::modals::widget_agent::format_widget_request_display;
 use crate::gui::theme::{collapse_ws, rel_time, truncate};
 use folk::agent;
@@ -112,6 +112,29 @@ pub(crate) fn clear_session_context(dir: &Path) {
     if pairs.len() != before {
         write_meta_obj(dir, pairs);
     }
+}
+
+pub(crate) fn read_session_draft(dir: &Path) -> String {
+    fs::read_to_string(dir.join("composer-draft.txt")).unwrap_or_default()
+}
+
+pub(crate) fn write_session_draft(dir: &Path, draft: &str) -> Result<(), String> {
+    if !dir.is_dir() {
+        return if draft.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("session directory does not exist: {}", dir.display()))
+        };
+    }
+    let path = dir.join("composer-draft.txt");
+    if draft.is_empty() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        };
+    }
+    atomic_write(&path, draft.as_bytes(), true)
 }
 
 pub(crate) fn format_turn_summary(tools: usize, secs: u64, tok_s: Option<f32>) -> String {
@@ -570,10 +593,17 @@ pub(crate) fn branch_session(
     } else {
         format!("Branch · {orig_title}")
     };
-    let effective_cwd = session_cwd(src_dir)
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| workdir.to_path_buf());
+    let src_no_proj = session_is_no_project(src_dir);
+    let effective_cwd = if src_no_proj {
+        None
+    } else {
+        Some(
+            session_cwd(src_dir)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| workdir.to_path_buf()),
+        )
+    };
     let src_turns = session_turn_summaries(src_dir);
     let kept_turns: Vec<Value> = src_turns
         .into_iter()
@@ -589,14 +619,23 @@ pub(crate) fn branch_session(
             Value::obj(entry)
         })
         .collect();
-    write_meta_obj(
-        &dst,
-        vec![
-            ("title".into(), Value::str(branch_title)),
-            ("cwd".into(), Value::str(effective_cwd.display().to_string())),
-            ("turns".into(), Value::Arr(kept_turns)),
-        ],
-    );
+    let mut meta_fields = vec![
+        ("title".into(), Value::str(branch_title)),
+        (
+            "cwd".into(),
+            Value::str(
+                effective_cwd
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        ),
+        ("turns".into(), Value::Arr(kept_turns)),
+    ];
+    if src_no_proj {
+        meta_fields.push(("no_project".into(), Value::Bool(true)));
+    }
+    write_meta_obj(&dst, meta_fields);
     if up_to_final_ordinal.is_none() {
         if let Some(mut ctx) = read_session_context(src_dir) {
             ctx.transcript_sig = transcript_signature(&body);
@@ -606,7 +645,31 @@ pub(crate) fn branch_session(
     Ok(dst)
 }
 
+/// True when `meta.json` explicitly marks this session as a standalone ("No project") thread.
+pub(crate) fn session_is_no_project(dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join("meta.json")) else {
+        return false;
+    };
+    let Ok(Value::Obj(fields)) = json::parse(&raw) else {
+        return false;
+    };
+    if fields
+        .iter()
+        .any(|(k, v)| k == "no_project" && matches!(v, Value::Bool(true)))
+    {
+        return true;
+    }
+    if let Some((_, Value::Str(cwd))) = fields.iter().find(|(k, _)| k == "cwd") {
+        let trimmed = cwd.trim();
+        return trimmed.is_empty() || is_scratch_workdir(Path::new(trimmed));
+    }
+    false
+}
+
 pub(crate) fn session_cwd(dir: &Path) -> Option<String> {
+    if session_is_no_project(dir) {
+        return None;
+    }
     let raw = fs::read_to_string(dir.join("meta.json")).ok()?;
     let Value::Obj(fields) = json::parse(&raw).ok()? else {
         return None;
@@ -653,6 +716,7 @@ pub(crate) fn session_title(dir: &Path) -> Option<String> {
 
 pub(crate) fn write_session_meta_title(dir: &Path, cwd: &Path, title: &str) {
     let mut pairs = read_meta_obj(dir);
+    pairs.retain(|(k, _)| k != "no_project");
     let set = |pairs: &mut Vec<(String, Value)>, key: &str, val: Value| {
         if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
             *existing = val;
@@ -665,6 +729,21 @@ pub(crate) fn write_session_meta_title(dir: &Path, cwd: &Path, title: &str) {
         "cwd",
         Value::str(cwd.to_string_lossy().as_ref()),
     );
+    set(&mut pairs, "title", Value::str(title.trim().to_string()));
+    write_meta_obj(dir, pairs);
+}
+
+pub(crate) fn write_session_meta_no_project(dir: &Path, title: &str) {
+    let mut pairs = read_meta_obj(dir);
+    let set = |pairs: &mut Vec<(String, Value)>, key: &str, val: Value| {
+        if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
+            *existing = val;
+        } else {
+            pairs.push((key.to_string(), val));
+        }
+    };
+    set(&mut pairs, "cwd", Value::str(""));
+    set(&mut pairs, "no_project", Value::Bool(true));
     set(&mut pairs, "title", Value::str(title.trim().to_string()));
     write_meta_obj(dir, pairs);
 }

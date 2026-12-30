@@ -1,12 +1,17 @@
 // Borderless T3-inspired GPUI control primitives: buttons, icon buttons, badges,
 // monogram tiles, GPU arc spinner, input chrome, modal/popover shells, and dividers.
 use crate::gui::theme::{
-    icon, monogram, with_alpha, Ico, Theme, T_CAPTION, T_MICRO, T_MONOGRAM, T_SMALL, UI_FONT,
+    icon, monogram, spx as px, theme, with_alpha, Ico, Theme, T_CAPTION, T_MICRO, T_MONOGRAM,
+    T_SMALL, UI_FONT,
 };
 use gpui::{
-    canvas, div, point, prelude::*, px, BoxShadow, Div, ElementId, FontWeight, Hsla, LineCap,
-    LineJoin, PathBuilder, PathStyle, Pixels, Stateful, StrokeOptions,
+    canvas, div, point, prelude::*, svg, AnyView, App, Bounds, BoxShadow, Context, Div, ElementId,
+    FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, TimedTransformation, Transformation,
+    Window,
 };
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
 
 pub(crate) fn modal_shadows(t: Theme) -> Vec<BoxShadow> {
     vec![
@@ -54,8 +59,8 @@ pub(crate) fn btn(
     };
     let mut el = div()
         .id(id)
-        .h(px(30.0))
-        .px(px(12.0))
+        .h(px(32.0))
+        .px(px(13.0))
         .rounded(px(t.r_ctrl))
         .bg(bg)
         .text_color(fg)
@@ -93,8 +98,8 @@ pub(crate) fn btn_compact(
     };
     let mut el = div()
         .id(id)
-        .h(px(24.0))
-        .px(px(9.0))
+        .h(px(26.0))
+        .px(px(10.0))
         .rounded(px(t.r_chip))
         .bg(bg)
         .text_color(fg)
@@ -103,6 +108,7 @@ pub(crate) fn btn_compact(
         .font_weight(FontWeight::MEDIUM)
         .flex()
         .items_center()
+        .justify_center()
         .gap(px(5.0))
         .flex_shrink_0()
         .cursor_pointer()
@@ -123,8 +129,8 @@ pub(crate) fn btn_destructive(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(30.0))
-        .px(px(12.0))
+        .h(px(32.0))
+        .px(px(13.0))
         .rounded(px(t.r_ctrl))
         .bg(t.destructive)
         .text_color(t.destructive_fg)
@@ -231,7 +237,7 @@ pub(crate) fn input_box(focused: bool, t: Theme) -> Div {
 }
 
 pub(crate) fn hairline_h(t: Theme) -> Div {
-    div().w_full().h(px(1.0)).bg(t.hair)
+    div().w_full().h(gpui::px(1.0)).bg(t.hair)
 }
 
 pub(crate) fn section_label(label: impl Into<gpui::SharedString>, t: Theme) -> Div {
@@ -248,6 +254,11 @@ pub(crate) fn modal_card(width: f32, t: Theme) -> Div {
         .max_w_full()
         .rounded(px(t.r_modal))
         .bg(t.raised)
+        .border_1()
+        .border_color(with_alpha(
+            t.input_border,
+            if t.is_light { 155 } else { 115 },
+        ))
         .p(px(20.0))
         .shadow(modal_shadows(t))
         .flex()
@@ -261,6 +272,11 @@ pub(crate) fn popover_card(width: f32, t: Theme) -> Div {
         .w(px(width))
         .rounded(px(t.r_card))
         .bg(t.raised)
+        .border_1()
+        .border_color(with_alpha(
+            t.input_border,
+            if t.is_light { 155 } else { 120 },
+        ))
         .p(px(6.0))
         .shadow(popup_shadows(t))
         .flex()
@@ -269,57 +285,32 @@ pub(crate) fn popover_card(width: f32, t: Theme) -> Div {
         .font_family(UI_FONT)
 }
 
-/// Crisp T3-style GPU arc spinner rendered directly via GPUI `canvas` + `PathBuilder::stroke`.
-pub(crate) fn arc_spinner(diameter: f32, stroke_w: f32, phase_rad: f32, color: Hsla) -> Div {
-    div().w(px(diameter)).h(px(diameter)).flex_shrink_0().child(
-        canvas(
-            move |_, _, _| {},
-            move |bounds: gpui::Bounds<Pixels>, _, window, _| {
-                let cx: f32 = bounds.center().x.into();
-                let cy: f32 = bounds.center().y.into();
-                let r = (diameter * 0.5 - stroke_w).max(2.0);
-                // Faint track circle
-                let mut track = PathBuilder::stroke(px(stroke_w));
-                let segs = 24;
-                for i in 0..=segs {
-                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                    let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
-                    if i == 0 {
-                        track.move_to(p);
-                    } else {
-                        track.line_to(p);
-                    }
-                }
-                if let Ok(path) = track.build() {
-                    window.paint_path(path, with_alpha(color, 44));
-                }
-                // Active 240° sweeping arc with rounded caps
-                let mut arc = PathBuilder::stroke(px(stroke_w)).with_style(PathStyle::Stroke(
-                    StrokeOptions {
-                        line_width: stroke_w,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    },
-                ));
-                let sweep = std::f32::consts::TAU * 0.62;
-                let steps = 18;
-                for i in 0..=steps {
-                    let a = phase_rad + (i as f32 / steps as f32) * sweep;
-                    let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
-                    if i == 0 {
-                        arc.move_to(p);
-                    } else {
-                        arc.line_to(p);
-                    }
-                }
-                if let Ok(path) = arc.build() {
-                    window.paint_path(path, color);
-                }
-            },
-        )
-        .size_full(),
+/// Native GPU scene-animated T3 `LoaderCircle` spinner via GPUI `TimedTransformation`.
+/// Paints once and rotates on the GPU at native display refresh rate (e.g. 144 Hz)
+/// with zero `FolkRoot::render()` rebuilds.
+pub(crate) fn arc_spinner(diameter: f32, _stroke_w: f32, _phase_rad: f32, color: Hsla) -> Svg {
+    svg()
+        .path("icons/loader_circle.svg")
+        .size(px(diameter))
+        .flex_shrink_0()
+        .text_color(color)
+        .with_timed_transformation(TimedTransformation::rotation(
+            Duration::from_millis(900),
+            Transformation::default(),
+        ))
+}
+
+/// Zero-cost overlay probe that records its parent's exact window-space bounds on prepaint
+/// so floating popovers anchor directly to their trigger button without stealing clicks.
+pub(crate) fn bounds_probe(slot: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+    canvas(
+        move |bounds: Bounds<Pixels>, _, _| {
+            slot.set(Some(bounds));
+        },
+        |_, _, _, _| {},
     )
+    .absolute()
+    .inset_0()
 }
 
 pub(crate) fn status_dot(color: Hsla, diameter: f32) -> Div {
@@ -336,7 +327,13 @@ pub(crate) fn checkbox_box(checked: bool, t: Theme) -> Div {
         .w(px(15.0))
         .h(px(15.0))
         .rounded(px(t.r_chip))
-        .bg(if checked { t.link } else { t.chip_subtle })
+        .border_1()
+        .border_color(if checked {
+            t.link
+        } else {
+            with_alpha(t.ink, if t.is_light { 105 } else { 125 })
+        })
+        .bg(if checked { t.link } else { t.bg })
         .flex()
         .items_center()
         .justify_center()
@@ -345,6 +342,58 @@ pub(crate) fn checkbox_box(checked: bool, t: Theme) -> Div {
         b = b.child(icon(Ico::Check, 11.0, t.primary_fg));
     }
     b
+}
+
+/// T3-style circular single-select radio indicator.
+pub(crate) fn radio_dot(checked: bool, t: Theme) -> Div {
+    let mut outer = div()
+        .w(px(15.0))
+        .h(px(15.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if checked {
+            t.link
+        } else {
+            with_alpha(t.ink, if t.is_light { 115 } else { 135 })
+        })
+        .bg(if checked { t.link } else { t.bg })
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0();
+    if checked {
+        outer = outer.child(
+            div()
+                .w(px(5.5))
+                .h(px(5.5))
+                .rounded_full()
+                .bg(t.primary_fg),
+        );
+    }
+    outer
+}
+
+/// Subtle T3-style keyboard shortcut chip (e.g. `1`, `Alt+1`).
+pub(crate) fn kbd_chip(label: impl Into<gpui::SharedString>, t: Theme) -> Div {
+    div()
+        .min_w(px(18.0))
+        .h(px(18.0))
+        .px(px(4.5))
+        .rounded(px(4.0))
+        .bg(t.chip_subtle)
+        .border_1()
+        .border_color(with_alpha(
+            t.input_border,
+            if t.is_light { 125 } else { 85 },
+        ))
+        .font_family(crate::gui::theme::MONO_FONT)
+        .text_size(px(10.5))
+        .text_color(t.muted)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(label.into())
 }
 
 pub(crate) fn kv_row(label: impl Into<gpui::SharedString>, val: impl Into<gpui::SharedString>, val_col: Hsla, t: Theme) -> Div {
@@ -369,4 +418,35 @@ pub(crate) fn kv_row(label: impl Into<gpui::SharedString>, val: impl Into<gpui::
                 .flex_shrink_0()
                 .child(val.into()),
         )
+}
+
+struct FolkTooltipView {
+    label: SharedString,
+}
+
+impl Render for FolkTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(t.r_chip))
+            .bg(t.raised)
+            .shadow(popup_shadows(t))
+            .font_family(UI_FONT)
+            .text_size(px(T_CAPTION))
+            .text_color(t.ink)
+            .child(self.label.clone())
+    }
+}
+
+/// Crisp T3-style hover tooltip builder for GPUI `.tooltip(...)`.
+pub(crate) fn folk_tooltip(
+    label: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label: SharedString = label.into();
+    move |_window: &mut Window, cx: &mut App| {
+        let text = label.clone();
+        cx.new(move |_| FolkTooltipView { label: text }).into()
+    }
 }

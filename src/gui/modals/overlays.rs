@@ -4,20 +4,23 @@ use crate::gui::app::{AddProjectOrigin, FolkApp, PaletteAction, ProjectPathState
 use crate::gui::modals::new_widget::{
     GPU_VRAM_COMMAND, GPU_VRAM_LAYOUT, START_LAYOUT, SYSTEM_COMMAND, SYSTEM_LAYOUT,
 };
-use crate::gui::persistence::{load_sessions, project_name, session_title};
+use crate::gui::persistence::{
+    load_sessions, project_name, session_cwd, session_is_no_project, session_title,
+    write_session_meta_no_project, write_session_meta_title,
+};
 use crate::gui::right_panel::widget_ui::render_native_view;
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
-    icon, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_SMALL, T_UI, UI_FONT,
+    icon, spx as px, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_SMALL, T_UI, UI_FONT,
 };
 use crate::gui::ui_kit::{
     arc_spinner, btn, btn_compact, btn_destructive, checkbox_box, hairline_h, icon_btn, modal_card,
-    popup_shadows,
+    popup_shadows, ScrollbarTarget,
 };
 use folk::agent::{self, GoalRunMode, GoalStatus};
 use folk::json::{self, Value};
 use gpui::{
-    div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString,
+    div, img, prelude::*, AnyElement, Context, FontWeight, ObjectFit, SharedString,
 };
 use std::path::Path;
 
@@ -34,29 +37,35 @@ impl FolkRoot {
         if self.app.toasts.is_empty() {
             return None;
         }
-        let right_off = if rp_shown { rp_w + 18.0 } else { 18.0 };
+        let _ = (rp_shown, rp_w);
         let mut stack = div()
             .absolute()
-            .top(px(56.0))
-            .right(px(right_off))
+            .bottom(px(16.0))
+            .right(px(16.0))
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(6.0));
+            .gap(px(8.0));
         for (i, toast) in self.app.toasts.iter().enumerate() {
             let dot_col = if toast.is_error { t.red } else { t.ok };
             stack = stack.child(
                 div()
                     .id(SharedString::from(format!("toast-{i}")))
                     .max_w(px(360.0))
+                    .overflow_hidden()
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(t.r_card))
                     .bg(t.raised)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 155 } else { 120 },
+                    ))
                     .shadow(popup_shadows(t))
                     .cursor_pointer()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.0))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -67,10 +76,21 @@ impl FolkRoot {
                             }
                         }),
                     )
-                    .child(div().size(px(7.0)).rounded(px(99.0)).flex_shrink_0().bg(dot_col))
                     .child(
                         div()
+                            .mt(px(5.5))
+                            .size(px(7.0))
+                            .rounded(px(99.0))
+                            .flex_shrink_0()
+                            .bg(dot_col),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_size(px(T_SMALL))
+                            .line_height(px(18.0))
                             .text_color(t.ink)
                             .child(SharedString::from(toast.msg.clone())),
                     ),
@@ -80,7 +100,13 @@ impl FolkRoot {
     }
 
     /// Centralized modal scrim + active modal stack (topmost dismissed on outside click).
-    pub(crate) fn render_modals(&mut self, vw: f32, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_modals(
+        &mut self,
+        vw: f32,
+        vh: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.app.has_any_modal() {
             return None;
         }
@@ -113,17 +139,20 @@ impl FolkRoot {
         } else if self.app.commit.open {
             scrim = scrim.child(self.render_commit_modal(t, cx));
         } else if self.app.lightbox_image.is_some() {
-            scrim = scrim.child(self.render_lightbox_modal(t, cx));
+            scrim = scrim.child(self.render_lightbox_modal(vw, vh, t, cx));
         } else if self.app.dialogs.goal_modal.is_some() {
             scrim = scrim.child(self.render_goal_modal(t, cx));
         } else if self.app.dialogs.widget_agent_request.is_some() {
             scrim = scrim.child(self.render_widget_agent_modal(t, cx));
         } else if self.app.widget_editor.open {
-            scrim = scrim.child(self.render_widget_editor_modal(t, cx));
+            scrim = scrim.child(self.render_widget_editor_modal(vh, t, cx));
         } else if self.app.palette.open {
             scrim = scrim.child(self.render_palette_modal(vw, t, cx));
         } else if self.app.settings.open {
-            scrim = scrim.child(self.render_settings_modal(t, cx));
+            scrim = scrim.child(self.render_settings_modal(vw, vh, t, cx));
+            if let Some(op) = self.render_oracle_picker_overlay(t, cx) {
+                scrim = scrim.child(op);
+            }
         }
 
         Some(scrim.into_any_element())
@@ -185,10 +214,11 @@ impl FolkRoot {
     }
 
     // 1. Command Palette (Ctrl+K)
-    fn render_palette_modal(&self, vw: f32, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn filtered_palette_entries(&self) -> Vec<(Ico, String, String, PaletteAction)> {
         let q = self.app.palette.query.trim().to_lowercase();
         let mut entries: Vec<(Ico, String, String, PaletteAction)> = vec![
             (Ico::Plus, "New thread".into(), "Ctrl+N".into(), PaletteAction::NewThread),
+            (Ico::CircleDot, "New thread without project".into(), "No project".into(), PaletteAction::NewThreadNoProject),
             (Ico::CircleDot, "Start autonomous goal".into(), "/goal".into(), PaletteAction::OpenGoal),
             (Ico::SquarePen, "Build or edit widget with agent".into(), "/widget".into(), PaletteAction::WidgetWithAgent),
             (Ico::LayoutGrid, "Open widget editor".into(), "Widgets".into(), PaletteAction::NewWidget),
@@ -206,9 +236,21 @@ impl FolkRoot {
             (Ico::Refresh, "Cycle multi-pass mode".into(), "/passes".into(), PaletteAction::CycleLoopMode),
             (Ico::FolderPlus, "Add project…".into(), "Projects".into(), PaletteAction::AddProject),
             (Ico::Sliders, "Toggle dark / light mode".into(), "Appearance".into(), PaletteAction::ToggleAppearance),
-            (Ico::Gear, "Project settings".into(), "Current project".into(), PaletteAction::OpenProjectSettings(self.app.cfg.workdir.display().to_string())),
-            (Ico::Gear, "Settings".into(), "Ctrl+,".into(), PaletteAction::OpenSettings(0)),
         ];
+        if !self.app.no_project_active {
+            entries.push((
+                Ico::Gear,
+                "Project settings".into(),
+                "Current project".into(),
+                PaletteAction::OpenProjectSettings(self.app.cfg.workdir.display().to_string()),
+            ));
+        }
+        entries.push((
+            Ico::Gear,
+            "Settings".into(),
+            "Ctrl+,".into(),
+            PaletteAction::OpenSettings(0),
+        ));
         for th in &self.app.theme_ui.themes {
             entries.push((
                 Ico::Sliders,
@@ -239,7 +281,7 @@ impl FolkRoot {
             ));
         }
 
-        let filtered: Vec<_> = entries
+        entries
             .into_iter()
             .filter(|(_, title, sub, _)| {
                 q.is_empty()
@@ -247,7 +289,11 @@ impl FolkRoot {
                     || sub.to_lowercase().contains(&q)
             })
             .take(14)
-            .collect();
+            .collect()
+    }
+
+    fn render_palette_modal(&self, vw: f32, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let filtered = self.filtered_palette_entries();
 
         let sel = self.app.palette.sel.min(filtered.len().saturating_sub(1));
         let mut list = div().flex().flex_col().gap(px(2.0));
@@ -304,6 +350,11 @@ impl FolkRoot {
                     .px(px(10.0))
                     .rounded(px(t.r_ctrl))
                     .bg(t.bg)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 135 } else { 90 },
+                    ))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -312,20 +363,37 @@ impl FolkRoot {
             )
             .child(
                 div()
-                    .id("pal-scroll")
-                    .max_h(px(360.0))
-                    .overflow_y_scroll()
-                    .child(list),
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("pal-scroll")
+                            .max_h(px(360.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_palette)
+                            .child(list),
+                    )
+                    .when_some(
+                        self.render_vscrollbar(ScrollbarTarget::Palette, t, cx),
+                        |d, sb| d.child(sb),
+                    ),
             )
             .into_any_element()
     }
 
-    fn run_palette_action(&mut self, act: PaletteAction, vw: f32) {
+    pub(crate) fn run_palette_action(&mut self, act: PaletteAction, vw: f32) {
         self.app.palette.open = false;
         match act {
             PaletteAction::NewThread => {
-                let p = FolkApp::canonical_project_key(&self.app.cfg.workdir);
-                let _ = self.app.open_new_thread(&p);
+                if self.app.no_project_active || self.app.projects.is_empty() {
+                    let _ = self.app.open_new_no_project_thread();
+                } else {
+                    let p = FolkApp::canonical_project_key(&self.app.cfg.workdir);
+                    let _ = self.app.open_new_thread(&p);
+                }
+            }
+            PaletteAction::NewThreadNoProject => {
+                let _ = self.app.open_new_no_project_thread();
             }
             PaletteAction::ToggleSidebar => {
                 self.app.side.open = !self.app.side.open;
@@ -436,6 +504,11 @@ impl FolkRoot {
                         div()
                             .rounded(px(t.r_ctrl))
                             .bg(t.bg)
+                            .border_1()
+                            .border_color(with_alpha(
+                                t.input_border,
+                                if t.is_light { 135 } else { 90 },
+                            ))
                             .p(px(9.0))
                             .child(self.goal_obj_input.clone()),
                     ),
@@ -457,6 +530,11 @@ impl FolkRoot {
                             .px(px(9.0))
                             .rounded(px(t.r_ctrl))
                             .bg(t.bg)
+                            .border_1()
+                            .border_color(with_alpha(
+                                t.input_border,
+                                if t.is_light { 135 } else { 90 },
+                            ))
                             .flex()
                             .items_center()
                             .child(self.goal_check_input.clone()),
@@ -621,6 +699,11 @@ impl FolkRoot {
                 div()
                     .rounded(px(t.r_ctrl))
                     .bg(t.bg)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 135 } else { 90 },
+                    ))
                     .p(px(9.0))
                     .child(self.widget_agent_input.clone()),
             )
@@ -653,10 +736,12 @@ impl FolkRoot {
     }
 
     // 4. Widget Editor modal (with live GPU preview)
-    fn render_widget_editor_modal(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_widget_editor_modal(&mut self, vh: f32, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.app.widget_editor.edit_id.is_some();
         let kind = self.app.widget_editor.kind.clone();
         let scope = self.app.widget_editor.scope.clone();
+        let file_mode = self.app.widget_editor.file_mode;
+        let refresh_secs = self.app.widget_editor.refresh_secs;
         let err = self.app.widget_editor.error.clone();
         let test_pending = self.app.widget_editor.test_pending;
         let test_output = self.app.widget_editor.test_output.clone();
@@ -713,6 +798,7 @@ impl FolkRoot {
                 .rounded(px(t.r_chip))
                 .cursor_pointer()
                 .bg(if active { t.sel_side } else { gpui::transparent_black() })
+                .hover(move |s| s.bg(if active { t.sel_side } else { t.hover_side }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -729,25 +815,24 @@ impl FolkRoot {
                 .child(
                     div()
                         .text_size(px(T_MICRO))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if active { t.ink } else { t.muted })
                         .child(lbl),
                 )
         };
 
-        modal_card(540.0, t)
-            .id("widget-editor-modal")
-            .max_h(px(680.0))
+        let body = div()
+            .id("we-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .gap(px(10.0))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.modal_hdr(
-                if editing { "Edit widget" } else { "New widget" },
-                "we-x",
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.app.close_widget_modal();
-                    cx.notify();
-                }),
-            ))
             .child(
                 div()
                     .flex()
@@ -756,11 +841,12 @@ impl FolkRoot {
                     .child(
                         div()
                             .flex_1()
-                            .h(px(30.0))
-                            .p(px(2.0))
+                            .h(px(32.0))
+                            .p(px(3.0))
                             .rounded(px(t.r_ctrl))
                             .bg(t.bg)
                             .flex()
+                            .items_center()
                             .gap(px(2.0))
                             .child(kind_tab("we-k-ui", "Custom UI", "ui", cx))
                             .child(kind_tab("we-k-list", "Live command", "list", cx))
@@ -768,20 +854,32 @@ impl FolkRoot {
                     )
                     .child(
                         div()
-                            .h(px(30.0))
-                            .p(px(2.0))
+                            .h(px(32.0))
+                            .p(px(3.0))
                             .rounded(px(t.r_ctrl))
                             .bg(t.bg)
                             .flex()
+                            .items_center()
                             .gap(px(2.0))
                             .child(
                                 div()
                                     .id("we-sc-proj")
                                     .h_full()
-                                    .px(px(8.0))
+                                    .px(px(10.0))
                                     .rounded(px(t.r_chip))
                                     .cursor_pointer()
-                                    .bg(if scope == "project" { t.sel_side } else { gpui::transparent_black() })
+                                    .bg(if scope == "project" {
+                                        t.sel_side
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if scope == "project" {
+                                            t.sel_side
+                                        } else {
+                                            t.hover_side
+                                        })
+                                    })
                                     .flex()
                                     .items_center()
                                     .on_mouse_down(
@@ -791,16 +889,41 @@ impl FolkRoot {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(div().text_size(px(T_CAPTION)).text_color(t.soft).child("Project")),
+                                    .child(
+                                        div()
+                                            .text_size(px(T_MICRO))
+                                            .font_weight(if scope == "project" {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if scope == "project" {
+                                                t.ink
+                                            } else {
+                                                t.muted
+                                            })
+                                            .child("Project"),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("we-sc-glob")
                                     .h_full()
-                                    .px(px(8.0))
+                                    .px(px(10.0))
                                     .rounded(px(t.r_chip))
                                     .cursor_pointer()
-                                    .bg(if scope == "global" { t.sel_side } else { gpui::transparent_black() })
+                                    .bg(if scope == "global" {
+                                        t.sel_side
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if scope == "global" {
+                                            t.sel_side
+                                        } else {
+                                            t.hover_side
+                                        })
+                                    })
                                     .flex()
                                     .items_center()
                                     .on_mouse_down(
@@ -810,7 +933,21 @@ impl FolkRoot {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(div().text_size(px(T_CAPTION)).text_color(t.soft).child("Global")),
+                                    .child(
+                                        div()
+                                            .text_size(px(T_MICRO))
+                                            .font_weight(if scope == "global" {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if scope == "global" {
+                                                t.ink
+                                            } else {
+                                                t.muted
+                                            })
+                                            .child("Global"),
+                                    ),
                             ),
                     ),
             )
@@ -820,7 +957,7 @@ impl FolkRoot {
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(px(5.0))
+                        .gap(px(8.0))
                         .child(
                             btn_compact("we-tpl-gpu", "GPU & VRAM", None, false, t).on_mouse_down(
                                 gpui::MouseButton::Left,
@@ -857,55 +994,288 @@ impl FolkRoot {
             .when_some(preview_el, |d, pv| d.child(pv))
             .child(
                 div()
-                    .h(px(32.0))
-                    .px(px(9.0))
-                    .rounded(px(t.r_ctrl))
-                    .bg(t.bg)
                     .flex()
-                    .items_center()
-                    .child(self.we_name_input.clone()),
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(T_CAPTION)).text_color(t.muted).child("Name"))
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .px(px(9.0))
+                            .rounded(px(t.r_ctrl))
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(with_alpha(
+                                t.input_border,
+                                if t.is_light { 135 } else { 90 },
+                            ))
+                            .flex()
+                            .items_center()
+                            .child(self.we_name_input.clone()),
+                    ),
             )
-            .child(
-                div()
-                    .rounded(px(t.r_ctrl))
-                    .bg(t.bg)
-                    .p(px(8.0))
-                    .child(self.we_spec_input.clone()),
-            )
-            .when(kind == "ui", |d| {
+            .when(kind == "ui" || kind == "text", |d| {
+                let inline_lbl = if kind == "ui" { "Inline JSON" } else { "Inline note" };
+                let file_lbl = if kind == "ui" { "Layout file" } else { "File path" };
+                let is_ui_kind = kind == "ui";
                 d.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .flex_1()
-                                .h(px(32.0))
-                                .px(px(9.0))
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child("Source"),
+                        )
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .p(px(3.0))
                                 .rounded(px(t.r_ctrl))
                                 .bg(t.bg)
                                 .flex()
                                 .items_center()
-                                .child(self.we_cmd_input.clone()),
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .id("we-src-inline")
+                                        .h_full()
+                                        .px(px(9.0))
+                                        .rounded(px(t.r_chip))
+                                        .cursor_pointer()
+                                        .bg(if !file_mode {
+                                            t.sel_side
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(move |s| {
+                                            s.bg(if !file_mode {
+                                                t.sel_side
+                                            } else {
+                                                t.hover_side
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.app.widget_editor.file_mode {
+                                                    this.app.widget_editor.file_mode = false;
+                                                    if is_ui_kind
+                                                        && !this
+                                                            .app
+                                                            .widget_editor
+                                                            .spec
+                                                            .trim_start()
+                                                            .starts_with('{')
+                                                    {
+                                                        this.app.widget_editor.spec =
+                                                            START_LAYOUT.to_string();
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(T_CAPTION))
+                                                .font_weight(if !file_mode {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if !file_mode { t.ink } else { t.muted })
+                                                .child(inline_lbl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("we-src-file")
+                                        .h_full()
+                                        .px(px(9.0))
+                                        .rounded(px(t.r_chip))
+                                        .cursor_pointer()
+                                        .bg(if file_mode {
+                                            t.sel_side
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(move |s| {
+                                            s.bg(if file_mode {
+                                                t.sel_side
+                                            } else {
+                                                t.hover_side
+                                            })
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.app.widget_editor.file_mode = true;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(T_CAPTION))
+                                                .font_weight(if file_mode {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if file_mode { t.ink } else { t.muted })
+                                                .child(file_lbl),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .when(kind == "list", |d| {
+                        d.child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child("Shell command"),
                         )
-                        .child(
-                            btn_compact(
-                                "we-test",
-                                if test_pending { "Testing…" } else { "Test" },
-                                None,
-                                false,
-                                t,
-                            )
+                    })
+                    .child(
+                        div()
+                            .rounded(px(t.r_ctrl))
+                            .bg(t.bg)
+                            .border_1()
+                            .border_color(with_alpha(
+                                t.input_border,
+                                if t.is_light { 135 } else { 90 },
+                            ))
+                            .p(px(8.0))
+                            .child(self.we_spec_input.clone()),
+                    ),
+            )
+            .when(kind == "ui", |d| {
+                let mut ref_seg = div()
+                    .h(px(28.0))
+                    .p(px(3.0))
+                    .rounded(px(t.r_ctrl))
+                    .bg(t.bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0));
+                for (lbl, secs) in [("Off", 0u32), ("2s", 2), ("5s", 5), ("15s", 15), ("60s", 60)] {
+                    let active = refresh_secs == secs;
+                    ref_seg = ref_seg.child(
+                        div()
+                            .id(SharedString::from(format!("we-ref-{secs}")))
+                            .h_full()
+                            .px(px(8.0))
+                            .rounded(px(t.r_chip))
+                            .cursor_pointer()
+                            .bg(if active {
+                                t.sel_side
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(move |s| {
+                                s.bg(if active { t.sel_side } else { t.hover_side })
+                            })
+                            .flex()
+                            .items_center()
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.app.test_widget_data();
+                                cx.listener(move |this, _, _, cx| {
+                                    this.app.widget_editor.refresh_secs = secs;
                                     cx.notify();
                                 }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(T_CAPTION))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { t.ink } else { t.muted })
+                                    .child(lbl),
                             ),
+                    );
+                }
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child("Live data command"),
                         )
-                        .when(test_pending, |r| r.child(arc_spinner(14.0, 1.6, phase, t.link))),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(32.0))
+                                        .px(px(9.0))
+                                        .rounded(px(t.r_ctrl))
+                                        .bg(t.bg)
+                                        .border_1()
+                                        .border_color(with_alpha(
+                                            t.input_border,
+                                            if t.is_light { 135 } else { 90 },
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .child(self.we_cmd_input.clone()),
+                                )
+                                .child(
+                                    btn(
+                                        "we-test",
+                                        if test_pending { "Testing…" } else { "Test" },
+                                        None,
+                                        false,
+                                        !test_pending,
+                                        t,
+                                    )
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.test_widget_data();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .when(test_pending, |r| {
+                                    r.child(arc_spinner(14.0, 1.6, phase, t.link))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child("Refresh interval"),
+                        )
+                        .child(ref_seg),
                 )
             })
             .when_some(test_output, |d, (ok, out)| {
@@ -924,7 +1294,24 @@ impl FolkRoot {
             })
             .when(!err.is_empty(), |d| {
                 d.child(div().text_size(px(T_CAPTION)).text_color(t.red).child(SharedString::from(err)))
-            })
+            });
+
+        modal_card(580.0, t)
+            .id("widget-editor-modal")
+            .max_h(px((vh - 48.0).clamp(440.0, 800.0)))
+            .overflow_hidden()
+            .gap(px(10.0))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.modal_hdr(
+                if editing { "Edit widget" } else { "New widget" },
+                "we-x",
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.app.close_widget_modal();
+                    cx.notify();
+                }),
+            ))
+            .child(body)
             .child(
                 div()
                     .pt(px(2.0))
@@ -1062,8 +1449,35 @@ impl FolkRoot {
                 div()
                     .rounded(px(t.r_ctrl))
                     .bg(t.bg)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 135 } else { 90 },
+                    ))
                     .p(px(9.0))
                     .child(self.commit_msg_input.clone()),
+            )
+            .child(
+                div()
+                    .id("cm-unsigned")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.app.commit.unsigned = !this.app.commit.unsigned;
+                            cx.notify();
+                        }),
+                    )
+                    .child(checkbox_box(self.app.commit.unsigned, t))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(t.muted)
+                            .child("Skip GPG signing (--no-gpg-sign)"),
+                    ),
             )
             .child(
                 div()
@@ -1108,21 +1522,32 @@ impl FolkRoot {
             &self.app.projects,
             &self.app.default_project,
         );
-        let hint_msg = match &state {
-            ProjectPathState::New { path } => Some((format!("Ready to add {path}"), t.ok)),
-            ProjectPathState::Existing { .. } => Some(("Already in projects — opens project".into(), t.muted)),
-            ProjectPathState::NotFound { raw } if self.app.add_project.tried_submit => {
-                Some((format!("Folder not found: {raw}"), t.red))
+        let hint_msg = if !self.app.add_project.error.is_empty() {
+            Some((self.app.add_project.error.clone(), t.red))
+        } else {
+            match &state {
+                ProjectPathState::New { path } => Some((format!("Ready to add {path}"), t.ok)),
+                ProjectPathState::Existing { .. } => {
+                    Some(("Already in projects — opens project".into(), t.muted))
+                }
+                ProjectPathState::NotFound { raw } if self.app.add_project.tried_submit => {
+                    Some((format!("Folder not found: {raw}"), t.red))
+                }
+                ProjectPathState::File { raw } => {
+                    Some((format!("File, not a folder: {raw}"), t.red))
+                }
+                ProjectPathState::Error { msg } => Some((msg.clone(), t.red)),
+                _ => None,
             }
-            ProjectPathState::File { raw } => Some((format!("File, not a folder: {raw}"), t.red)),
-            ProjectPathState::Error { msg } => Some((msg.clone(), t.red)),
-            _ => None,
         };
         let suggestions = self.app.add_project.suggestions.clone();
+        let ap_sel = self.app.add_project.sel;
 
         let mut slist = div().flex().flex_col().gap(px(1.0));
         for (i, s) in suggestions.iter().take(8).enumerate() {
             let comp = s.complete.clone();
+            let highlighted = ap_sel == Some(i);
+            let existing = s.existing;
             slist = slist.child(
                 div()
                     .id(SharedString::from(format!("ap-sug-{i}")))
@@ -1130,7 +1555,12 @@ impl FolkRoot {
                     .px(px(8.0))
                     .rounded(px(t.r_chip))
                     .cursor_pointer()
-                    .hover(|st| st.bg(t.hover_side))
+                    .bg(if highlighted {
+                        t.sel_side
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|st| st.bg(if highlighted { t.sel_side } else { t.hover_side }))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -1149,9 +1579,17 @@ impl FolkRoot {
                             .truncate()
                             .font_family(MONO_FONT)
                             .text_size(px(T_MICRO))
-                            .text_color(t.soft)
+                            .text_color(if highlighted { t.ink } else { t.soft })
                             .child(SharedString::from(s.label.clone())),
-                    ),
+                    )
+                    .when(existing, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.faint)
+                                .child("Added"),
+                        )
+                    }),
             );
         }
 
@@ -1174,6 +1612,11 @@ impl FolkRoot {
                     .px(px(10.0))
                     .rounded(px(t.r_ctrl))
                     .bg(t.bg)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 135 } else { 90 },
+                    ))
                     .flex()
                     .items_center()
                     .child(self.add_project_input.clone()),
@@ -1215,9 +1658,29 @@ impl FolkRoot {
             .into_any_element()
     }
 
+    pub(crate) fn submit_rename_modal(&mut self) {
+        let Some(target) = self.app.dialogs.rename_target.take() else {
+            return;
+        };
+        let title = self.app.dialogs.rename_text.trim().to_string();
+        if !title.is_empty() {
+            if session_is_no_project(&target) {
+                write_session_meta_no_project(&target, &title);
+            } else {
+                let cwd = session_cwd(&target)
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.app.cfg.workdir.clone());
+                write_session_meta_title(&target, &cwd, &title);
+            }
+            self.app.caches.io.clear();
+            self.app.sessions = load_sessions(self.app.cfg.session_dir.as_deref());
+            self.app.toast("Thread renamed", false);
+        }
+    }
+
     // 7. Thread & destructive confirmation dialogs
     fn render_thread_dialog_modal(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(target) = self.app.dialogs.rename_target.clone() {
+        if self.app.dialogs.rename_target.is_some() {
             return modal_card(420.0, t)
                 .id("rename-modal")
                 .gap(px(10.0))
@@ -1237,6 +1700,11 @@ impl FolkRoot {
                         .px(px(10.0))
                         .rounded(px(t.r_ctrl))
                         .bg(t.bg)
+                        .border_1()
+                        .border_color(with_alpha(
+                            t.input_border,
+                            if t.is_light { 135 } else { 90 },
+                        ))
                         .flex()
                         .items_center()
                         .child(self.rename_input.clone()),
@@ -1255,15 +1723,8 @@ impl FolkRoot {
                         ))
                         .child(btn("ren-save", "Save", None, true, true, t).on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                let title = this.app.dialogs.rename_text.trim().to_string();
-                                if !title.is_empty() {
-                                    let _ = std::fs::write(target.join("title.txt"), &title);
-                                    this.app.caches.io.clear();
-                                    this.app.sessions =
-                                        load_sessions(this.app.cfg.session_dir.as_deref());
-                                }
-                                this.app.dialogs.rename_target = None;
+                            cx.listener(|this, _, _, cx| {
+                                this.submit_rename_modal();
                                 cx.notify();
                             }),
                         )),
@@ -1316,8 +1777,12 @@ impl FolkRoot {
                                 this.app.runs.remove(&target);
                                 this.app.unread_sessions.remove(&target);
                                 if this.app.cfg.session_dir.as_ref() == Some(&target) {
-                                    let p = FolkApp::canonical_project_key(&this.app.cfg.workdir);
-                                    let _ = this.app.open_new_thread(&p);
+                                    if this.app.no_project_active || this.app.projects.is_empty() {
+                                        let _ = this.app.open_new_no_project_thread();
+                                    } else {
+                                        let p = FolkApp::canonical_project_key(&this.app.cfg.workdir);
+                                        let _ = this.app.open_new_thread(&p);
+                                    }
                                 }
                                 this.app.sessions =
                                     load_sessions(this.app.cfg.session_dir.as_deref());
@@ -1430,22 +1895,30 @@ impl FolkRoot {
     }
 
     // 8. Full-size GPU Image Lightbox
-    fn render_lightbox_modal(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_lightbox_modal(&self, vw: f32, vh: f32, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some((path, name)) = self.app.lightbox_image.clone() else {
             return div().into_any_element();
         };
-        modal_card(760.0, t)
+        let lb_w = (vw - 80.0).clamp(480.0, 960.0);
+        let img_h = (vh - 150.0).clamp(320.0, 680.0);
+        modal_card(lb_w, t)
             .id("lightbox-modal")
             .p(px(14.0))
             .gap(px(10.0))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(T_SMALL))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.ink)
@@ -1464,14 +1937,14 @@ impl FolkRoot {
             .child(
                 div()
                     .w_full()
-                    .max_h(px(560.0))
+                    .max_h(px(img_h + 16.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         img(path)
                             .max_w_full()
-                            .max_h(px(540.0))
+                            .max_h(px(img_h))
                             .object_fit(ObjectFit::Contain)
                             .rounded(px(t.r_ctrl)),
                     ),

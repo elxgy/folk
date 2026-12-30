@@ -1,8 +1,11 @@
-// Central chat view module root: header, transcript, composer, floating menus, and slash helpers.
+// Central chat view module root: header, transcript, minimap, composer, floating menus, and slash helpers.
 pub(crate) mod composer;
 pub(crate) mod header;
 pub(crate) mod menus;
+pub(crate) mod minimap;
 pub(crate) mod transcript;
+
+pub(crate) use minimap::*;
 
 use crate::gui::theme::collapse_ws;
 use std::collections::hash_map::DefaultHasher;

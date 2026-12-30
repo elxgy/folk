@@ -4,10 +4,11 @@ use crate::gui::app::RpTab;
 use crate::gui::persistence::{project_name, session_title};
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
-    collapse_ws, fmt_tokens_compact, icon, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL, T_UI, UI_FONT,
+    collapse_ws, fmt_tokens_compact, icon, spx as px, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL,
+    T_UI, UI_FONT,
 };
-use crate::gui::ui_kit::{arc_spinner, icon_btn, monogram_tile};
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use crate::gui::ui_kit::{arc_spinner, bounds_probe, folk_tooltip, icon_btn, monogram_tile};
+use gpui::{div, prelude::*, AnyElement, Context, FontWeight, SharedString};
 
 impl FolkRoot {
     pub(crate) fn render_header(
@@ -55,22 +56,42 @@ impl FolkRoot {
             .map(|h| h.is_basalt && !h.loaded && !h.loading && !h.starting && !h.asleep)
             .unwrap_or(false);
 
-        let (dot_color, model_pill_txt) = if is_loading {
+        let (dot_color, model_pill_txt, model_tip) = if is_loading {
             let txt = match h_opt.and_then(|h| h.percent) {
                 Some(pct) => format!("Loading {pct}%…"),
                 None => "Starting…".to_string(),
             };
-            (t.warn, txt)
+            (t.warn, txt, "Model server is loading")
         } else if is_asleep {
-            (t.warn, format!("{} · asleep", self.app.server.model))
+            (
+                t.warn,
+                format!("{} · asleep", self.app.server.model),
+                "Basalt is asleep (VRAM freed) — click to wake",
+            )
         } else if is_unloaded {
-            (t.muted, format!("{} · unloaded", self.app.server.model))
+            (
+                t.muted,
+                format!("{} · unloaded", self.app.server.model),
+                "No model loaded — click to load",
+            )
         } else if self.app.server.ok {
-            (t.ok, format!("{}{}", self.app.server.model, effort_tag))
+            (
+                t.ok,
+                format!("{}{}", self.app.server.model, effort_tag),
+                "Switch model, reasoning effort, or Basalt state",
+            )
         } else if self.app.server.probed_once {
-            (t.red, format!("{} · offline", self.app.server.model))
+            (
+                t.red,
+                format!("{}{}", self.app.server.model, effort_tag),
+                "Server offline — click to start Basalt or configure",
+            )
         } else {
-            (t.muted, format!("{}{}", self.app.server.model, effort_tag))
+            (
+                t.muted,
+                format!("{}{}", self.app.server.model, effort_tag),
+                "Switch model, reasoning effort, or Basalt state",
+            )
         };
 
         let ctx_chip: Option<(String, gpui::Hsla)> = if self.app.server.ctx_window > 0 && !rp_shown {
@@ -84,10 +105,15 @@ impl FolkRoot {
             } else {
                 t.muted
             };
-            let lbl = if vw >= 920.0 {
-                format!("{pct}% · {}", fmt_tokens_compact(self.app.rp.ctx_tokens))
+            let est = if self.app.rp.ctx_tokens > 0 && !self.app.rp.ctx_measured {
+                "~"
             } else {
-                format!("{pct}%")
+                ""
+            };
+            let lbl = if vw >= 920.0 {
+                format!("{est}{pct}% · {}", fmt_tokens_compact(self.app.rp.ctx_tokens))
+            } else {
+                format!("{est}{pct}%")
             };
             Some((lbl, col))
         } else {
@@ -101,7 +127,14 @@ impl FolkRoot {
         let pad_x = if center_w < 540.0 { 12.0 } else { 20.0 };
 
         let is_empty_draft = self.app.cfg.session_dir.is_none() && self.app.lines.is_empty();
-        let proj_key = crate::gui::app::FolkApp::canonical_project_key(&self.app.cfg.workdir);
+        let no_proj = self.app.no_project_active;
+        let wd_proj = self.app.cfg.workdir.clone();
+        let proj_key = self.app.cached_project_key(&wd_proj);
+        let crumb_label = if no_proj {
+            "No project".to_string()
+        } else {
+            base_raw.clone()
+        };
 
         // Left side: optional sidebar open button, clickable project crumb / thread title
         let left = div()
@@ -113,6 +146,7 @@ impl FolkRoot {
             .when(!self.app.side.open, |d| {
                 d.child(
                     icon_btn("hdr-sidebar", Ico::Sidebar, 28.0, 15.5, false, false, t)
+                        .tooltip(folk_tooltip("Show sidebar (Ctrl+B)"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -135,11 +169,28 @@ impl FolkRoot {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            let _ = this.app.open_new_thread(&proj_key);
+                            if no_proj {
+                                let _ = this.app.open_new_no_project_thread();
+                            } else {
+                                let _ = this.app.open_new_thread(&proj_key);
+                            }
                             cx.notify();
                         }),
                     )
-                    .child(monogram_tile(&base_raw, 20.0, t))
+                    .child(if no_proj {
+                        div()
+                            .size(px(20.0))
+                            .rounded(px(t.r_chip))
+                            .bg(t.chip_subtle)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Ico::CircleDot, 11.5, t.muted))
+                            .into_any_element()
+                    } else {
+                        monogram_tile(&base_raw, 20.0, t).into_any_element()
+                    })
                     .when(center_w >= 480.0, |d| {
                         d.child(
                             div()
@@ -147,7 +198,7 @@ impl FolkRoot {
                                 .truncate()
                                 .text_size(px(T_SMALL))
                                 .text_color(t.muted)
-                                .child(SharedString::from(base_raw)),
+                                .child(SharedString::from(crumb_label)),
                         )
                     }),
             )
@@ -210,12 +261,18 @@ impl FolkRoot {
             right = right.child(
                 div()
                     .id("hdr-model-pill")
+                    .relative()
                     .h(px(28.0))
                     .max_w(px(240.0))
-                    .px(px(10.0))
+                    .px(px(9.0))
                     .rounded(px(t.r_ctrl))
-                    .bg(if model_open { t.sel_side } else { t.raised })
+                    .bg(if model_open {
+                        t.sel_side
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .cursor_pointer()
+                    .tooltip(folk_tooltip(model_tip))
                     .hover(|s| s.bg(if model_open { t.sel_side } else { t.hover_side }))
                     .flex()
                     .items_center()
@@ -229,6 +286,7 @@ impl FolkRoot {
                             cx.notify();
                         }),
                     )
+                    .child(bounds_probe(self.model_btn_bounds.clone()))
                     .child(if is_loading || self.app.server.basalt_action_pending {
                         arc_spinner(11.0, 1.5, phase, t.warn).into_any_element()
                     } else {
@@ -255,7 +313,9 @@ impl FolkRoot {
 
         if !rp_shown {
             right = right.child(
-                icon_btn("hdr-panel", Ico::Panel, 28.0, 15.0, false, false, t).on_mouse_down(
+                icon_btn("hdr-panel", Ico::Panel, 28.0, 15.0, false, false, t)
+                    .tooltip(folk_tooltip("Show workspace panel (Ctrl+Shift+B)"))
+                    .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.app.toggle_workspace_panel(vw);
@@ -276,6 +336,7 @@ impl FolkRoot {
                     false,
                     t,
                 )
+                .tooltip(folk_tooltip("Settings (Ctrl+,)"))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

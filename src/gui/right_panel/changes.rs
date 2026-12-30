@@ -2,14 +2,38 @@
 // hover Revert, session Worktrees (wt-goal Diff/Apply/Discard), and Race candidates.
 use crate::gui::right_panel::git_data::{read_worktree_diff, remove_git_worktree};
 use crate::gui::root::FolkRoot;
-use crate::gui::theme::{icon, truncate, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO};
-use crate::gui::ui_kit::{btn_compact, icon_btn};
+use crate::gui::theme::{icon, spx as px, truncate, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO};
+use crate::gui::ui_kit::{btn_compact, folk_tooltip, icon_btn};
 use folk::agent::GOAL_WORKTREE_NAME;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, AnyElement, Context, FontWeight, SharedString};
 use std::path::Path;
 
 impl FolkRoot {
     pub(crate) fn render_rp_changes(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.app.no_project_active {
+            return div()
+                .w_full()
+                .px(px(20.0))
+                .py(px(36.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon(Ico::CircleDot, 18.0, t.faint))
+                .child(
+                    div()
+                        .text_size(px(T_MICRO))
+                        .text_color(t.muted)
+                        .child("No project selected"),
+                )
+                .child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(t.faint)
+                        .child("Git changes appear when working in a project."),
+                )
+                .into_any_element();
+        }
         if let Some(sd) = self.app.cfg.session_dir.clone() {
             self.app.request_worktrees_refresh(&sd, false);
         }
@@ -34,41 +58,71 @@ impl FolkRoot {
             .map(|(_, _, wts, rcs)| (wts.clone(), rcs.clone()))
             .unwrap_or_default();
 
-        // Contextual top bar
+        // Contextual sub-bar (clean T3 secondary Commit + Refresh, clear of top tabs & scrollbar)
+        let files_lbl = if changed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{} file{}",
+                changed.len(),
+                if changed.len() == 1 { "" } else { "s" }
+            )
+        };
         let top_bar = div()
+            .h(px(30.0))
             .px(px(2.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.ok)
-                            .child(SharedString::from(format!("+{total_add}"))),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.red)
-                            .child(SharedString::from(format!("-{total_del}"))),
-                    ),
+                    .gap(px(8.0))
+                    .when(!files_lbl.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child(SharedString::from(files_lbl)),
+                        )
+                    })
+                    .when(total_add > 0 || total_del > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when(total_add > 0, |c| {
+                                    c.child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(t.ok)
+                                            .child(SharedString::from(format!("+{total_add}"))),
+                                    )
+                                })
+                                .when(total_del > 0, |c| {
+                                    c.child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(T_CAPTION))
+                                            .text_color(t.red)
+                                            .child(SharedString::from(format!("-{total_del}"))),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(8.0))
                     .when(!changed.is_empty(), |d| {
                         d.child(
-                            btn_compact("rp-chg-commit", "Commit", Some(Ico::Check), true, t)
+                            btn_compact("rp-chg-commit", "Commit", None, false, t)
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -79,7 +133,8 @@ impl FolkRoot {
                         )
                     })
                     .child(
-                        icon_btn("rp-chg-refresh", Ico::Refresh, 24.0, 13.0, false, false, t)
+                        icon_btn("rp-chg-refresh", Ico::Refresh, 26.0, 13.5, false, false, t)
+                            .tooltip(folk_tooltip("Refresh git changes & worktrees"))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -95,7 +150,9 @@ impl FolkRoot {
 
         let mut col = div()
             .w_full()
-            .px(px(12.0))
+            .pl(px(12.0))
+            .pr(px(16.0))
+            .pt(px(8.0))
             .pb(px(16.0))
             .flex()
             .flex_col()
@@ -252,6 +309,8 @@ impl FolkRoot {
                     div()
                         .rounded(px(t.r_card))
                         .bg(t.bg)
+                        .border_1()
+                        .border_color(with_alpha(t.hair, if t.is_light { 195 } else { 150 }))
                         .px(px(10.0))
                         .py(px(8.0))
                         .flex()
@@ -259,18 +318,25 @@ impl FolkRoot {
                         .gap(px(6.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(5.0))
                                         .child(icon(Ico::GitBranch, 12.5, t.link_prose))
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(MONO_FONT)
                                                 .text_size(px(T_MICRO))
                                                 .font_weight(FontWeight::MEDIUM)
@@ -280,6 +346,7 @@ impl FolkRoot {
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(T_CAPTION))
                                         .text_color(t.muted)
                                         .child(SharedString::from(format!(
@@ -293,7 +360,7 @@ impl FolkRoot {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     btn_compact(
                                         SharedString::from(format!("wt-diff-{wi}")),

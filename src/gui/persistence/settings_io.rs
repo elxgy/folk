@@ -7,6 +7,15 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FloatingWidgetLayout {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32, // 0.0 = auto-fit content height
+    pub(crate) z: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PresetEntry {
     pub(crate) label: String,
     pub(crate) base_url: String,
@@ -61,6 +70,7 @@ pub(crate) struct GuiSettings {
     pub(crate) last_ctx_slots: usize,
     pub(crate) last_ctx_base_url: String,
     pub(crate) last_ctx_model: String,
+    pub(crate) floating_widgets: HashMap<String, FloatingWidgetLayout>,
 }
 
 pub(crate) fn load_pi_presets() -> Vec<PresetEntry> {
@@ -112,7 +122,7 @@ pub(crate) fn load_settings() -> GuiSettings {
         base_url: agent::DEFAULT_BASE_URL.to_string(),
         model: agent::DEFAULT_MODEL.to_string(),
         api_key: String::new(),
-        max_turns: 50,
+        max_turns: agent::DEFAULT_MAX_TURNS,
         temperature: 0.2,
         reasoning_effort: String::new(),
         max_tokens: agent::DEFAULT_MAX_TOKENS,
@@ -124,7 +134,7 @@ pub(crate) fn load_settings() -> GuiSettings {
         presets: default_presets(),
         presets_known: false,
         ui_scale: 1.0,
-        chat_max_w: 880.0,
+        chat_max_w: 736.0,
         density_compact: false,
         theme_id: crate::gui::theme::DEFAULT_THEME_ID.to_string(),
         appearance: "dark".to_string(),
@@ -139,8 +149,8 @@ pub(crate) fn load_settings() -> GuiSettings {
         loop_mode: "auto".to_string(),
         loop_max_passes: 2,
         loop_verify_cmd: String::new(),
-        search_provider: String::new(),
-        search_url: String::new(),
+        search_provider: "searxng".to_string(),
+        search_url: agent::DEFAULT_SEARXNG_URL.to_string(),
         search_api_key: String::new(),
         project_settings: HashMap::new(),
         stashed_prompts: Vec::new(),
@@ -148,6 +158,7 @@ pub(crate) fn load_settings() -> GuiSettings {
         last_ctx_slots: 0,
         last_ctx_base_url: String::new(),
         last_ctx_model: String::new(),
+        floating_widgets: HashMap::new(),
     };
     let primary_path = settings_file();
     let raw_opt = fs::read_to_string(&primary_path).ok();
@@ -346,7 +357,7 @@ pub(crate) fn load_settings() -> GuiSettings {
                     "loop_max_passes" => {
                         if let Value::Num(n) = v {
                             if n >= 2.0 {
-                                s.loop_max_passes = (n as usize).clamp(2, 5);
+                                s.loop_max_passes = (n as usize).clamp(2, 4);
                             }
                         }
                     }
@@ -358,17 +369,19 @@ pub(crate) fn load_settings() -> GuiSettings {
                     "search_provider" => {
                         if let Value::Str(sv) = v {
                             let p = sv.trim().to_ascii_lowercase();
-                            if matches!(
-                                p.as_str(),
-                                "" | "auto" | "searxng" | "brave" | "tavily" | "exa"
-                            ) {
+                            if matches!(p.as_str(), "" | "auto" | "searxng") {
+                                s.search_provider = "searxng".to_string();
+                            } else if matches!(p.as_str(), "brave" | "tavily" | "exa") {
                                 s.search_provider = p;
                             }
                         }
                     }
                     "search_url" => {
                         if let Value::Str(sv) = v {
-                            s.search_url = sv.trim().to_string();
+                            let trimmed = sv.trim();
+                            if !trimmed.is_empty() {
+                                s.search_url = trimmed.to_string();
+                            }
                         }
                     }
                     "search_api_key" => {
@@ -425,6 +438,29 @@ pub(crate) fn load_settings() -> GuiSettings {
                     "last_ctx_model" => {
                         if let Value::Str(sv) = v {
                             s.last_ctx_model = sv;
+                        }
+                    }
+                    "floating_widgets" => {
+                        if let Value::Obj(entries) = v {
+                            for (wid, lv) in entries {
+                                if wid.trim().is_empty() {
+                                    continue;
+                                }
+                                let x = lv.get_num("x").unwrap_or(24.0) as f32;
+                                let y = lv.get_num("y").unwrap_or(64.0) as f32;
+                                let w = (lv.get_num("w").unwrap_or(340.0) as f32).clamp(220.0, 960.0);
+                                let raw_h = lv.get_num("h").unwrap_or(0.0) as f32;
+                                let h = if raw_h <= 1.0 {
+                                    0.0
+                                } else {
+                                    raw_h.clamp(120.0, 860.0)
+                                };
+                                let z = lv.get_num("z").unwrap_or(1.0).max(0.0).round() as u64;
+                                if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                                    s.floating_widgets
+                                        .insert(wid, FloatingWidgetLayout { x, y, w, h, z });
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -506,7 +542,7 @@ pub(crate) fn save_settings(s: &GuiSettings) -> Result<(), String> {
         ("loop_mode".to_string(), Value::Str(s.loop_mode.clone())),
         (
             "loop_max_passes".to_string(),
-            Value::Num(s.loop_max_passes.clamp(2, 5) as f64),
+            Value::Num(s.loop_max_passes.clamp(2, 4) as f64),
         ),
         (
             "loop_verify_cmd".to_string(),
@@ -564,6 +600,31 @@ pub(crate) fn save_settings(s: &GuiSettings) -> Result<(), String> {
         (
             "last_ctx_model".to_string(),
             Value::Str(s.last_ctx_model.clone()),
+        ),
+        (
+            "floating_widgets".to_string(),
+            {
+                let mut items: Vec<(&String, &FloatingWidgetLayout)> =
+                    s.floating_widgets.iter().collect();
+                items.sort_by(|a, b| a.0.cmp(b.0));
+                Value::Obj(
+                    items
+                        .into_iter()
+                        .map(|(k, l)| {
+                            (
+                                k.clone(),
+                                Value::obj(vec![
+                                    ("x".into(), Value::Num(l.x.round() as f64)),
+                                    ("y".into(), Value::Num(l.y.round() as f64)),
+                                    ("w".into(), Value::Num(l.w.round() as f64)),
+                                    ("h".into(), Value::Num(l.h.round() as f64)),
+                                    ("z".into(), Value::Num(l.z as f64)),
+                                ]),
+                            )
+                        })
+                        .collect(),
+                )
+            },
         ),
     ];
     let path = settings_file();

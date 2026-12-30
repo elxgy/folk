@@ -116,6 +116,7 @@ impl FolkApp {
             last_ctx_slots: self.server.slots,
             last_ctx_base_url: self.server.last_ctx_window_base.clone(),
             last_ctx_model: self.server.last_ctx_window_model.clone(),
+            floating_widgets: self.rp.floating_widgets.clone(),
         }
     }
 
@@ -250,16 +251,20 @@ impl FolkApp {
         }
         let v = self.settings.search_url_field.trim().to_string();
         if v.is_empty() {
-            if !self.cfg.search_url.is_empty() {
-                self.cfg.search_url.clear();
+            let def = agent::DEFAULT_SEARXNG_URL.to_string();
+            if self.cfg.search_url != def {
+                self.cfg.search_url = def.clone();
+                self.start_searxng_probe();
                 changed = true;
             }
+            self.settings.search_url_field = def;
         } else if folk::agent::validate_web_url(&v).is_err() {
             errors.push("Search URL must be a valid http:// or https:// URL".into());
             self.settings.search_url_field = self.cfg.search_url.clone();
         } else if v != self.cfg.search_url {
             self.cfg.search_url = v;
             changed = true;
+            self.start_searxng_probe();
         }
         let v = self.settings.search_api_key_field.trim().to_string();
         if v != self.cfg.search_api_key {
@@ -291,18 +296,27 @@ impl FolkApp {
             self.settings.workdir_field = current;
         }
         if let Some(proj_key) = self.settings.project.clone() {
-            if self.settings.project_custom_verify {
-                let trimmed = self.settings.project_verify_field.trim().to_string();
-                let next_vc = if trimmed.is_empty() { None } else { Some(trimmed) };
-                let prev_vc = self
-                    .project_settings
-                    .get(&proj_key)
-                    .and_then(|c| c.verify_cmd.clone());
-                if prev_vc != next_vc {
-                    self.project_settings.entry(proj_key).or_default().verify_cmd = next_vc;
-                    self.invalidate_project_caches();
-                    changed = true;
+            let trimmed = self.settings.project_verify_field.trim().to_string();
+            let prev_vc = self
+                .project_settings
+                .get(&proj_key)
+                .and_then(|c| c.verify_cmd.clone());
+            let next_vc = if trimmed.is_empty() {
+                if self.settings.project_custom_verify {
+                    None
+                } else {
+                    prev_vc.clone()
                 }
+            } else {
+                Some(trimmed)
+            };
+            if prev_vc != next_vc {
+                self.project_settings.entry(proj_key).or_default().verify_cmd = next_vc.clone();
+                self.settings.project_custom_verify = next_vc
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v != "auto" && v != "off");
+                self.invalidate_project_caches();
+                changed = true;
             }
         }
         if changed && !self.demo.mode {
@@ -315,6 +329,7 @@ impl FolkApp {
                 Err(e) => self.toast(&format!("Could not save settings: {e}"), true),
             }
             if base_changed {
+                self.reset_server_caps();
                 self.start_probe(&self.cfg.base_url.clone(), false, "");
             }
         } else if workdir_saved && errors.is_empty() {
@@ -325,11 +340,62 @@ impl FolkApp {
         }
     }
 
+    pub(crate) fn reset_server_caps(&mut self) {
+        self.server.ok = false;
+        self.server.probed_once = false;
+        self.server.health = None;
+        self.server.ctx_window = 0;
+        self.server.slots = 0;
+        self.server.slots_busy = None;
+        self.server.probed_models.clear();
+        self.server.probed_efforts.clear();
+        self.server.last_ctx_window_base.clear();
+        self.server.last_ctx_window_model.clear();
+    }
+
+    /// Return `(busy_slots, total_slots)` combining live server `/slots` telemetry with
+    /// active local agent runs and running subagents across all sessions.
+    pub(crate) fn live_slot_usage(&self) -> (usize, usize) {
+        let total = self.server.slots;
+        let mut local_busy = 0usize;
+        for run in self.runs.values() {
+            let sub_busy = run
+                .live_subagents
+                .iter()
+                .filter(|s| s.status == SubagentState::Running)
+                .count();
+            if sub_busy > 0 {
+                local_busy += sub_busy;
+            } else if run.pending_question.is_none()
+                && run.pending_oracle.is_none()
+                && run.pending_bash.is_none()
+                && run.live_tool_cmd.is_none()
+            {
+                local_busy += 1;
+            }
+        }
+        let combined = self
+            .server
+            .slots_busy
+            .map(|server_busy| server_busy.max(local_busy))
+            .unwrap_or(local_busy);
+        let busy = if total > 0 {
+            combined.min(total)
+        } else {
+            combined
+        };
+        (busy, total)
+    }
+
     pub(crate) fn apply_preset_entry(&mut self, p: &PresetEntry) {
+        let base_changed = self.cfg.base_url != p.base_url;
         self.cfg.base_url = p.base_url.clone();
         self.cfg.model = p.model.clone();
         self.settings.base_url_field = self.cfg.base_url.clone();
         self.settings.model_field = self.cfg.model.clone();
+        if base_changed {
+            self.reset_server_caps();
+        }
         if let Err(e) = save_settings(&self.settings_snapshot()) {
             self.toast(&format!("Could not save settings: {e}"), true);
         }
@@ -363,23 +429,25 @@ impl FolkApp {
                 Duration::from_millis(1200),
                 api_key.as_deref(),
             );
+            let live_slots = if agent::is_local_url(&base) {
+                agent::fetch_slot_status_timeout(
+                    &base,
+                    Duration::from_millis(1200),
+                    api_key.as_deref(),
+                )
+            } else {
+                None
+            };
             let result = agent::fetch_models_with_key(&base, api_key.as_deref()).map(|mut models| {
-                let probed_slots = models
-                    .iter()
-                    .find(|x| x.loaded && x.slots > 0)
-                    .or_else(|| models.iter().find(|x| x.slots > 0))
-                    .map(|x| x.slots)
+                let fallback_total = live_slots
+                    .map(|s| s.total)
+                    .filter(|&n| n > 0)
+                    .or_else(|| health.as_ref().and_then(|h| h.slots_total))
                     .unwrap_or(0);
-                if probed_slots == 0 && agent::is_local_url(&base) {
-                    if let Some(n) = agent::fetch_slots_timeout(
-                        &base,
-                        Duration::from_millis(1200),
-                        api_key.as_deref(),
-                    ) {
-                        for item in &mut models {
-                            if item.slots == 0 {
-                                item.slots = n;
-                            }
+                if fallback_total > 0 {
+                    for item in &mut models {
+                        if item.slots == 0 {
+                            item.slots = fallback_total;
                         }
                     }
                 }
@@ -415,6 +483,7 @@ impl FolkApp {
                 previous,
                 label,
                 health,
+                slot_status: live_slots,
                 result,
             });
             wake.notify();
@@ -445,6 +514,41 @@ impl FolkApp {
                 }),
                 other => agent::basalt_control(&base, other, api_key.as_deref())
                     .map(|st| format!("Basalt: {st}")),
+            };
+            let _ = tx.send(res);
+            wake.notify();
+        });
+    }
+
+    pub(crate) fn start_searxng_probe(&mut self) {
+        if self.searxng.probe_pending {
+            return;
+        }
+        self.searxng.probe_pending = true;
+        let url = agent::normalized_searxng_url(&self.cfg.search_url);
+        let tx = self.searxng.probe_tx.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            let st = agent::searxng_status(&url);
+            let _ = tx.send(st);
+            wake.notify();
+        });
+    }
+
+    pub(crate) fn trigger_searxng_action(&mut self, action: &'static str) {
+        if self.searxng.action_pending.is_some() {
+            return;
+        }
+        self.searxng.action_pending = Some(action);
+        let url = agent::normalized_searxng_url(&self.cfg.search_url);
+        let tx = self.searxng.action_tx.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            let res = match action {
+                "install" | "start" => agent::start_searxng(&url, true, None),
+                "stop" => agent::stop_searxng(),
+                "remove" => agent::remove_searxng_data(),
+                other => Err(format!("unknown SearXNG action: {other}")),
             };
             let _ = tx.send(res);
             wake.notify();
@@ -485,13 +589,19 @@ impl FolkApp {
                 }
             }
             self.server.ok = false;
+            self.server.slots_busy = None;
             self.server.next_auto_probe = now + Duration::from_millis(1500);
             return;
         }
         match d.result {
             Ok((models, ctx)) => {
                 self.server.ok = true;
-                self.server.next_auto_probe = now + PROBE_REFRESH_ONLINE;
+                self.server.next_auto_probe = now
+                    + if self.runs.is_empty() {
+                        PROBE_REFRESH_ONLINE
+                    } else {
+                        PROBE_REFRESH_ACTIVE
+                    };
                 self.server.probed_models = models.clone();
                 let Some(m) = models
                     .iter()
@@ -499,6 +609,7 @@ impl FolkApp {
                     .or_else(|| models.first())
                     .cloned()
                 else {
+                    self.server.slots_busy = None;
                     if !d.label.is_empty() {
                         self.toast(&format!("{prefix}Server at {} lists no models", d.base), true);
                     }
@@ -533,10 +644,38 @@ impl FolkApp {
                     self.server.last_ctx_window_base = d.base.clone();
                     self.server.last_ctx_window_model = m.id.clone();
                 }
-                if m.slots > 0 && self.server.slots != m.slots {
-                    self.server.slots = m.slots;
+                let reported_slots = d
+                    .slot_status
+                    .map(|s| s.total)
+                    .filter(|&n| n > 0)
+                    .or_else(|| d.health.as_ref().and_then(|h| h.slots_total))
+                    .unwrap_or(m.slots);
+                if reported_slots > 0 {
+                    if self.server.slots != reported_slots {
+                        self.server.slots = reported_slots;
+                        win_changed = true;
+                    }
+                } else if !agent::is_local_url(&d.base) && self.server.slots != 0 {
+                    self.server.slots = 0;
                     win_changed = true;
                 }
+                let asleep_or_unloaded = self.server.health.as_ref().is_some_and(|h| {
+                    h.asleep || (h.is_basalt && !h.loaded && !h.loading && !h.starting)
+                });
+                self.server.slots_busy = if asleep_or_unloaded {
+                    None
+                } else {
+                    d.slot_status
+                        .and_then(|s| s.busy)
+                        .or_else(|| d.health.as_ref().and_then(|h| h.slots_busy))
+                        .map(|b| {
+                            if self.server.slots > 0 {
+                                b.min(self.server.slots)
+                            } else {
+                                b
+                            }
+                        })
+                };
                 let slots_tag = if self.server.slots > 0 {
                     format!(
                         " · {} slot{}",
@@ -578,6 +717,7 @@ impl FolkApp {
             }
             Err(e) => {
                 self.server.ok = false;
+                self.server.slots_busy = None;
                 self.server.next_auto_probe = now + PROBE_RETRY_OFFLINE;
                 self.server.model = self.cfg.model.clone();
                 if !d.label.is_empty() {

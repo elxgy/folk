@@ -3,14 +3,30 @@
 use crate::gui::app::AddProjectOrigin;
 use crate::gui::persistence::project_name;
 use crate::gui::root::FolkRoot;
-use crate::gui::theme::{icon, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL, UI_FONT};
-use crate::gui::ui_kit::{btn_compact, hairline_h, monogram_tile, popover_card};
+use crate::gui::theme::{
+    icon, spx as px, with_alpha, Ico, Theme, T_CAPTION, T_MICRO, T_SMALL, UI_FONT,
+};
+use crate::gui::ui_kit::{
+    btn_compact, hairline_h, monogram_tile, popover_card, ScrollbarTarget,
+};
 use folk::agent;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{
+    anchored, div, point, prelude::*, Anchor, AnyElement, Context, Edges, Focusable, FontWeight,
+    SharedString,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PickerEntry {
+    NoProject,
+    Project(String),
+}
 
 impl FolkRoot {
     pub(crate) fn render_floating_popovers(
         &mut self,
+        rp_shown: bool,
+        rp_w: f32,
+        vw: f32,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -34,17 +50,23 @@ impl FolkRoot {
             );
 
         if self.app.composer.model_menu_open {
-            layer = layer.child(self.render_model_popover(t, cx));
+            layer = layer.child(self.render_model_popover(rp_shown, rp_w, t, cx));
         } else if self.app.composer.loop_menu_open {
-            layer = layer.child(self.render_loop_popover(t, cx));
+            layer = layer.child(self.render_loop_popover(rp_shown, rp_w, vw, t, cx));
         } else if self.app.picker.open {
-            layer = layer.child(self.render_project_picker_popover(t, cx));
+            layer = layer.child(self.render_project_picker_popover(rp_shown, rp_w, t, cx));
         }
 
         Some(layer.into_any_element())
     }
 
-    fn render_model_popover(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_model_popover(
+        &mut self,
+        rp_shown: bool,
+        rp_w: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let is_local = agent::is_local_url(&self.app.cfg.base_url);
         let h_opt = self.app.server.health.clone();
         let b_loading = h_opt.as_ref().map(|h| h.loading || h.starting).unwrap_or(false);
@@ -87,8 +109,8 @@ impl FolkRoot {
 
         let mut seg = div()
             .w_full()
-            .h(px(30.0))
-            .p(px(2.0))
+            .h(px(32.0))
+            .p(px(3.0))
             .rounded(px(t.r_ctrl))
             .bg(t.bg)
             .flex()
@@ -199,10 +221,21 @@ impl FolkRoot {
             if probed.len() > 5 {
                 card = card.child(
                     div()
-                        .id("mm-models-scroll")
-                        .max_h(px(160.0))
-                        .overflow_y_scroll()
-                        .child(mlist),
+                        .relative()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("mm-models-scroll")
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_model_models)
+                                .pr(px(10.0))
+                                .child(mlist),
+                        )
+                        .when_some(
+                            self.render_vscrollbar(ScrollbarTarget::ModelModels, t, cx),
+                            |d, sb| d.child(sb),
+                        ),
                 );
             } else {
                 card = card.child(mlist);
@@ -269,10 +302,21 @@ impl FolkRoot {
             if presets.len() > 4 {
                 card = card.child(
                     div()
-                        .id("mm-presets-scroll")
-                        .max_h(px(130.0))
-                        .overflow_y_scroll()
-                        .child(plist),
+                        .relative()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("mm-presets-scroll")
+                                .max_h(px(130.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_model_presets)
+                                .pr(px(10.0))
+                                .child(plist),
+                        )
+                        .when_some(
+                            self.render_vscrollbar(ScrollbarTarget::ModelPresets, t, cx),
+                            |d, sb| d.child(sb),
+                        ),
                 );
             } else {
                 card = card.child(plist);
@@ -290,8 +334,17 @@ impl FolkRoot {
             } else if b_unloaded {
                 "Basalt · Unloaded".to_string()
             } else if self.app.server.ok {
-                let slots_s = if self.app.server.slots > 0 {
-                    format!(" · {} slots", self.app.server.slots)
+                let (busy, total) = self.app.live_slot_usage();
+                let slots_s = if total > 0 {
+                    if busy > 0 {
+                        let avail = total.saturating_sub(busy);
+                        format!(" · {avail}/{total} slots free")
+                    } else {
+                        format!(
+                            " · {total} slot{}",
+                            if total == 1 { "" } else { "s" }
+                        )
+                    }
                 } else {
                     String::new()
                 };
@@ -299,10 +352,17 @@ impl FolkRoot {
             } else {
                 "Basalt · Stopped".to_string()
             };
-            let mut brow = div().flex().items_center().gap(px(6.0));
-            if !self.app.server.ok && !b_loading {
+            let mut brow = div().flex().flex_wrap().items_center().gap(px(8.0));
+            if !self.app.server.ok && !b_loading && !b_asleep && !b_unloaded {
                 brow = brow.child(
-                    btn_compact("mm-b-start", "Start", None, true, t).on_mouse_down(
+                    btn_compact(
+                        "mm-b-start",
+                        if b_pending { "Working…" } else { "Start Basalt" },
+                        None,
+                        true,
+                        t,
+                    )
+                    .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -311,9 +371,9 @@ impl FolkRoot {
                         }),
                     ),
                 );
-            } else {
-                if b_asleep || b_unloaded {
-                    brow = brow.child(
+            } else if b_asleep {
+                brow = brow
+                    .child(
                         btn_compact("mm-b-wake", "Wake", None, true, t).on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -322,7 +382,73 @@ impl FolkRoot {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(
+                        btn_compact("mm-b-stop", "Stop", None, false, t).on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.app.trigger_basalt_action("stop");
+                                cx.notify();
+                            }),
+                        ),
                     );
+            } else if b_unloaded {
+                brow = brow
+                    .child(
+                        btn_compact("mm-b-load", "Load model", None, true, t).on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.app.trigger_basalt_action("load");
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        btn_compact("mm-b-stop", "Stop", None, false, t).on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.app.trigger_basalt_action("stop");
+                                cx.notify();
+                            }),
+                        ),
+                    );
+            } else if b_loading {
+                brow = brow.child(
+                    btn_compact("mm-b-stop", "Stop", None, false, t).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app.trigger_basalt_action("stop");
+                            cx.notify();
+                        }),
+                    ),
+                );
+            } else {
+                if b_is_basalt {
+                    brow = brow
+                        .child(
+                            btn_compact("mm-b-sleep", "Sleep", None, false, t).on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.app.trigger_basalt_action("sleep");
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            btn_compact("mm-b-unload", "Unload", None, false, t).on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.app.trigger_basalt_action("unload");
+                                    cx.notify();
+                                }),
+                            ),
+                        );
                 }
                 brow = brow.child(
                     btn_compact(
@@ -383,11 +509,16 @@ impl FolkRoot {
                 ),
         );
 
-        let right_offset = if self.app.rp.open {
-            self.app.rp.width.unwrap_or(384.0) + 18.0
-        } else {
-            18.0
-        };
+        if let Some(target) = self.model_btn_bounds.get() {
+            return anchored()
+                .attach(target, Anchor::BottomRight)
+                .anchor(Anchor::TopRight)
+                .offset(point(px(0.0), px(6.0)))
+                .snap_to_window_with_margin(Edges::all(px(12.0)))
+                .child(card)
+                .into_any_element();
+        }
+        let right_offset = if rp_shown { rp_w + 18.0 } else { 18.0 };
         div()
             .absolute()
             .top(px(52.0))
@@ -396,7 +527,14 @@ impl FolkRoot {
             .into_any_element()
     }
 
-    fn render_loop_popover(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_loop_popover(
+        &mut self,
+        rp_shown: bool,
+        rp_w: f32,
+        vw: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let wd = self.app.cfg.workdir.clone();
         let (cur_mode, _) = self.app.effective_loop_mode_for(&wd);
         let (verify_lbl, verify_src) = self.app.effective_verify_for(&wd);
@@ -412,8 +550,8 @@ impl FolkRoot {
 
         let mut seg = div()
             .w_full()
-            .h(px(30.0))
-            .p(px(2.0))
+            .h(px(32.0))
+            .p(px(3.0))
             .rounded(px(t.r_ctrl))
             .bg(t.bg)
             .flex()
@@ -439,7 +577,6 @@ impl FolkRoot {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.app.set_active_loop_mode(m);
-                            this.app.composer.loop_menu_open = false;
                             cx.notify();
                         }),
                     )
@@ -457,7 +594,13 @@ impl FolkRoot {
             );
         }
 
-        let card = popover_card(324.0, t)
+        let max_passes = self.app.cfg.loop_cfg.max_passes.clamp(2, 4);
+        let passes_lbl = if cur_mode == agent::LoopMode::Race {
+            "Candidates"
+        } else {
+            "Max passes"
+        };
+        let mut card = popover_card(324.0, t)
             .id("loop-popover-card")
             .p(px(12.0))
             .font_family(UI_FONT)
@@ -489,6 +632,7 @@ impl FolkRoot {
             .child(seg)
             .child(
                 div()
+                    .min_h(px(46.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -502,16 +646,93 @@ impl FolkRoot {
                     .child(
                         div()
                             .text_size(px(T_CAPTION))
+                            .line_height(px(16.5))
                             .text_color(t.muted)
                             .child(cur_mode.description()),
                     ),
             );
 
-        let left_offset = if self.app.side.open {
-            self.app.side.width + 64.0
+        if cur_mode != agent::LoopMode::Off {
+            let mut p_row = div()
+                .pt(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(t.muted)
+                        .child(passes_lbl),
+                );
+            let mut pills = div()
+                .h(px(28.0))
+                .p(px(3.0))
+                .rounded(px(t.r_ctrl))
+                .bg(t.bg)
+                .flex()
+                .items_center()
+                .gap(px(2.0));
+            for n in [2usize, 3, 4] {
+                let on = max_passes == n;
+                pills = pills.child(
+                    div()
+                        .id(SharedString::from(format!("lm-pass-{n}")))
+                        .w(px(28.0))
+                        .h_full()
+                        .rounded(px(t.r_chip))
+                        .cursor_pointer()
+                        .bg(if on { t.sel_side } else { gpui::transparent_black() })
+                        .hover(|s| s.bg(if on { t.sel_side } else { t.hover_side }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.app.cfg.loop_cfg.max_passes = n;
+                                this.app.save_settings_live();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .font_weight(if on {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if on { t.ink } else { t.muted })
+                                .child(SharedString::from(n.to_string())),
+                        ),
+                );
+            }
+            p_row = p_row.child(pills);
+            card = card.child(p_row);
+        }
+
+        if let Some(target) = self.loop_btn_bounds.get() {
+            return anchored()
+                .attach(target, Anchor::TopLeft)
+                .anchor(Anchor::BottomLeft)
+                .offset(point(px(0.0), px(-6.0)))
+                .snap_to_window_with_margin(Edges::all(px(12.0)))
+                .child(card)
+                .into_any_element();
+        }
+        let side_w = if self.app.side.open {
+            self.app.side.width.clamp(240.0, 420.0)
         } else {
-            64.0
+            0.0
         };
+        let center_w = (vw - side_w - if rp_shown { rp_w } else { 0.0 }).max(240.0);
+        let pad_x = if vw < 640.0 { 14.0 } else { 28.0 };
+        let lane_inner = (center_w - pad_x * 2.0).min(self.app.theme_ui.chat_max_w).max(200.0);
+        let lane_left = side_w + (center_w - lane_inner) * 0.5;
+        let max_left = (vw - 340.0).max(16.0);
+        let left_offset = (lane_left + 32.0).clamp(16.0, max_left);
         div()
             .absolute()
             .bottom(px(92.0))
@@ -520,75 +741,222 @@ impl FolkRoot {
             .into_any_element()
     }
 
-    fn render_project_picker_popover(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn filtered_picker_entries(&self) -> Vec<PickerEntry> {
         let q = self.app.picker.query.trim().to_lowercase();
-        let projects: Vec<String> = self
-            .app
-            .projects
-            .iter()
-            .filter(|p| {
-                q.is_empty()
-                    || p.to_lowercase().contains(&q)
-                    || project_name(Some(p)).to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
-        let cur_wd = self.app.cfg.workdir.display().to_string();
+        let mut out = Vec::new();
+        if q.is_empty()
+            || "no project".contains(&q)
+            || "without project".contains(&q)
+            || "scratch".contains(&q)
+            || "general".contains(&q)
+        {
+            out.push(PickerEntry::NoProject);
+        }
+        for p in &self.app.projects {
+            if q.is_empty()
+                || p.to_lowercase().contains(&q)
+                || project_name(Some(p)).to_lowercase().contains(&q)
+            {
+                out.push(PickerEntry::Project(p.clone()));
+            }
+        }
+        out
+    }
 
-        let mut list = div().flex().flex_col().gap(px(2.0));
-        for (i, p) in projects.iter().enumerate() {
-            let active = *p == cur_wd;
-            let pname = project_name(Some(p));
-            let path_pick = p.clone();
+    fn render_project_picker_popover(
+        &mut self,
+        rp_shown: bool,
+        rp_w: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entries = self.filtered_picker_entries();
+        let cur_wd = self.app.cfg.workdir.display().to_string();
+        let no_proj_active = self.app.no_project_active;
+        let sel = self
+            .app
+            .picker
+            .sel
+            .filter(|&idx| idx < entries.len());
+        let has_projects_after_no_proj =
+            entries.len() > 1 && matches!(entries.first(), Some(PickerEntry::NoProject));
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if this.app.picker.sel.take().is_some() {
+                    cx.notify();
+                }
+            }));
+
+        if entries.is_empty() {
             list = list.child(
                 div()
-                    .id(SharedString::from(format!("pp-row-{i}")))
-                    .h(px(34.0))
-                    .px(px(8.0))
-                    .rounded(px(t.r_ctrl))
-                    .cursor_pointer()
-                    .bg(if active { t.sel_side } else { gpui::transparent_black() })
-                    .hover(|s| s.bg(if active { t.sel_side } else { t.hover_side }))
+                    .py(px(14.0))
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.app.picker.open = false;
-                            let _ = this.app.open_new_thread(&path_pick);
-                            cx.notify();
-                        }),
-                    )
-                    .child(monogram_tile(&pname, 18.0, t))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(T_SMALL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink)
-                                    .child(SharedString::from(pname)),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(t.faint)
-                                    .child(SharedString::from(p.clone())),
-                            ),
-                    )
-                    .when(active, |d| d.child(icon(Ico::Check, 13.0, t.link_prose))),
+                    .justify_center()
+                    .text_size(px(T_CAPTION))
+                    .text_color(t.faint)
+                    .child("No matching projects"),
             );
+        } else {
+            for (i, entry) in entries.iter().enumerate() {
+                let highlighted = sel == Some(i);
+                match entry {
+                    PickerEntry::NoProject => {
+                        let active = no_proj_active;
+                        list = list.child(
+                            div()
+                                .id("pp-row-none")
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(t.r_ctrl))
+                                .cursor_pointer()
+                                .bg(if highlighted {
+                                    t.sel_side
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| {
+                                    s.bg(if highlighted {
+                                        t.sel_side
+                                    } else {
+                                        t.hover_side
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.app.picker.open = false;
+                                        this.app.picker.sel = None;
+                                        let _ = this.app.open_new_no_project_thread();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(22.0))
+                                        .rounded(px(t.r_chip))
+                                        .bg(t.chip_subtle)
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(
+                                            Ico::CircleDot,
+                                            12.5,
+                                            if active { t.link_prose } else { t.muted },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(T_SMALL))
+                                                .line_height(px(17.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.ink)
+                                                .child("No project"),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(T_CAPTION))
+                                                .line_height(px(15.0))
+                                                .text_color(t.faint)
+                                                .child("Quick chat without a workspace folder"),
+                                        ),
+                                )
+                                .when(active, |d| d.child(icon(Ico::Check, 13.5, t.link_prose))),
+                        );
+                        if has_projects_after_no_proj {
+                            list = list.child(div().py(px(3.0)).child(hairline_h(t)));
+                        }
+                    }
+                    PickerEntry::Project(p) => {
+                        let active = !no_proj_active && *p == cur_wd;
+                        let pname = project_name(Some(p));
+                        let path_pick = p.clone();
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("pp-row-{i}")))
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(t.r_ctrl))
+                                .cursor_pointer()
+                                .bg(if highlighted {
+                                    t.sel_side
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| {
+                                    s.bg(if highlighted {
+                                        t.sel_side
+                                    } else {
+                                        t.hover_side
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.app.picker.open = false;
+                                        this.app.picker.sel = None;
+                                        let _ = this.app.open_new_thread(&path_pick);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(monogram_tile(&pname, 22.0, t))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(T_SMALL))
+                                                .line_height(px(17.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.ink)
+                                                .child(SharedString::from(pname)),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(T_CAPTION))
+                                                .line_height(px(15.0))
+                                                .text_color(t.faint)
+                                                .child(SharedString::from(p.clone())),
+                                        ),
+                                )
+                                .when(active, |d| d.child(icon(Ico::Check, 13.5, t.link_prose))),
+                        );
+                    }
+                }
+            }
         }
 
-        let card = popover_card(340.0, t)
+        let card = popover_card(360.0, t)
             .id("project-picker-card")
             .p(px(10.0))
             .font_family(UI_FONT)
@@ -598,10 +966,15 @@ impl FolkRoot {
             })
             .child(
                 div()
-                    .h(px(30.0))
+                    .h(px(32.0))
                     .px(px(8.0))
                     .rounded(px(t.r_ctrl))
                     .bg(t.bg)
+                    .border_1()
+                    .border_color(with_alpha(
+                        t.input_border,
+                        if t.is_light { 135 } else { 90 },
+                    ))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -610,28 +983,40 @@ impl FolkRoot {
             )
             .child(
                 div()
-                    .id("pp-scroll")
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .child(list),
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("pp-scroll")
+                            .max_h(px(268.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_picker)
+                            .child(list),
+                    )
+                    .when_some(
+                        self.render_vscrollbar(ScrollbarTarget::ProjectPicker, t, cx),
+                        |d, sb| d.child(sb),
+                    ),
             )
             .child(hairline_h(t))
             .child(
                 div()
                     .id("pp-add")
-                    .h(px(28.0))
-                    .px(px(8.0))
+                    .h(px(32.0))
+                    .px(px(10.0))
                     .rounded(px(t.r_ctrl))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover_side))
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(8.0))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.app.open_add_project(AddProjectOrigin::ProjectPicker);
+                            let fh = this.add_project_input.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
                             cx.notify();
                         }),
                     )
@@ -644,8 +1029,25 @@ impl FolkRoot {
                     ),
             );
 
+        if let Some(target) = self.picker_btn_bounds.get() {
+            return anchored()
+                .attach(target, Anchor::BottomLeft)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(0.0), px(8.0)))
+                .snap_to_window_with_margin(Edges::all(px(12.0)))
+                .child(card)
+                .into_any_element();
+        }
+        let left_pad = if self.app.side.open {
+            self.app.side.width.clamp(240.0, 420.0)
+        } else {
+            0.0
+        };
+        let right_pad = if rp_shown { rp_w } else { 0.0 };
         div()
             .size_full()
+            .pl(px(left_pad))
+            .pr(px(right_pad))
             .flex()
             .items_center()
             .justify_center()

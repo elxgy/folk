@@ -39,6 +39,8 @@ pub(crate) fn pi_models_file() -> PathBuf {
 
 /// Optional one-click import from `~/.pi/agent/models.json`.
 pub(crate) fn atomic_write(path: &Path, data: &[u8], restricted_perms: bool) -> Result<(), String> {
+    use std::io::Write;
+
     let dir = path
         .parent()
         .ok_or_else(|| format!("no parent dir for {}", path.display()))?;
@@ -47,20 +49,43 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8], restricted_perms: bool) -> 
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, data).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+    let nonce = TEMP_FILE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dir.join(format!(
+        ".{name}.tmp.{}.{}.{}",
+        std::process::id(),
+        started,
+        nonce
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     if restricted_perms {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
     #[cfg(not(unix))]
     let _ = restricted_perms;
+    let mut file = options
+        .open(&tmp)
+        .map_err(|err| format!("{}: {}", tmp.display(), err))?;
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {}", tmp.display(), err));
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("{}: {}", path.display(), e)
     })
 }
+
+static TEMP_FILE_NONCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn drafts_file() -> PathBuf {
     folk_dir().join("drafts.json")

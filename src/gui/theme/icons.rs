@@ -1,6 +1,6 @@
 // Crisp embedded Lucide-style SVG icon AssetSource and theme-adaptive GPUI canvas Silver Stamp mark.
 #![allow(dead_code)]
-use super::Theme;
+use super::{spx, Theme};
 use gpui::{
     canvas, div, point, prelude::*, px, svg, AssetSource, Bounds, Hsla, PathBuilder, SharedString,
     Svg,
@@ -17,7 +17,10 @@ pub(crate) enum Ico {
     X,
     Refresh,
     ArrowUp,
+    SendArrowT3,
+    CornerUpRight,
     Square,
+    StopT3,
     Search,
     Panel,
     Sidebar,
@@ -49,6 +52,8 @@ pub(crate) enum Ico {
     Terminal,
     Globe,
     MoreHorizontal,
+    Detach,
+    Dock,
 }
 
 impl Ico {
@@ -62,7 +67,10 @@ impl Ico {
             Ico::X => "icons/x.svg",
             Ico::Refresh => "icons/refresh.svg",
             Ico::ArrowUp => "icons/arrow_up.svg",
+            Ico::SendArrowT3 => "icons/send_arrow_t3.svg",
+            Ico::CornerUpRight => "icons/corner_up_right.svg",
             Ico::Square => "icons/square.svg",
+            Ico::StopT3 => "icons/stop_t3.svg",
             Ico::Search => "icons/search.svg",
             Ico::Panel => "icons/panel.svg",
             Ico::Sidebar => "icons/sidebar.svg",
@@ -94,6 +102,8 @@ impl Ico {
             Ico::Terminal => "icons/terminal.svg",
             Ico::Globe => "icons/globe.svg",
             Ico::MoreHorizontal => "icons/more_horizontal.svg",
+            Ico::Detach => "icons/detach.svg",
+            Ico::Dock => "icons/dock.svg",
         }
     }
 }
@@ -101,7 +111,7 @@ impl Ico {
 pub(crate) fn icon(kind: Ico, size: f32, color: Hsla) -> Svg {
     svg()
         .path(kind.path())
-        .size(px(size))
+        .size(spx(size))
         .flex_shrink_0()
         .text_color(color)
 }
@@ -117,6 +127,25 @@ pub(crate) struct FolkAssets;
 
 impl AssetSource for FolkAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        // Exact T3 Code SVG assets with their native viewBoxes / stroke weights.
+        match path {
+            "icons/stop_t3.svg" => {
+                return Ok(Some(Cow::Borrowed(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\" viewBox=\"0 0 12 12\" fill=\"#000\" stroke=\"none\"><rect x=\"2\" y=\"2\" width=\"8\" height=\"8\" rx=\"1.5\"/></svg>",
+                )));
+            }
+            "icons/send_arrow_t3.svg" => {
+                return Ok(Some(Cow::Borrowed(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\" fill=\"none\"><path d=\"M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5\" stroke=\"#000\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+                )));
+            }
+            "icons/loader_circle.svg" => {
+                return Ok(Some(Cow::Borrowed(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#000\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-6.219-8.56\"/></svg>",
+                )));
+            }
+            _ => {}
+        }
         let body = match path {
             "icons/chev_left.svg" => "<path d=\"m15 18-6-6 6-6\"/>",
             "icons/chev_right.svg" => "<path d=\"m9 18 6-6-6-6\"/>",
@@ -126,6 +155,7 @@ impl AssetSource for FolkAssets {
             "icons/x.svg" => "<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>",
             "icons/refresh.svg" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
             "icons/arrow_up.svg" => "<path d=\"m5 12 7-7 7 7\"/><path d=\"M12 19V5\"/>",
+            "icons/corner_up_right.svg" => "<polyline points=\"15 14 20 9 15 4\"/><path d=\"M4 20v-7a4 4 0 0 1 4-4h12\"/>",
             "icons/square.svg" => "<rect width=\"12\" height=\"12\" x=\"6\" y=\"6\" rx=\"2\" fill=\"#000\" stroke=\"none\"/>",
             "icons/search.svg" => "<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-3.5-3.5\"/>",
             "icons/panel.svg" => "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M15 3v18\"/>",
@@ -158,6 +188,8 @@ impl AssetSource for FolkAssets {
             "icons/terminal.svg" => "<polyline points=\"4 17 10 11 4 5\"/><line x1=\"12\" x2=\"20\" y1=\"19\" y2=\"19\"/>",
             "icons/globe.svg" => "<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18\"/><path d=\"M12 3a14 14 0 0 1 0 18\"/><path d=\"M12 3a14 14 0 0 0 0 18\"/>",
             "icons/more_horizontal.svg" => "<circle cx=\"5\" cy=\"12\" r=\"1.45\" fill=\"#000\" stroke=\"none\"/><circle cx=\"12\" cy=\"12\" r=\"1.45\" fill=\"#000\" stroke=\"none\"/><circle cx=\"19\" cy=\"12\" r=\"1.45\" fill=\"#000\" stroke=\"none\"/>",
+            "icons/detach.svg" => "<path d=\"M15 3h6v6\"/><path d=\"M10 14 21 3\"/><path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"/>",
+            "icons/dock.svg" => "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M15 3v18\"/><path d=\"m8 9 3 3-3 3\"/>",
             _ => return Ok(None),
         };
         Ok(Some(Cow::Owned(svg_wrap(body))))
@@ -172,10 +204,10 @@ impl AssetSource for FolkAssets {
 pub(crate) fn folk_mark(t: Theme, sz: f32) -> impl IntoElement {
     let radius = (sz * 15.0 / 64.0).round().max(3.0);
     div()
-        .w(px(sz))
-        .h(px(sz))
+        .w(spx(sz))
+        .h(spx(sz))
         .flex_shrink_0()
-        .rounded(px(radius))
+        .rounded(spx(radius))
         .bg(t.mark_bg)
         .border_1()
         .border_color(t.mark_border)

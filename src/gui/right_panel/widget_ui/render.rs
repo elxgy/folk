@@ -5,10 +5,11 @@ use super::data::Data;
 use super::svg::render_svg_element;
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
-    with_alpha, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_PROSE, T_SMALL, T_TITLE, T_UI, UI_FONT,
+    spx as px, with_alpha, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_PROSE, T_SMALL, T_TITLE, T_UI,
+    UI_FONT,
 };
 use folk::json::Value;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, AnyElement, Context, FontWeight, SharedString};
 
 #[derive(Clone, Debug)]
 pub(crate) enum NativeAction {
@@ -190,6 +191,10 @@ fn render_node(
                                     on_action,
                                 )),
                         );
+                    }
+                    // Keep trailing incomplete rows aligned to the same column width
+                    for _ in chunk.len()..cols {
+                        r = r.child(div().flex_1().min_w_0());
                     }
                     outer = outer.child(r);
                 }
@@ -392,7 +397,7 @@ fn render_node(
         }
         "divider" => div()
             .w_full()
-            .h(px(1.0))
+            .h(gpui::px(1.0))
             .my(px(2.0))
             .bg(t.hair)
             .into_any_element(),

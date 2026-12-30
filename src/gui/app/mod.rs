@@ -60,6 +60,7 @@ pub(crate) struct ProbeDone {
     pub(crate) previous: String,
     pub(crate) label: String,
     pub(crate) health: Option<agent::ServerHealth>,
+    pub(crate) slot_status: Option<agent::SlotStatus>,
     pub(crate) result: Result<(Vec<agent::ModelInfo>, usize), String>,
 }
 
@@ -89,6 +90,7 @@ pub(crate) struct ToastEntry {
 #[derive(Clone)]
 pub(crate) enum PaletteAction {
     NewThread,
+    NewThreadNoProject,
     ToggleSidebar,
     ToggleRightPanel,
     ToggleChangesView,
@@ -219,9 +221,10 @@ pub(crate) struct ActiveRun {
 }
 
 pub(crate) const PROBE_RETRY_OFFLINE: Duration = Duration::from_secs(2);
+pub(crate) const PROBE_REFRESH_ACTIVE: Duration = Duration::from_secs(2);
 pub(crate) const PROBE_REFRESH_ONLINE: Duration = Duration::from_secs(20);
 pub(crate) const FILE_INDEX_CAP: usize = 2000;
-pub(crate) const FILE_INDEX_TTL: Duration = Duration::from_secs(5);
+pub(crate) const FILE_INDEX_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) fn mtime_of(p: &Path) -> Option<SystemTime> {
     fs::metadata(p).and_then(|m| m.modified()).ok()
@@ -333,6 +336,7 @@ pub(crate) struct FolkApp {
     pub(crate) last_timings: TurnTimings,
 
     // Workspace projects, sessions & background runs
+    pub(crate) no_project_active: bool,
     pub(crate) default_project: String,
     pub(crate) projects: Vec<String>,
     pub(crate) project_settings: HashMap<String, agent::ProjectConfig>,
@@ -360,6 +364,7 @@ pub(crate) struct FolkApp {
     pub(crate) caches: UiCaches,
     pub(crate) settings: SettingsUiState,
     pub(crate) oracle: OracleUiState,
+    pub(crate) searxng: SearxngUiState,
     pub(crate) widget_editor: WidgetEditorState,
     pub(crate) commit: CommitModalState,
     pub(crate) add_project: AddProjectState,
@@ -390,17 +395,6 @@ impl FolkApp {
         let v = read();
         self.caches.io.insert(key, (Instant::now(), v.clone()));
         v
-    }
-
-    pub(crate) fn has_active_spinner(&self) -> bool {
-        !self.runs.is_empty()
-            || self.server.probe_pending
-            || self.server.basalt_action_pending
-            || self.oracle.probe_pending
-            || self.commit.draft_pending
-            || self.widget_editor.test_pending
-            || !self.rp.list_pending.is_empty()
-            || self.rp.native_widgets.has_pending()
     }
 
     pub(crate) fn has_any_modal(&self) -> bool {

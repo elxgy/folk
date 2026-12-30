@@ -2,17 +2,22 @@
 // matching panel controls (`Terminal`, `Panel`), and resizable borderless `t.side` rail.
 pub(crate) mod changes;
 pub(crate) mod files;
+pub(crate) mod floating;
 pub(crate) mod git_data;
 pub(crate) mod goal;
 pub(crate) mod overview;
+pub(crate) mod subagents;
+mod tasks;
+mod session_file;
+pub(crate) use session_file::SessionFile;
 pub(crate) mod widget_render;
 pub(crate) mod widget_ui;
 
 use crate::gui::app::{FolkApp, RpTab};
 use crate::gui::root::FolkRoot;
-use crate::gui::theme::{icon, Ico, Theme, T_MICRO, UI_FONT};
-use crate::gui::ui_kit::icon_btn;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use crate::gui::theme::{icon, spx as px, Ico, Theme, T_MICRO, UI_FONT};
+use crate::gui::ui_kit::{folk_tooltip, icon_btn, ScrollbarTarget};
+use gpui::{div, prelude::*, AnyElement, Context, FontWeight, SharedString};
 
 pub(crate) const RP_DEFAULT_W: f32 = 384.0;
 pub(crate) const RP_MIN_W: f32 = 320.0;
@@ -98,7 +103,11 @@ impl FolkRoot {
             .filter(|(sd, _, _, _)| self.app.cfg.session_dir.as_ref() == Some(sd))
             .map(|(_, _, wts, rcs)| wts.len() + rcs.len())
             .unwrap_or(0);
-        let changes_badge = chg_files + art_n;
+        let changes_badge = if self.app.no_project_active {
+            0
+        } else {
+            chg_files + art_n
+        };
         let widgets_unseen = self.app.rp.widgets_unseen;
         let show_icons = width >= 352.0;
         let show_term = width >= 310.0;
@@ -113,7 +122,7 @@ impl FolkRoot {
                        cx: &mut Context<Self>| {
             let fg = if active { t.ink } else { t.muted };
             let ico_col = if active { t.ink } else { t.faint };
-            let pad_x = if show_icons { 8.0 } else { 7.0 };
+            let pad_x = if show_icons { 8.0 } else { 6.5 };
             div()
                 .id(id)
                 .h(px(28.0))
@@ -171,12 +180,12 @@ impl FolkRoot {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(if width < 330.0 { 6.0 } else { 10.0 }))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(if width < 330.0 { 2.0 } else { 4.0 }))
                     .min_w_0()
                     .child(tab_btn(
                         "rp-t-ov",
@@ -213,11 +222,12 @@ impl FolkRoot {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(6.0))
                     .flex_shrink_0()
                     .when(show_term, |d| {
                         d.child(
                             icon_btn("rp-term", Ico::Terminal, 28.0, 14.5, false, false, t)
+                                .tooltip(folk_tooltip("Open workspace in terminal"))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -231,6 +241,7 @@ impl FolkRoot {
                     })
                     .child(
                         icon_btn("rp-hide", Ico::Panel, 28.0, 15.0, false, false, t)
+                            .tooltip(folk_tooltip("Hide workspace panel (Ctrl+Shift+B)"))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -242,10 +253,47 @@ impl FolkRoot {
                     ),
             );
 
-        let body = match tab {
-            RpTab::Overview => self.render_rp_overview(t, cx),
-            RpTab::Files => self.render_rp_files(t, cx),
-            RpTab::Changes => self.render_rp_changes(t, cx),
+        let panel_body: AnyElement = if tab == RpTab::Files {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_rp_files(t, cx))
+                .into_any_element()
+        } else {
+            let body = match tab {
+                RpTab::Overview => self.render_rp_overview(t, cx),
+                RpTab::Changes => self.render_rp_changes(t, cx),
+                RpTab::Files => unreachable!(),
+            };
+            let (scroll_id, scroll_target, scroll) = if tab == RpTab::Changes {
+                (
+                    "rp-scroll-changes",
+                    ScrollbarTarget::RightPanelChanges,
+                    &self.scroll_rp_changes,
+                )
+            } else {
+                (
+                    "rp-scroll-overview",
+                    ScrollbarTarget::RightPanel,
+                    &self.scroll_rp,
+                )
+            };
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id(scroll_id)
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(body),
+                )
+                .when_some(self.render_vscrollbar(scroll_target, t, cx), |d, sb| {
+                    d.child(sb)
+                })
+                .into_any_element()
         };
 
         div()
@@ -254,19 +302,13 @@ impl FolkRoot {
             .h_full()
             .flex_shrink_0()
             .bg(t.side)
+            .border_l_1()
+            .border_color(t.hair)
             .font_family(UI_FONT)
             .flex()
             .flex_col()
             .child(top_bar)
-            .child(
-                div()
-                    .id("rp-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_rp)
-                    .child(body),
-            )
+            .child(panel_body)
             .into_any_element()
     }
 }

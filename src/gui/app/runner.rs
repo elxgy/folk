@@ -98,7 +98,11 @@ impl FolkApp {
             cfg.server_slots = self.server.slots;
         }
         cfg.session_dir = Some(sd.to_path_buf());
-        if let Some(cwd) = session_cwd(sd) {
+        let is_no_proj = session_is_no_project(sd)
+            || (self.no_project_active && self.cfg.session_dir.as_deref() == Some(sd));
+        if is_no_proj {
+            cfg.workdir = ensure_scratch_workdir();
+        } else if let Some(cwd) = session_cwd(sd) {
             if let Ok(c) = fs::canonicalize(&cwd) {
                 if c.is_dir() {
                     cfg.workdir = c;
@@ -112,7 +116,9 @@ impl FolkApp {
             self.effective_loop_mode_for(&cfg.workdir).0
         };
         cfg.reasoning_effort = self.effective_reasoning_effort_for(&cfg.workdir).0;
-        if cfg.loop_cfg.verify_cmd.trim().is_empty() {
+        if is_no_proj {
+            cfg.loop_cfg.verify_cmd = "off".to_string();
+        } else if cfg.loop_cfg.verify_cmd.trim().is_empty() {
             let key = Self::canonical_project_key(&cfg.workdir);
             if let Some(vc) = self
                 .project_settings
@@ -160,13 +166,11 @@ impl FolkApp {
         } else if sync_active_ui {
             self.composer.last_prompt = Some(task.clone());
         }
-        // Ensure CLI / `--demo --session` runs always persist canonical `cwd` and
-        // a clean title in meta.json so the sidebar groups them under their project.
-        let need_cwd = session_cwd(sd).is_none();
+        // Ensure CLI / `--demo --session` runs always persist canonical `cwd` (or `no_project`)
+        // and a clean title in meta.json so the sidebar groups them properly.
+        let need_cwd = !is_no_proj && session_cwd(sd).is_none();
         let need_title = session_title(sd).is_none();
         if need_cwd || need_title {
-            let canon_wd = fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
-            let wd_str = canon_wd.display().to_string();
             let title_seed = if need_title {
                 let title_src = format_widget_request_display(&task);
                 let first_line = title_src
@@ -184,9 +188,17 @@ impl FolkApp {
             } else {
                 session_title(sd).unwrap_or_else(|| "New thread".to_string())
             };
-            write_session_meta_title(sd, &canon_wd, &title_seed);
-            ensure_project(&mut self.projects, &wd_str);
-            self.side.expanded_projects.insert(wd_str);
+            if is_no_proj {
+                write_session_meta_no_project(sd, &title_seed);
+                self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+            } else {
+                let canon_wd =
+                    fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+                let wd_str = canon_wd.display().to_string();
+                write_session_meta_title(sd, &canon_wd, &title_seed);
+                ensure_project(&mut self.projects, &wd_str);
+                self.side.expanded_projects.insert(wd_str);
+            }
             self.sessions = load_sessions(self.cfg.session_dir.as_deref());
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -203,6 +215,34 @@ impl FolkApp {
         } else {
             self.read_session_context_state(sd)
         };
+        let transcript_path = sd.join("transcript.json");
+        let initial = agent::load_or_init_messages_with_attachments(
+            &transcript_path,
+            &cfg.workdir,
+            task.clone(),
+            &attachments,
+            !echo_user,
+            cfg.oracle.is_enabled(),
+            true,
+        );
+        let init_tool_tok = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+        let init_bd = agent::wire_context_breakdown(&initial, init_tool_tok);
+        let (init_tokens, init_measured, init_breakdown) = if init_bd.total() > 0 {
+            let est_total = if seed_ctx.tokens > 0 {
+                let delta = init_bd.total().saturating_sub(seed_ctx.breakdown.total());
+                seed_ctx.tokens.saturating_add(delta)
+            } else {
+                init_bd.total()
+            };
+            (est_total, false, init_bd)
+        } else {
+            (seed_ctx.tokens, seed_ctx.measured, seed_ctx.breakdown)
+        };
+        if sync_active_ui && init_tokens > 0 {
+            self.rp.ctx_tokens = init_tokens;
+            self.rp.ctx_measured = init_measured;
+            self.rp.ctx_breakdown = init_breakdown;
+        }
         let run = ActiveRun {
             rx,
             steer_tx,
@@ -219,28 +259,19 @@ impl FolkApp {
             tok_chars: 0,
             first_tok_at: None,
             last_tok_s: None,
-            ctx_tokens: seed_ctx.tokens,
-            ctx_measured: seed_ctx.measured,
-            ctx_breakdown: seed_ctx.breakdown,
+            ctx_tokens: init_tokens,
+            ctx_measured: init_measured,
+            ctx_breakdown: init_breakdown,
             last_timings: seed_ctx.timings,
             lines_cache,
             queued: Vec::new(),
-            last_prompt: task.clone(),
+            last_prompt: task,
             pending_question: None,
             pending_oracle: None,
             pending_bash: None,
         };
         self.runs.insert(sd.to_path_buf(), run);
-        let transcript_path = sd.join("transcript.json");
-        let initial = agent::load_or_init_messages_with_attachments(
-            &transcript_path,
-            &cfg.workdir,
-            task,
-            &attachments,
-            !echo_user,
-            cfg.oracle.is_enabled(),
-            true,
-        );
+        self.server.next_auto_probe = Instant::now() + Duration::from_millis(300);
         let tx_sync = Arc::new(Mutex::new(tx));
         let tx_ask = tx_sync.clone();
         let cancel_ask = cancel.clone();
@@ -394,7 +425,10 @@ impl FolkApp {
             cfg.server_slots = self.server.slots;
         }
         cfg.session_dir = Some(sd.clone());
-        if let Some(cwd) = session_cwd(&sd) {
+        let is_no_proj = session_is_no_project(&sd) || self.no_project_active;
+        if is_no_proj {
+            cfg.workdir = ensure_scratch_workdir();
+        } else if let Some(cwd) = session_cwd(&sd) {
             if let Ok(c) = fs::canonicalize(&cwd) {
                 if c.is_dir() {
                     cfg.workdir = c;
@@ -419,19 +453,25 @@ impl FolkApp {
         self.follow = true;
         self.scroll_to_bottom_now = true;
 
-        let need_cwd = session_cwd(&sd).is_none();
+        let need_cwd = !is_no_proj && session_cwd(&sd).is_none();
         let need_title = session_title(&sd).is_none();
         if need_cwd || need_title {
-            let canon_wd = fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
-            let wd_str = canon_wd.display().to_string();
             let title = if need_title {
                 clean_thread_title(&title_seed)
             } else {
                 session_title(&sd).unwrap_or_else(|| "New thread".to_string())
             };
-            write_session_meta_title(&sd, &canon_wd, &title);
-            ensure_project(&mut self.projects, &wd_str);
-            self.side.expanded_projects.insert(wd_str);
+            if is_no_proj {
+                write_session_meta_no_project(&sd, &title);
+                self.side.expanded_projects.insert(NO_PROJECT_KEY.to_string());
+            } else {
+                let canon_wd =
+                    fs::canonicalize(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+                let wd_str = canon_wd.display().to_string();
+                write_session_meta_title(&sd, &canon_wd, &title);
+                ensure_project(&mut self.projects, &wd_str);
+                self.side.expanded_projects.insert(wd_str);
+            }
             self.sessions = load_sessions(self.cfg.session_dir.as_deref());
         }
 
@@ -447,6 +487,34 @@ impl FolkApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let (steer_tx, steer_rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let transcript_path = sd.join("transcript.json");
+        let initial = agent::load_or_init_messages_with_attachments(
+            &transcript_path,
+            &cfg.workdir,
+            user_prompt.clone(),
+            &[],
+            false,
+            cfg.oracle.is_enabled(),
+            true,
+        );
+        let init_tool_tok = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+        let init_bd = agent::wire_context_breakdown(&initial, init_tool_tok);
+        let (init_tokens, init_measured, init_breakdown) = if init_bd.total() > 0 {
+            let est_total = if self.rp.ctx_tokens > 0 {
+                let delta = init_bd.total().saturating_sub(self.rp.ctx_breakdown.total());
+                self.rp.ctx_tokens.saturating_add(delta)
+            } else {
+                init_bd.total()
+            };
+            (est_total, false, init_bd)
+        } else {
+            (self.rp.ctx_tokens, self.rp.ctx_measured, self.rp.ctx_breakdown)
+        };
+        if init_tokens > 0 {
+            self.rp.ctx_tokens = init_tokens;
+            self.rp.ctx_measured = init_measured;
+            self.rp.ctx_breakdown = init_breakdown;
+        }
         let run = ActiveRun {
             rx,
             steer_tx,
@@ -463,29 +531,19 @@ impl FolkApp {
             tok_chars: 0,
             first_tok_at: None,
             last_tok_s: None,
-            ctx_tokens: self.rp.ctx_tokens,
-            ctx_measured: self.rp.ctx_measured,
-            ctx_breakdown: self.rp.ctx_breakdown,
+            ctx_tokens: init_tokens,
+            ctx_measured: init_measured,
+            ctx_breakdown: init_breakdown,
             last_timings: self.last_timings.clone(),
             lines_cache,
             queued: Vec::new(),
-            last_prompt: user_prompt.clone(),
+            last_prompt: user_prompt,
             pending_question: None,
             pending_oracle: None,
             pending_bash: None,
         };
         self.runs.insert(sd.clone(), run);
-
-        let transcript_path = sd.join("transcript.json");
-        let initial = agent::load_or_init_messages_with_attachments(
-            &transcript_path,
-            &cfg.workdir,
-            user_prompt,
-            &[],
-            false,
-            cfg.oracle.is_enabled(),
-            true,
-        );
+        self.server.next_auto_probe = Instant::now() + Duration::from_millis(300);
         let tx_sync = Arc::new(Mutex::new(tx));
         let tx_ask = tx_sync.clone();
         let cancel_ask = cancel.clone();

@@ -3,10 +3,10 @@
 use crate::gui::render::{hash_str, render_markdown, styled_code_line};
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
-    icon, truncate, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_SMALL,
+    icon, spx as px, truncate, with_alpha, Ico, Theme, MONO_FONT, T_CAPTION, T_MICRO, T_SMALL,
 };
 use folk::json::{self, Value};
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, AnyElement, Context, FontWeight, SharedString};
 use std::path::Path;
 
 fn parse_git_oneline(line: &str) -> Option<(&str, Vec<&str>, &str)> {
@@ -307,7 +307,13 @@ pub(crate) fn render_list_output(
                                     .rounded(px(2.0))
                                     .bg(t.track)
                                     .overflow_hidden()
-                                    .child(div().h_full().w(gpui::relative(r)).bg(bc)),
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(r))
+                                            .rounded(px(2.0))
+                                            .bg(bc),
+                                    ),
                             )
                         }),
                 );
@@ -332,6 +338,7 @@ pub(crate) fn render_text_widget(
     file: Option<&str>,
     content: &str,
     t: Theme,
+    sel_ctx: &crate::gui::ui_kit::SelectableTextCtx,
     cx: &mut Context<FolkRoot>,
 ) -> AnyElement {
     let ext = file
@@ -392,7 +399,7 @@ pub(crate) fn render_text_widget(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(render_markdown(&preview, salt, true, t));
+        .child(render_markdown(&preview, salt, true, t, sel_ctx));
 
     if truncated {
         if let Some(frel) = file {

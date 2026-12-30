@@ -33,6 +33,8 @@ pub(crate) struct ComposerState {
     pub(crate) stash_popup_open: bool,
     pub(crate) loop_menu_open: bool,
     pub(crate) model_menu_open: bool,
+    pub(crate) ask_collapsed: bool,
+    pub(crate) ask_auto_submit_seq: u64,
     pub(crate) last_prompt: Option<String>,
     pub(crate) drafts: HashMap<String, String>,
     pub(crate) drafts_dirty: bool,
@@ -63,9 +65,10 @@ pub(crate) struct RightPanelState {
     pub(crate) open_widget_menu: Option<String>,
     pub(crate) widgets_unseen: bool,
     pub(crate) tasks_collapsed: bool,
-    pub(crate) plan_completed_at: HashMap<PathBuf, Instant>,
+    pub(crate) tasks_show_all_for: Option<PathBuf>,
+    pub(crate) plan_cache: Option<right_panel::SessionFile<Vec<(gpui::SharedString, String)>>>,
     pub(crate) goal_collapsed: bool,
-    pub(crate) goal_cache: Option<(PathBuf, Option<SystemTime>, Option<agent::GoalState>)>,
+    pub(crate) goal_cache: Option<right_panel::SessionFile<Option<std::sync::Arc<agent::GoalState>>>>,
     pub(crate) subagents_collapsed: bool,
     pub(crate) expanded_subagent_rows: HashSet<String>,
     pub(crate) ctx_tokens: usize,
@@ -77,11 +80,16 @@ pub(crate) struct RightPanelState {
     pub(crate) file_index: Vec<String>,
     pub(crate) file_index_root: Option<PathBuf>,
     pub(crate) file_index_at: Option<Instant>,
+    pub(crate) file_index_tx: Sender<(PathBuf, Vec<String>)>,
+    pub(crate) file_index_rx: Receiver<(PathBuf, Vec<String>)>,
+    pub(crate) file_index_pending: bool,
     pub(crate) custom: Vec<Value>,
     pub(crate) native_widgets: right_panel::widget_ui::NativeWidgets,
     pub(crate) widgets_mtime: Option<SystemTime>,
     pub(crate) last_widgets_poll: Instant,
     pub(crate) widgets_collapsed: HashSet<String>,
+    pub(crate) floating_widgets: HashMap<String, crate::gui::persistence::FloatingWidgetLayout>,
+    pub(crate) next_widget_z: u64,
     pub(crate) list_tx: Sender<(String, bool, String)>,
     pub(crate) list_rx: Receiver<(String, bool, String)>,
     pub(crate) list_pending: HashSet<String>,
@@ -101,6 +109,7 @@ pub(crate) struct ServerProbeState {
     pub(crate) basalt_bin_present: bool,
     pub(crate) ctx_window: usize,
     pub(crate) slots: usize,
+    pub(crate) slots_busy: Option<usize>,
     pub(crate) last_ctx_window_base: String,
     pub(crate) last_ctx_window_model: String,
     pub(crate) model: String,
@@ -147,6 +156,8 @@ pub(crate) struct ThemeUiState {
 
 pub(crate) struct UiCaches {
     pub(crate) session_cwd: HashMap<PathBuf, (Instant, Option<SystemTime>, Option<String>)>,
+    pub(crate) canonical_path: HashMap<PathBuf, (Instant, String)>,
+    pub(crate) attachments: HashMap<(Option<PathBuf>, String), Option<PathBuf>>,
     pub(crate) custom_commands: Option<(PathBuf, Instant, Vec<agent::CustomCommand>)>,
     pub(crate) project_file: HashMap<String, (Instant, Option<agent::ProjectConfig>)>,
     pub(crate) project_check: HashMap<String, (Instant, Option<String>)>,
@@ -175,6 +186,7 @@ pub(crate) struct SettingsUiState {
     pub(crate) advanced_open: HashSet<String>,
     pub(crate) search: String,
     pub(crate) oracle_revealed: bool,
+    pub(crate) pi_presets_available: bool,
 }
 
 pub(crate) struct OracleUiState {
@@ -189,7 +201,19 @@ pub(crate) struct OracleUiState {
     pub(crate) catalog: Option<agent::OpenCodeCatalog>,
     pub(crate) probe_error: Option<String>,
     pub(crate) picker_open: bool,
+    pub(crate) picker_sel: usize,
     pub(crate) filter: String,
+}
+
+pub(crate) struct SearxngUiState {
+    pub(crate) probe_tx: Sender<agent::SearxngStatus>,
+    pub(crate) probe_rx: Receiver<agent::SearxngStatus>,
+    pub(crate) probe_pending: bool,
+    pub(crate) probed_once: bool,
+    pub(crate) status: Option<agent::SearxngStatus>,
+    pub(crate) action_tx: Sender<Result<String, String>>,
+    pub(crate) action_rx: Receiver<Result<String, String>>,
+    pub(crate) action_pending: Option<&'static str>,
 }
 
 pub(crate) struct WidgetEditorState {
@@ -241,13 +265,14 @@ pub(crate) struct PaletteState {
 pub(crate) struct ProjectPickerState {
     pub(crate) open: bool,
     pub(crate) query: String,
-    pub(crate) sel: usize,
+    pub(crate) sel: Option<usize>,
 }
 
 pub(crate) struct ThreadFindState {
     pub(crate) open: bool,
     pub(crate) query: String,
     pub(crate) idx: usize,
+    pub(crate) scroll_to: bool,
 }
 
 pub(crate) struct DialogsState {

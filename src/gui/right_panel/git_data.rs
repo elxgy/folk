@@ -164,7 +164,7 @@ pub(super) fn remove_git_worktree(workdir: &Path, wt_path: &Path) {
 
 /// Fetch branch name, porcelain status, and diffstat off the UI thread.
 pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
-    let run = |args: &[&str]| -> Option<String> {
+    let run = |args: &[&str]| -> Option<Vec<u8>> {
         let out = Command::new("git")
             .arg("-C")
             .arg(workdir)
@@ -172,12 +172,11 @@ pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
             .stdin(Stdio::null())
             .output()
             .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+        out.status.success().then_some(out.stdout)
     };
-    let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_string())
+    let branch = run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .or_else(|| run(&["rev-parse", "--abbrev-ref", "HEAD"]))
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
     if branch.is_empty() {
@@ -187,18 +186,33 @@ pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
             changed: Vec::new(),
         };
     }
+    let prefix = run(&["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix);
+    let workspace_path = |path: &[u8]| {
+        let path = path.strip_prefix(prefix)?;
+        if path.is_empty() {
+            return None;
+        }
+        std::str::from_utf8(path).ok().map(str::to_owned)
+    };
     let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
+    // Changes actions operate on one path, so each side of a rename needs its own row.
     for args in [
-        &["diff", "--numstat"][..],
-        &["diff", "--cached", "--numstat"][..],
+        &["diff", "--no-renames", "--no-relative", "--numstat", "-z", "--", "."][..],
+        &["diff", "--cached", "--no-renames", "--no-relative", "--numstat", "-z", "--", "."][..],
     ] {
         if let Some(numstat) = run(args) {
-            for line in numstat.lines() {
-                let mut parts = line.split('\t');
-                let a = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let r = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                if let Some(path) = parts.next() {
-                    let e = stats.entry(path.trim().to_string()).or_insert((0, 0));
+            for record in numstat.split(|&byte| byte == 0) {
+                let mut parts = record.splitn(3, |&byte| byte == b'\t');
+                let count = |field: Option<&[u8]>| {
+                    field
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse::<usize>().ok())
+                        .unwrap_or(0)
+                };
+                let a = count(parts.next());
+                let r = count(parts.next());
+                if let Some(path) = parts.next().and_then(workspace_path) {
+                    let e = stats.entry(path).or_insert((0, 0));
                     e.0 += a;
                     e.1 += r;
                 }
@@ -206,25 +220,29 @@ pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
         }
     }
     let mut changed = Vec::new();
-    if let Some(porcelain) = run(&["status", "--porcelain=v1"]) {
-        for line in porcelain.lines().take(200) {
-            let (Some(code), Some(raw_path)) = (line.get(..2), line.get(3..).map(str::trim)) else {
+    if let Some(porcelain) = run(&[
+        "status",
+        "--porcelain=v1",
+        "--no-renames",
+        "-z",
+        "--untracked-files=all",
+        "--",
+        ".",
+    ]) {
+        for record in porcelain.split(|&byte| byte == 0) {
+            if changed.len() >= 200 {
+                break;
+            }
+            let (Some(code), Some(raw_path)) = (record.get(..2), record.get(3..)) else {
                 continue;
             };
-            let rel = raw_path
-                .rsplit_once(" -> ")
-                .map(|(_, dst)| dst)
-                .unwrap_or(raw_path)
-                .trim_matches('"')
-                .to_string();
-            let badge = if code == "??" {
+            let Some(rel) = workspace_path(raw_path) else { continue };
+            let badge = if code == b"??" {
                 "?"
-            } else if code.contains('D') {
+            } else if code.contains(&b'D') {
                 "D"
-            } else if code.contains('A') {
+            } else if code.contains(&b'A') {
                 "A"
-            } else if code.contains('R') {
-                "R"
             } else {
                 "M"
             };
@@ -241,6 +259,74 @@ pub(crate) fn fetch_git_status(workdir: &Path) -> GitStatusSnapshot {
         workdir: workdir.to_path_buf(),
         branch,
         changed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_status_resolves_exact_names_inside_a_project_subdirectory() {
+        let root = std::env::temp_dir().join(format!("folk-git-status-{}", std::process::id()));
+        let project = root.join("project");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&project).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "diff.relative", "true"]);
+        let literal = " space -> 名字\t\".txt ";
+        fs::write(project.join(literal), "old\n").unwrap();
+        fs::write(project.join("before.txt"), "rename me\n").unwrap();
+        fs::write(project.join("moving.txt"), "moving out of the project\n").unwrap();
+        fs::write(root.join("outside.txt"), "no\n").unwrap();
+        git(&["add", "."]);
+        let unborn = fetch_git_status(&project);
+        assert_eq!(unborn.changed.len(), 3);
+        assert!(!unborn.branch.is_empty());
+        git(&[
+            "-c",
+            "user.name=Folk Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "Initial",
+        ]);
+
+        fs::write(project.join(literal), "new\nsecond line\n").unwrap();
+        git(&["mv", "project/before.txt", "project/renamed.txt"]);
+        git(&["mv", "project/moving.txt", "moved-outside.txt"]);
+        fs::write(root.join("outside.txt"), "outside edit\n").unwrap();
+        fs::create_dir(project.join("untracked")).unwrap();
+        fs::write(project.join("untracked/file.txt"), "new\n").unwrap();
+        let changed = fetch_git_status(&project).changed;
+        assert_eq!(changed.len(), 5);
+        assert!(changed.iter().any(|file| {
+            file.rel == literal && file.added == 2 && file.removed == 1
+        }));
+        assert!(changed.iter().any(|file| file.rel == "before.txt" && file.status == "D"));
+        assert!(changed.iter().any(|file| file.rel == "renamed.txt" && file.status == "A"));
+        assert!(changed.iter().any(|file| {
+            file.rel == "moving.txt" && file.status == "D" && file.removed == 1
+        }));
+        assert!(changed.iter().any(|file| file.rel == "untracked/file.txt" && file.status == "?"));
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

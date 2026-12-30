@@ -52,34 +52,6 @@ pub(crate) fn styled_segments(segs: &[(String, SynTok)], t: Theme) -> StyledText
     StyledText::new(text).with_highlights(highlights)
 }
 
-pub(crate) fn styled_code_block(body: &str, lang: &str, t: Theme) -> StyledText {
-    let mut text = String::new();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    for (li, line) in body.lines().enumerate() {
-        if li > 0 {
-            text.push('\n');
-        }
-        for (seg, tok) in hl_segments(line, lang) {
-            let start = text.len();
-            text.push_str(&seg);
-            let end = text.len();
-            if end > start && tok != SynTok::Plain {
-                highlights.push((
-                    start..end,
-                    HighlightStyle {
-                        color: Some(tok.color(t)),
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
-    }
-    if text.is_empty() {
-        return StyledText::new(" ");
-    }
-    StyledText::new(text).with_highlights(highlights)
-}
-
 pub(crate) fn hl_segments_raw(line: &str, lang: &str) -> Vec<(String, SynTok)> {
     let kw: &[&str] = match lang {
         "rust" | "rs" => &[
