@@ -168,36 +168,88 @@ pub(crate) fn detect_repetition_tail(text: &str) -> bool {
 
 /// Reasoning text for a message/delta: Qwen4 on Basalt and llama.cpp send
 /// `reasoning_content`; some OpenAI-compatible servers call it `reasoning`.
-fn reasoning_of(v: &Value) -> Option<&str> {
+pub(crate) fn reasoning_of(v: &Value) -> Option<&str> {
     v.get_str("reasoning_content")
         .or_else(|| v.get_str("reasoning"))
         .filter(|r| !r.is_empty())
+}
+
+/// Wire projection cutoffs shared identically between `prepare_wire_messages`
+/// and incremental token accounting (`PromptAccounting` / `ContextBreakdown`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WireLayout {
+    /// Assistant messages strictly before this index have `reasoning_content` /
+    /// `reasoning` omitted on the wire.
+    pub(crate) reasoning_cutoff: usize,
+    /// User messages at or after this index expand `folk_image` parts to base64
+    /// `image_url`; earlier images become lightweight text placeholders.
+    pub(crate) image_keep_from: usize,
+}
+
+impl WireLayout {
+    pub(crate) fn for_messages(messages: &[Value]) -> Self {
+        Self::with_reasoning_tail(messages, None)
+    }
+
+    /// Compute wire cutoffs, optionally limiting intra-turn assistant reasoning
+    /// to only the last `keep_recent_reasoning` reasoning-bearing assistant
+    /// messages in the active user turn (e.g. under high context pressure).
+    pub(crate) fn with_reasoning_tail(
+        messages: &[Value],
+        keep_recent_reasoning: Option<usize>,
+    ) -> Self {
+        let mut last_user: Option<usize> = None;
+        let mut prev_user: Option<usize> = None;
+        for (i, m) in messages.iter().enumerate() {
+            if m.get_str("role") == Some("user")
+                && !content_text_only(m).starts_with("<context_summary>")
+            {
+                prev_user = last_user;
+                last_user = Some(i);
+            }
+        }
+        let mut reasoning_cutoff = last_user.unwrap_or(0);
+        let image_keep_from = prev_user.unwrap_or(0);
+        if let Some(keep) = keep_recent_reasoning {
+            if keep == 0 {
+                reasoning_cutoff = messages.len();
+            } else {
+                let mut kept_seen = 0usize;
+                for i in (reasoning_cutoff..messages.len()).rev() {
+                    if messages[i].get_str("role") == Some("assistant")
+                        && reasoning_of(&messages[i]).is_some()
+                    {
+                        kept_seen += 1;
+                        if kept_seen == keep {
+                            reasoning_cutoff = i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            reasoning_cutoff,
+            image_keep_from,
+        }
+    }
 }
 
 /// Strip persisted `reasoning_content` / `reasoning` from assistant messages
 /// belonging to earlier completed user turns, and keep `folk_image` parts
 /// base64-expanded only for the 2 most recent real user turns (protecting
 /// local 30–40B KV cache from screenshot bloat).
+#[cfg(test)]
 pub(crate) fn prepare_wire_messages(messages: &[Value]) -> Vec<Value> {
-    let real_user_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            if m.get_str("role") == Some("user")
-                && !content_text_only(m).starts_with("<context_summary>")
-            {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let cutoff = real_user_indices.last().copied().unwrap_or(0);
-    let img_keep_from = if real_user_indices.len() >= 2 {
-        real_user_indices[real_user_indices.len() - 2]
-    } else {
-        0
-    };
+    prepare_wire_messages_with_layout(messages, WireLayout::for_messages(messages))
+}
+
+pub(crate) fn prepare_wire_messages_with_layout(
+    messages: &[Value],
+    layout: WireLayout,
+) -> Vec<Value> {
+    let cutoff = layout.reasoning_cutoff;
+    let img_keep_from = layout.image_keep_from;
     messages
         .iter()
         .enumerate()
@@ -317,9 +369,10 @@ pub fn active_tool_schema_tokens(
     include_ask_user: bool,
 ) -> usize {
     let arr = Value::arr(active_tool_defs(depth, include_oracle, include_ask_user));
-    arr.to_json().chars().count() / 4
+    crate::agent::budget::estimate_value_tokens(&arr)
 }
 
+#[cfg(test)]
 pub(crate) fn chat_body_with_tools(
     cfg: &Config,
     messages: &[Value],
@@ -328,7 +381,27 @@ pub(crate) fn chat_body_with_tools(
     include_oracle: bool,
     include_ask_user: bool,
 ) -> Value {
-    let wire_msgs = prepare_wire_messages(messages);
+    chat_body_with_layout(
+        cfg,
+        messages,
+        WireLayout::for_messages(messages),
+        tools,
+        stream,
+        include_oracle,
+        include_ask_user,
+    )
+}
+
+pub(crate) fn chat_body_with_layout(
+    cfg: &Config,
+    messages: &[Value],
+    layout: WireLayout,
+    tools: bool,
+    stream: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+) -> Value {
+    let wire_msgs = prepare_wire_messages_with_layout(messages, layout);
     let mut body_pairs: Vec<(String, Value)> = vec![
         ("model".into(), Value::str(cfg.model.clone())),
         ("messages".into(), Value::arr(wire_msgs)),
@@ -408,6 +481,33 @@ pub(crate) fn chat_with_tools(
     on_delta: &dyn Fn(&str),
     on_reasoning: &dyn Fn(&str),
 ) -> Result<ChatResult, String> {
+    chat_with_layout(
+        client,
+        cfg,
+        messages,
+        WireLayout::for_messages(messages),
+        tools,
+        include_oracle,
+        include_ask_user,
+        cancel,
+        on_delta,
+        on_reasoning,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_with_layout(
+    client: &Client,
+    cfg: &Config,
+    messages: &[Value],
+    layout: WireLayout,
+    tools: bool,
+    include_oracle: bool,
+    include_ask_user: bool,
+    cancel: Option<&AtomicBool>,
+    on_delta: &dyn Fn(&str),
+    on_reasoning: &dyn Fn(&str),
+) -> Result<ChatResult, String> {
     let mut stream_err: Option<String> = None;
     let emitted_any = AtomicBool::new(false);
     if cfg.stream {
@@ -427,6 +527,7 @@ pub(crate) fn chat_with_tools(
             client,
             cfg,
             messages,
+            layout,
             tools,
             include_oracle,
             include_ask_user,
@@ -446,6 +547,7 @@ pub(crate) fn chat_with_tools(
         client,
         cfg,
         messages,
+        layout,
         tools,
         include_oracle,
         include_ask_user,
@@ -504,13 +606,22 @@ pub(crate) fn chat_nonstreaming(
     client: &Client,
     cfg: &Config,
     messages: &[Value],
+    layout: WireLayout,
     tools: bool,
     include_oracle: bool,
     include_ask_user: bool,
     cancel: Option<&AtomicBool>,
     on_reasoning: &dyn Fn(&str),
 ) -> Result<ChatResult, String> {
-    let body = chat_body_with_tools(cfg, messages, tools, false, include_oracle, include_ask_user);
+    let body = chat_body_with_layout(
+        cfg,
+        messages,
+        layout,
+        tools,
+        false,
+        include_oracle,
+        include_ask_user,
+    );
     let mut last_err = String::new();
     for attempt in 0..ATTEMPTS {
         match client.post_cancelable("/chat/completions", &body, cancel) {
@@ -583,6 +694,7 @@ pub(crate) fn chat_stream(
     client: &Client,
     cfg: &Config,
     messages: &[Value],
+    layout: WireLayout,
     tools: bool,
     include_oracle: bool,
     include_ask_user: bool,
@@ -590,7 +702,15 @@ pub(crate) fn chat_stream(
     on_delta: &dyn Fn(&str),
     on_reasoning: &dyn Fn(&str),
 ) -> Result<ChatResult, String> {
-    let body = chat_body_with_tools(cfg, messages, tools, true, include_oracle, include_ask_user);
+    let body = chat_body_with_layout(
+        cfg,
+        messages,
+        layout,
+        tools,
+        true,
+        include_oracle,
+        include_ask_user,
+    );
     let idle = stream_idle_timeout();
     let mut last_err = String::new();
     for attempt in 0..ATTEMPTS {

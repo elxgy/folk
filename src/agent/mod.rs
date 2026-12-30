@@ -1,5 +1,6 @@
 mod attachments;
 mod bash;
+mod budget;
 mod chat;
 mod config;
 mod edit;
@@ -26,8 +27,9 @@ pub use attachments::{
     prepare_file_attachment, save_image_bytes, Attachment, AttachmentKind,
 };
 pub use bash::{detect_destructive_bash, run_bash_streaming, run_bash_with_code, DestructiveCommand};
+pub use budget::{estimate_str_tokens, estimate_value_tokens, ContextBudget, ContextPressure};
 pub use chat::{active_tool_schema_tokens, is_local_url, TurnTimings};
-pub use config::{Config, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL};
+pub use config::{Config, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, DEFAULT_MODEL};
 pub use edit::{apply_edit_file, edit_file_tool_def};
 pub use events::{AgentEvent, AgentHooks, UserQuestionOption, UserQuestionRequest};
 pub use loops::{
@@ -40,9 +42,9 @@ pub use loops::{
 };
 pub use models::{
     basalt_control, detect_model, fetch_health_timeout, fetch_models, fetch_models_timeout,
-    fetch_models_with_key, fetch_slots_timeout, find_basalt_bin,
-    parse_health, parse_models, start_local_basalt, stop_local_basalt,
-    ModelInfo, ServerHealth,
+    fetch_models_with_key, fetch_slot_status_timeout, fetch_slots_timeout, find_basalt_bin,
+    parse_health, parse_models, parse_slot_status, start_local_basalt, stop_local_basalt,
+    ModelInfo, ServerHealth, SlotStatus,
 };
 pub use oracle::{
     append_oracle_exchange, build_oracle_plan_question, format_oracle_model_variant,
@@ -81,10 +83,10 @@ pub use tools::{
     normalized_searxng_url, parse_local_port, parse_tool_args_lenient,
     parse_tool_args_lenient_tracked, probe_searxng_health, remove_searxng_data,
     resolve_widget_asset_file, save_custom_widgets, searxng_dir, searxng_installed,
-    searxng_pid_path, searxng_status, start_searxng, stop_searxng,
+    searxng_pid_path, searxng_status, smart_prune_messages, start_searxng, stop_searxng,
     stop_searxng_if_owned, validate_web_url, validate_widget_view, widget_design_sheet,
     widget_slug, widgets_for_project, widgets_path, wire_context_breakdown,
-    write_searxng_settings, ContextBreakdown, SearchResult,
+    write_searxng_settings, ContextBreakdown, PruneLevel, PruneReport, SearchResult,
     SearxngStatus, DEFAULT_SEARXNG_PORT, DEFAULT_SEARXNG_URL,
 };
 pub use transcript::compact_messages;

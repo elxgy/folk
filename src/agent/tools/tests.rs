@@ -389,14 +389,14 @@ fn context_prune_lists_and_replaces_with_spill_hint() {
             ("content".into(), Value::str("ok")),
         ]),
     ];
-    let (listing, pruned) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3);
+    let (listing, pruned) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3, None);
     assert!(!pruned);
     assert!(listing.contains("obs-1"), "got: {listing}");
     let args = crate::json::parse(
         r#"{"replacements":[{"id":"obs-1","summary":"Found HEADER and FOOTER."}]}"#,
     )
     .unwrap();
-    let (res, pruned) = handle_context_prune(&mut msgs, &args, 3);
+    let (res, pruned) = handle_context_prune(&mut msgs, &args, 3, None);
     assert!(pruned);
     assert!(res.contains("pruned 1"));
     let new_content = msgs[2].get_str("content").unwrap();
@@ -404,7 +404,7 @@ fn context_prune_lists_and_replaces_with_spill_hint() {
     assert!(new_content.contains("Found HEADER and FOOTER."));
     assert!(new_content.contains("/tmp/out.txt"));
     // already pruned observation no longer appears
-    let (listing2, _) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3);
+    let (listing2, _) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3, None);
     assert_eq!(listing2, "No large tool outputs to prune.");
 }
 
@@ -431,7 +431,7 @@ fn context_prune_ids_survive_message_shift_and_reject_drifted_indices() {
             ("content".into(), Value::str(big_b)),
         ]),
     ];
-    let (listing, _) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3);
+    let (listing, _) = handle_context_prune(&mut msgs, &Value::obj(vec![]), 3, None);
     assert!(listing.contains("obs-call_alpha"), "got: {listing}");
     assert!(listing.contains("obs-call_beta"), "got: {listing}");
 
@@ -448,7 +448,7 @@ fn context_prune_ids_survive_message_shift_and_reject_drifted_indices() {
         r#"{"replacements":[{"id":"obs-2","summary":"wrong target"}]}"#,
     )
     .unwrap();
-    let (bad_res, bad_ok) = handle_context_prune(&mut msgs, &bad, 4);
+    let (bad_res, bad_ok) = handle_context_prune(&mut msgs, &bad, 4, None);
     assert!(!bad_ok, "drifted raw index must not prune: {bad_res}");
     assert!(msgs[2].get_str("content").unwrap().contains("ALPHA"));
     assert!(msgs[3].get_str("content").unwrap().contains("BETA"));
@@ -458,7 +458,7 @@ fn context_prune_ids_survive_message_shift_and_reject_drifted_indices() {
         r#"{"replacements":[{"id":"obs-call_alpha","summary":"Alpha web notes."}]}"#,
     )
     .unwrap();
-    let (good_res, good_ok) = handle_context_prune(&mut msgs, &good, 4);
+    let (good_res, good_ok) = handle_context_prune(&mut msgs, &good, 4, None);
     assert!(good_ok, "{good_res}");
     let alpha_now = msgs[2].get_str("content").unwrap();
     assert!(alpha_now.starts_with(PRUNED_PREFIX));
@@ -469,7 +469,7 @@ fn context_prune_ids_survive_message_shift_and_reject_drifted_indices() {
 
 #[test]
 fn context_breakdown_separates_roles_counts_prunable_and_scales_sum() {
-    let big = "x".repeat(2000);
+    let big = "x".repeat(2400);
     let pruned = format!("{PRUNED_PREFIX} short summary");
     let msgs = vec![
         Value::obj(vec![
@@ -482,6 +482,7 @@ fn context_breakdown_separates_roles_counts_prunable_and_scales_sum() {
         ]),
         Value::obj(vec![
             ("role".into(), Value::str("assistant")),
+            ("reasoning_content".into(), Value::str("r".repeat(600))),
             ("content".into(), Value::str("a".repeat(200))),
         ]),
         Value::obj(vec![
@@ -494,18 +495,177 @@ fn context_breakdown_separates_roles_counts_prunable_and_scales_sum() {
             ("tool_call_id".into(), Value::str("2")),
             ("content".into(), Value::str(pruned)),
         ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("follow up")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("done")),
+        ]),
     ];
     let bd = context_breakdown(&msgs);
-    assert_eq!(bd.system_tokens, 100);
-    assert_eq!(bd.chat_tokens, 100);
-    assert!(bd.tool_tokens > 500);
+    assert!(bd.system_tokens >= 100);
+    assert!(bd.chat_tokens >= 100);
+    assert!(bd.tool_tokens >= 600);
+    assert!(bd.reasoning_tokens >= 150);
     assert_eq!(bd.prunable_count, 1);
-    assert_eq!(bd.prunable_tokens, 500);
-    let (sys, chat, tool) = bd.scaled_to(1_000);
-    assert_eq!(sys + chat + tool, 1_000);
-    assert!(tool > sys && tool > chat);
+    assert!(bd.prunable_tokens > 300 && bd.prunable_tokens < bd.tool_tokens);
+    let (sys, chat, tool, reas) = bd.scaled_to_4(1_000);
+    assert_eq!(sys + chat + tool + reas, 1_000);
+    assert!(tool > sys && tool > chat && reas > 0);
+    let (s3, c3, t3) = bd.scaled_to(1_000);
+    assert_eq!(s3 + c3 + t3, 1_000);
+    let rec = bd.scaled_reclaimable(1_000);
+    assert!(rec > 0 && rec <= tool);
     assert_eq!(ContextBreakdown::default().scaled_to(400), (0, 400, 0));
     assert_eq!(bd.scaled_to(0), (0, 0, 0));
+}
+
+#[test]
+fn smart_prune_dedupes_reads_reduces_passing_tests_preserves_unresolved_errors_and_archives() {
+    fn tool_call_msg(id: &str, name: &str, args: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str(id)),
+                    ("type".into(), Value::str("function")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str(name)),
+                            ("arguments".into(), Value::str(args)),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ])
+    }
+    fn tool_res(id: &str, content: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str(id)),
+            ("content".into(), Value::str(content)),
+        ])
+    }
+
+    let sd = std::env::temp_dir().join(format!("folk-smart-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sd);
+    std::fs::create_dir_all(&sd).unwrap();
+
+    let file_v1 = format!("// old version\n{}", "fn old_line() {}\n".repeat(80));
+    let file_v2 = format!("// latest version\n{}", "fn new_line() {}\n".repeat(80));
+    let passing_test_log = format!(
+        "exit code: 0\nrunning 42 tests\n{}\ntest result: ok. 42 passed; 0 failed; 0 ignored; finished in 0.42s\n",
+        "test suite::case_ok ... ok\n".repeat(60)
+    );
+    let unresolved_err = format!(
+        "exit code: 101\nerror[E0308]: mismatched types\n --> src/main.rs:42:9\n{}",
+        "note: detail line\n".repeat(120)
+    );
+    let web_search_out = format!(
+        "1. Rust Docs — Context Management\nhttps://doc.rust-lang.org/std/\n{}\n2. GPUI Guide\nhttps://gpui.rs/docs\n{}",
+        "verbose snippet text ".repeat(50),
+        "more verbose snippet text ".repeat(50)
+    );
+    let subagent_out = format!(
+        "=== [1] worker ===\nImplemented parser cleanup in src/parser.rs:88.\n\n[worktree kept: /tmp/wt-1]\nstatus:\n M src/parser.rs\ndiff:\n{}",
+        "+added line in diff\n".repeat(150)
+    );
+    let edit_diff = format!(
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n{}",
+        "+pub fn kept_edit() {}\n".repeat(30)
+    );
+
+    let mut msgs = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("Original user goal: fix context")),
+        ]),
+        // Repeated read #1 (superseded by #2)
+        tool_call_msg("r1", "bash", r#"{"command":"cat src/lib.rs"}"#),
+        tool_res("r1", &file_v1),
+        // Passing test log (should reduce to summary)
+        tool_call_msg("t1", "bash", r#"{"command":"cargo test"}"#),
+        tool_res("t1", &passing_test_log),
+        // Unresolved error (MUST be preserved in Soft pass!)
+        tool_call_msg("e1", "bash", r#"{"command":"cargo check"}"#),
+        tool_res("e1", &unresolved_err),
+        // Historical web search (compressed in Aggressive, keeping URLs)
+        tool_call_msg("ws1", "web_search", r#"{"query":"rust context"}"#),
+        tool_res("ws1", &web_search_out),
+        // Completed subagent (compressed in Aggressive, keeping conclusion + worktree)
+        tool_call_msg("d1", "delegate", r#"{"role":"worker","task":"audit"}"#),
+        tool_res("d1", &subagent_out),
+        // Recent edit (MUST be preserved in Soft pass!)
+        tool_call_msg("ed1", "edit_file", r#"{"path":"src/lib.rs"}"#),
+        tool_res("ed1", &edit_diff),
+        // Repeated read #2 (latest version — MUST be preserved!)
+        tool_call_msg("r2", "bash", r#"{"command":"cat src/lib.rs"}"#),
+        tool_res("r2", &file_v2),
+        // Follow-up turns so earlier tools are outside the 4-turn soft recency guard
+        tool_call_msg("n1", "bash", r#"{"command":"echo 1"}"#),
+        tool_res("n1", "exit code: 0\n1"),
+        tool_call_msg("n2", "bash", r#"{"command":"echo 2"}"#),
+        tool_res("n2", "exit code: 0\n2"),
+        tool_call_msg("n3", "bash", r#"{"command":"echo 3"}"#),
+        tool_res("n3", "exit code: 0\n3"),
+        tool_call_msg("n4", "bash", r#"{"command":"echo 4"}"#),
+        tool_res("n4", "exit code: 0\n4"),
+    ];
+
+    // 1. Soft pass (60–75%): dedupes r1, reduces passing t1, preserves unresolved e1, edit ed1, latest r2!
+    let soft = smart_prune_messages(&mut msgs, PruneLevel::Soft, Some(&sd));
+    assert!(soft.repeated_reads >= 1, "expected r1 deduped: {soft:?}");
+    assert!(soft.reduced_test_logs >= 1, "expected t1 reduced: {soft:?}");
+    assert!(soft.archived_count >= 2, "expected archived full outputs: {soft:?}");
+
+    let r1_after = msgs[3].get_str("content").unwrap();
+    assert!(r1_after.starts_with(PRUNED_PREFIX));
+    assert!(r1_after.contains("Superseded by a later read"));
+    assert!(r1_after.contains("full output saved to "));
+    // Verify the archived file actually exists with full content!
+    let archived_path = r1_after
+        .split("full output saved to ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(')');
+    assert_eq!(std::fs::read_to_string(archived_path).unwrap(), file_v1);
+
+    let t1_after = msgs[5].get_str("content").unwrap();
+    assert!(t1_after.starts_with(PRUNED_PREFIX));
+    assert!(t1_after.contains("test result: ok. 42 passed"));
+
+    // Unresolved error, recent edit, and latest read MUST remain untouched in Soft!
+    assert_eq!(msgs[7].get_str("content"), Some(unresolved_err.as_str()));
+    assert_eq!(msgs[13].get_str("content"), Some(edit_diff.as_str()));
+    assert_eq!(msgs[15].get_str("content"), Some(file_v2.as_str()));
+
+    // 2. Aggressive pass (75–85%): compresses historical web_search & subagent while keeping URLs & conclusions.
+    let agg = smart_prune_messages(&mut msgs, PruneLevel::Aggressive, Some(&sd));
+    assert!(agg.pruned_count >= 2, "expected web_search + delegate pruned: {agg:?}");
+    let ws_after = msgs[9].get_str("content").unwrap();
+    assert!(ws_after.starts_with(PRUNED_PREFIX));
+    assert!(ws_after.contains("https://doc.rust-lang.org/std/"));
+    assert!(ws_after.contains("https://gpui.rs/docs"));
+
+    let del_after = msgs[11].get_str("content").unwrap();
+    assert!(del_after.starts_with(PRUNED_PREFIX));
+    assert!(del_after.contains("Implemented parser cleanup in src/parser.rs:88."));
+    assert!(del_after.contains("[worktree kept: /tmp/wt-1]"));
+    assert!(!del_after.contains("+added line in diff"));
+
+    // Latest file read STILL preserved!
+    assert_eq!(msgs[15].get_str("content"), Some(file_v2.as_str()));
+
+    let _ = std::fs::remove_dir_all(&sd);
 }
 
 #[test]

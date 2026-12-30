@@ -1,12 +1,15 @@
-use crate::agent::chat::{active_tool_schema_tokens, chat_with_tools, ChatResult, TurnTimings};
+use crate::agent::budget::{ContextBudget, ContextOverflow, ContextPressure, PromptAccounting};
+use crate::agent::chat::{
+    active_tool_schema_tokens, chat_with_layout, ChatResult, TurnTimings, WireLayout,
+};
 use crate::agent::plan::{clear_completed_plan, plan_summary_line};
 use crate::agent::session::{append_run_metric, resolve_server_caps, RunMetric};
 use crate::agent::tool_dispatch::{dispatch_tool_call, ToolDispatchCtx, ToolDispatchState};
-use crate::agent::tools::{auto_prune_stale_tool_outputs, prunable_stats};
-use crate::agent::transcript::{compact, fnv1a64, write_transcript};
-use crate::agent::{
-    estimate_tokens, estimate_wire_tokens, user_message, AgentEvent, AgentHooks, Config,
+use crate::agent::tools::{prunable_stats, smart_prune_messages, PruneLevel};
+use crate::agent::transcript::{
+    compact, compact_messages_with_keep, fnv1a64, write_transcript,
 };
+use crate::agent::{user_message, AgentEvent, AgentHooks, Config};
 use crate::http::{parse_base_url, Client, CANCELLED_ERR};
 use crate::json::Value;
 use std::fs;
@@ -282,13 +285,9 @@ impl RunStats {
 struct RunnerCtx<'a> {
     cfg: &'a Config,
     client: Client,
-    window: usize,
-    threshold: usize,
-    safe_max_tokens: usize,
     max_turns: usize,
     include_oracle: bool,
     include_ask_user: bool,
-    tool_schema_tokens: usize,
     cancel: Option<Arc<AtomicBool>>,
     on_event: &'a (dyn Fn(&AgentEvent) + Sync),
 }
@@ -296,8 +295,9 @@ struct RunnerCtx<'a> {
 struct RunnerState {
     messages: Vec<Value>,
     stats: RunStats,
-    last_prompt_tokens: usize,
-    msgs_at_last_usage: usize,
+    window: usize,
+    accounting: PromptAccounting,
+    keep_reasoning_tail: Option<usize>,
     last_written_sig: Option<(u64, usize)>,
     last_transcript_err: Option<String>,
     pending_edit_note: Option<String>,
@@ -308,9 +308,23 @@ struct RunnerState {
 }
 
 impl RunnerState {
-    fn reset_usage(&mut self) {
-        self.last_prompt_tokens = 0;
-        self.msgs_at_last_usage = 0;
+    fn budget(&self, cfg: &Config) -> ContextBudget {
+        ContextBudget::adapted(cfg, self.window, self.accounting.calibration_ratio())
+    }
+
+    fn wire_layout(&self) -> WireLayout {
+        WireLayout::with_reasoning_tail(&self.messages, self.keep_reasoning_tail)
+    }
+
+    fn tighten_reasoning_tail(&mut self, max_keep: usize) -> bool {
+        let next = match self.keep_reasoning_tail {
+            Some(cur) => cur.min(max_keep),
+            None => max_keep,
+        };
+        let old_layout = self.wire_layout();
+        self.keep_reasoning_tail = Some(next);
+        let new_layout = self.wire_layout();
+        old_layout != new_layout
     }
 }
 
@@ -337,85 +351,158 @@ impl RunnerCtx<'_> {
             .unwrap_or(false)
     }
 
-    fn effective_context_tokens(&self, st: &RunnerState) -> usize {
-        if st.last_prompt_tokens > 0 && st.msgs_at_last_usage <= st.messages.len() {
-            // Strip transient reasoning_content from newly appended assistant replies when
-            // estimating delta tokens so reasoning-heavy turns don't inflate context above what
-            // the next wire request will actually send.
-            let delta: Vec<Value> = st.messages[st.msgs_at_last_usage..]
-                .iter()
-                .map(|m| {
-                    if m.get_str("role") == Some("assistant") {
-                        if let Value::Obj(pairs) = m {
-                            let filtered: Vec<(String, Value)> = pairs
-                                .iter()
-                                .filter(|(k, _)| k != "reasoning_content" && k != "reasoning")
-                                .cloned()
-                                .collect();
-                            return Value::Obj(filtered);
-                        }
-                    }
-                    m.clone()
-                })
-                .collect();
-            st.last_prompt_tokens + estimate_tokens(&delta)
-        } else {
-            estimate_wire_tokens(&st.messages, self.tool_schema_tokens)
-        }
+    fn effective_context_tokens(&self, st: &mut RunnerState) -> usize {
+        let layout = st.wire_layout();
+        st.accounting.prompt_tokens(&st.messages, layout).0
     }
 
-    /// Auto-prune stale tool outputs and compact history when context exceeds `threshold`.
-    /// Returns `true` if cancelled during compaction.
-    fn maybe_compact_context(&self, st: &mut RunnerState) -> bool {
-        if !self.cfg.compact || self.effective_context_tokens(st) <= self.threshold {
-            return false;
-        }
-        let (auto_n, auto_chars) = auto_prune_stale_tool_outputs(&mut st.messages, 2, 2400);
-        if auto_n > 0 {
-            st.reset_usage();
+    fn run_smart_prune(&self, st: &mut RunnerState, level: PruneLevel, prefix: &str) -> usize {
+        let report =
+            smart_prune_messages(&mut st.messages, level, self.cfg.session_dir.as_deref());
+        if report.pruned_count > 0 {
+            st.accounting.mark_history_mutated();
+            self.persist_transcript(st);
             (self.on_event)(&AgentEvent::Compaction {
                 ok: true,
-                detail: format!(
-                    "auto-pruned {auto_n} stale tool output{} (~{} tok saved)",
-                    if auto_n == 1 { "" } else { "s" },
-                    auto_chars / 4
-                ),
+                detail: format!("{prefix}{}", report.summary_line()),
             });
         }
-        if self.effective_context_tokens(st) <= self.threshold {
-            return false;
+        report.saved_tokens
+    }
+
+    /// Adaptive tiered pre-flight context manager:
+    /// - 0–60% (`Normal`): zero overhead.
+    /// - 60–75% (`SoftPrune`): deduplicate repeated file reads, drop superseded
+    ///   terminal output, and reduce verbose passing test logs.
+    /// - 75–85% (`AggressivePrune`): selective pruning + trim old intra-turn reasoning on wire.
+    /// - 85–90% (`Compact`): structured checkpoint compaction.
+    /// - >90% (`HardValidate`): mandatory budget validation (local server tokenizer when supported)
+    ///   plus emergency pruning/compaction before inference.
+    ///
+    /// Returns `Ok(safe_max_tokens)` or `Err(())` if cancelled.
+    fn prepare_turn_context(&self, st: &mut RunnerState) -> Result<usize, ()> {
+        let budget = st.budget(self.cfg);
+        let mut est = self.effective_context_tokens(st);
+        let pressure = budget.pressure(est);
+
+        if pressure == ContextPressure::Normal {
+            // Restore full intra-turn reasoning once comfortably back below pressure.
+            st.keep_reasoning_tail = None;
+            return Ok(budget.generation_limit(est));
         }
-        match compact(
-            self.cfg,
-            &self.client,
-            &mut st.messages,
-            self.window,
-            self.cancel.as_deref(),
-        ) {
-            Ok(detail) => {
-                st.reset_usage();
-                (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
+
+        if pressure == ContextPressure::SoftPrune {
+            let _ = self.run_smart_prune(st, PruneLevel::Soft, "auto-");
+            est = self.effective_context_tokens(st);
+            return Ok(st.budget(self.cfg).generation_limit(est));
+        }
+
+        if pressure >= ContextPressure::AggressivePrune {
+            if st.tighten_reasoning_tail(2) {
+                st.accounting.mark_history_mutated();
             }
-            Err(e) if e == CANCELLED_ERR => return true,
-            Err(e) => {
-                (self.on_event)(&AgentEvent::Compaction {
-                    ok: false,
-                    detail: format!("compaction failed: {}; dropping oldest turns", e),
-                });
-                while self.effective_context_tokens(st) > self.threshold
-                    && drop_oldest_turn_group(&mut st.messages)
-                {
-                    st.reset_usage();
+            let _ = self.run_smart_prune(st, PruneLevel::Aggressive, "auto-");
+            est = self.effective_context_tokens(st);
+        }
+
+        let budget = st.budget(self.cfg);
+        if self.cfg.compact && est >= budget.compact_at {
+            match compact(
+                self.cfg,
+                &self.client,
+                &mut st.messages,
+                st.window,
+                self.cancel.as_deref(),
+            ) {
+                Ok(detail) => {
+                    st.keep_reasoning_tail = None;
+                    st.accounting.mark_history_mutated();
+                    self.persist_transcript(st);
+                    (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
+                }
+                Err(e) if e == CANCELLED_ERR => return Err(()),
+                Err(e) => {
+                    (self.on_event)(&AgentEvent::Compaction {
+                        ok: false,
+                        detail: format!("compaction failed: {}; trimming oldest history", e),
+                    });
+                    let _ = self.run_smart_prune(st, PruneLevel::Emergency, "emergency-");
+                    while self.effective_context_tokens(st) > budget.compact_at
+                        && drop_oldest_turn_group(&mut st.messages)
+                    {
+                        st.accounting.mark_history_mutated();
+                    }
+                    self.persist_transcript(st);
                 }
             }
+            est = self.effective_context_tokens(st);
         }
-        false
+
+        // >90% / >= input_limit: mandatory pre-flight budget validation.
+        let mut budget = st.budget(self.cfg);
+        if est >= budget.hard_validate_at || est >= budget.input_limit {
+            let layout = st.wire_layout();
+            if let Some(exact) = st.accounting.probe_exact_prompt_tokens(
+                &self.client,
+                self.cfg,
+                &st.messages,
+                layout,
+                self.include_oracle,
+                self.include_ask_user,
+                self.cancel.as_deref(),
+            ) {
+                est = exact;
+                budget = st.budget(self.cfg);
+            }
+            if est >= budget.input_limit {
+                if st.tighten_reasoning_tail(1) {
+                    st.accounting.mark_history_mutated();
+                }
+                let _ = self.run_smart_prune(st, PruneLevel::Emergency, "emergency-");
+                est = self.effective_context_tokens(st);
+            }
+            if self.cfg.compact && est >= budget.input_limit {
+                let tight_keep = (budget.input_limit / 6).clamp(1_024, 8_192);
+                match compact_messages_with_keep(
+                    self.cfg,
+                    &self.client,
+                    &mut st.messages,
+                    st.window,
+                    None,
+                    Some(tight_keep),
+                    self.cancel.as_deref(),
+                ) {
+                    Ok(detail) if detail != "nothing older to compact" => {
+                        st.keep_reasoning_tail = None;
+                        st.accounting.mark_history_mutated();
+                        self.persist_transcript(st);
+                        (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
+                    }
+                    Err(e) if e == CANCELLED_ERR => return Err(()),
+                    _ => {
+                        if st.tighten_reasoning_tail(0) {
+                            st.accounting.mark_history_mutated();
+                        }
+                        while self.effective_context_tokens(st) >= budget.input_limit
+                            && drop_oldest_turn_group(&mut st.messages)
+                        {
+                            st.accounting.mark_history_mutated();
+                        }
+                        self.persist_transcript(st);
+                    }
+                }
+                est = self.effective_context_tokens(st);
+            }
+        }
+
+        Ok(st.budget(self.cfg).generation_limit(est))
     }
 
     fn chat_with_retries(
         &self,
         turn_cfg: &Config,
         messages: &[Value],
+        layout: WireLayout,
         on_delta: &(dyn Fn(&str) + Sync),
         on_reasoning: &(dyn Fn(&str) + Sync),
         streamed_any: &AtomicBool,
@@ -423,10 +510,11 @@ impl RunnerCtx<'_> {
         let mut chat_res = None;
         for retry_attempt in 0..=2usize {
             streamed_any.store(false, Ordering::Relaxed);
-            let attempt_res = chat_with_tools(
+            let attempt_res = chat_with_layout(
                 &self.client,
                 turn_cfg,
                 messages,
+                layout,
                 true,
                 self.include_oracle,
                 self.include_ask_user,
@@ -462,6 +550,170 @@ impl RunnerCtx<'_> {
         chat_res.unwrap()
     }
 
+    /// Execute one inference turn with bounded automatic context-overflow
+    /// recovery (HTTP 400 / 413 / 422). Retries occur strictly before any
+    /// response text or tool execution, preventing duplicated actions.
+    fn chat_with_overflow_recovery(
+        &self,
+        st: &mut RunnerState,
+        turn_cfg: &mut Config,
+        on_delta: &(dyn Fn(&str) + Sync),
+        on_reasoning: &(dyn Fn(&str) + Sync),
+        streamed_any: &AtomicBool,
+    ) -> Result<(ChatResult, WireLayout), String> {
+        const MAX_OVERFLOW_RECOVERIES: usize = 3;
+        for recovery in 0..=MAX_OVERFLOW_RECOVERIES {
+            let layout = st.wire_layout();
+            match self.chat_with_retries(
+                turn_cfg,
+                &st.messages,
+                layout,
+                on_delta,
+                on_reasoning,
+                streamed_any,
+            ) {
+                Ok(res) => return Ok((res, layout)),
+                Err(err) => {
+                    if streamed_any.load(Ordering::Relaxed) || recovery == MAX_OVERFLOW_RECOVERIES {
+                        return Err(err);
+                    }
+                    let Some(ov) = ContextOverflow::parse(&err) else {
+                        return Err(err);
+                    };
+
+                    // 1. Update truth from the server's rejection.
+                    if let Some(real_win) = ov.window.filter(|&w| w >= 1024 && w < st.window) {
+                        st.window = real_win;
+                    }
+                    if let Some(real_prompt) = ov.prompt.filter(|&p| p > 0) {
+                        st.accounting
+                            .observe_measured(&st.messages, layout, real_prompt);
+                    }
+
+                    let budget = st.budget(self.cfg);
+                    let prev_max = turn_cfg.max_tokens;
+                    let min_useful_gen = (budget.reserved_output / 4)
+                        .clamp(1_024, 4_096)
+                        .min(prev_max);
+
+                    // 2. First attempt: reclaim via smart pruning + intra-turn reasoning trim,
+                    //    or fit max_tokens cleanly if comfortable generation room remains.
+                    let mut shrank_history = false;
+                    let prune_level = if recovery == 0 {
+                        PruneLevel::Aggressive
+                    } else {
+                        PruneLevel::Emergency
+                    };
+                    if st.tighten_reasoning_tail(if recovery == 0 { 1 } else { 0 }) {
+                        st.accounting.mark_history_mutated();
+                        shrank_history = true;
+                    }
+                    let mut saved = self.run_smart_prune(st, prune_level, "overflow-");
+                    if saved == 0 && prune_level == PruneLevel::Aggressive {
+                        saved = self.run_smart_prune(st, PruneLevel::Emergency, "overflow-");
+                    }
+                    if saved > 0 {
+                        shrank_history = true;
+                    }
+
+                    if shrank_history {
+                        let new_est = self.effective_context_tokens(st);
+                        let new_max = st.budget(self.cfg).generation_limit(new_est);
+                        turn_cfg.max_tokens = new_max;
+                        let room_ok = ov.prompt.map_or(true, |p| {
+                            new_est.saturating_add(min_useful_gen) <= st.window
+                                && (new_est < p || new_max < prev_max)
+                        });
+                        if room_ok {
+                            (self.on_event)(&AgentEvent::Compaction {
+                                ok: true,
+                                detail: format!(
+                                    "context overflow recovered: reclaimed ~{} tok, retrying with max_tokens={}",
+                                    saved, turn_cfg.max_tokens
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+
+                    // If pruning couldn't shrink further on first overflow, check whether
+                    // fitting max_tokens directly to the server's reported allowance leaves
+                    // healthy room for this reply.
+                    if recovery == 0 {
+                        if let Some(fitted) = ov.safe_fit_max_tokens(prev_max, min_useful_gen) {
+                            turn_cfg.max_tokens = fitted;
+                            (self.on_event)(&AgentEvent::Compaction {
+                                ok: true,
+                                detail: format!(
+                                    "context overflow recovered: adjusted max_tokens {} → {} to fit window ({})",
+                                    prev_max, fitted, st.window
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+
+                    // 3. Insufficient room remains: run structured compaction (tightening keep_tokens),
+                    //    falling back to dropping the oldest turn group if compaction cannot shrink further.
+                    let tight_keep = if recovery <= 1 {
+                        (budget.input_limit / 6).clamp(1_024, 8_192)
+                    } else {
+                        512
+                    };
+                    let mut compacted = false;
+                    if self.cfg.compact {
+                        match compact_messages_with_keep(
+                            self.cfg,
+                            &self.client,
+                            &mut st.messages,
+                            st.window,
+                            None,
+                            Some(tight_keep),
+                            self.cancel.as_deref(),
+                        ) {
+                            Ok(detail) if detail != "nothing older to compact" => {
+                                st.keep_reasoning_tail = None;
+                                st.accounting.mark_history_mutated();
+                                self.persist_transcript(st);
+                                (self.on_event)(&AgentEvent::Compaction {
+                                    ok: true,
+                                    detail: format!("overflow recovery: {detail}"),
+                                });
+                                compacted = true;
+                            }
+                            Err(e) if e == CANCELLED_ERR => return Err(CANCELLED_ERR.to_string()),
+                            _ => {}
+                        }
+                    }
+                    if !compacted {
+                        if drop_oldest_turn_group(&mut st.messages) {
+                            st.accounting.mark_history_mutated();
+                            self.persist_transcript(st);
+                            (self.on_event)(&AgentEvent::Compaction {
+                                ok: true,
+                                detail: "overflow recovery: dropped oldest conversation turn"
+                                    .to_string(),
+                            });
+                            compacted = true;
+                        }
+                    }
+
+                    let new_est = self.effective_context_tokens(st);
+                    let mut next_max = st.budget(self.cfg).generation_limit(new_est);
+                    if !compacted && !shrank_history {
+                        if let Some(fitted) = ov.safe_fit_max_tokens(prev_max, 256) {
+                            next_max = next_max.min(fitted);
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    turn_cfg.max_tokens = next_max;
+                }
+            }
+        }
+        Err("context overflow recovery exhausted".to_string())
+    }
+
     /// Attempt a low-effort finalize pass when a turn produced only reasoning or hit `max_tokens`.
     /// Returns `Some(result)` when the run is finished (recovered, cancelled, or errored).
     fn try_finalize_empty_reply(
@@ -489,7 +741,6 @@ impl RunnerCtx<'_> {
         });
         let mut finalize_cfg = self.cfg.clone();
         finalize_cfg.reasoning_effort = "low".to_string();
-        finalize_cfg.max_tokens = self.safe_max_tokens.clamp(1024, 6144);
         let nudge = if reasoning_trace.is_empty() {
             "Your previous turn hit the token limit before writing a visible reply. Write the concise final answer directly."
                 .to_string()
@@ -508,10 +759,15 @@ impl RunnerCtx<'_> {
         };
         let mut finalize_msgs = st.messages.clone();
         finalize_msgs.push(user_message(nudge));
-        match chat_with_tools(
+        let fin_layout = WireLayout::with_reasoning_tail(&finalize_msgs, Some(0));
+        let fin_est = st.accounting.prompt_tokens(&finalize_msgs, fin_layout).0;
+        let fin_budget = st.budget(self.cfg);
+        finalize_cfg.max_tokens = fin_budget.generation_limit(fin_est).min(6_144);
+        match chat_with_layout(
             &self.client,
             &finalize_cfg,
             &finalize_msgs,
+            fin_layout,
             false,
             self.include_oracle,
             self.include_ask_user,
@@ -525,12 +781,16 @@ impl RunnerCtx<'_> {
                     st.stats.total_in += r2.prompt_tokens;
                     st.stats.total_out += r2.completion_tokens;
                     if r2.prompt_tokens > 0 {
-                        st.last_prompt_tokens = r2.prompt_tokens;
-                        st.msgs_at_last_usage = finalize_msgs.len();
+                        st.accounting
+                            .observe_measured(&finalize_msgs, fin_layout, r2.prompt_tokens);
                     }
                     st.messages.push(r2.message);
                     self.persist_transcript(st);
-                    let ctx_now = self.effective_context_tokens(st);
+                    let ctx_now = if r2.prompt_tokens > 0 {
+                        r2.prompt_tokens.saturating_add(r2.completion_tokens)
+                    } else {
+                        self.effective_context_tokens(st)
+                    };
                     (self.on_event)(&AgentEvent::Turn {
                         n: turn,
                         context_tokens: ctx_now,
@@ -573,8 +833,8 @@ impl RunnerCtx<'_> {
         elapsed: u64,
         loop_warning: Option<String>,
     ) {
-        let pct = if self.window > 0 {
-            (ctx_now as f64 * 100.0 / self.window as f64).round() as usize
+        let pct = if st.window > 0 {
+            (ctx_now as f64 * 100.0 / st.window as f64).round() as usize
         } else {
             0
         };
@@ -595,7 +855,7 @@ impl RunnerCtx<'_> {
         };
         let mut trailer = format!(
             "\n[harness: turn {turn}/{} | ctx ~{ctx_now}/{} ({pct}%) | {elapsed}s{prune_part}{wrap_part}]",
-            self.max_turns, self.window
+            self.max_turns, st.window
         );
         let plan_line = plan_summary_line(self.cfg);
         if !plan_line.is_empty() {
@@ -615,6 +875,7 @@ impl RunnerCtx<'_> {
                 if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
                     let prev = val.as_str().unwrap_or("").to_string();
                     *val = Value::str(format!("{prev}{trailer}"));
+                    st.accounting.mark_dirty_at(idx);
                 }
             }
         }
@@ -716,7 +977,7 @@ pub fn run_agent_with_hooks(
     if cfg.depth == 0 {
         clear_completed_plan(cfg);
     }
-    let max_turns = cfg.max_turns.max(1);
+    let max_turns = cfg.turn_limit();
     let (raw_window, detected_slots) = resolve_server_caps(&client, cfg);
     let window = raw_window.max(4096);
     let server_slots = if cfg.depth == 0 {
@@ -736,33 +997,23 @@ pub fn run_agent_with_hooks(
         effective_cfg.slot_id = 0;
     }
     let cfg = &effective_cfg;
-    let safe_max_tokens = cfg.max_tokens.clamp(256, (window / 2).max(1024));
-    let threshold = if cfg.compact_threshold > 0 {
-        cfg.compact_threshold
-            .clamp(1024, window.saturating_sub(1024).max(1024))
-    } else if window > 20000 {
-        window - safe_max_tokens.min(16384)
-    } else {
-        (window * 3 / 4).max(1024)
-    };
+    let tool_schema_tokens =
+        active_tool_schema_tokens(cfg.depth, include_oracle, include_ask_user);
     let ctx = RunnerCtx {
         cfg,
         client,
-        window,
-        threshold,
-        safe_max_tokens,
         max_turns,
         include_oracle,
         include_ask_user,
-        tool_schema_tokens: active_tool_schema_tokens(cfg.depth, include_oracle, include_ask_user),
         cancel: hooks.cancel,
         on_event,
     };
     let mut st = RunnerState {
         messages: initial,
         stats: RunStats::new(),
-        last_prompt_tokens: 0,
-        msgs_at_last_usage: 0,
+        window,
+        accounting: PromptAccounting::new(tool_schema_tokens),
+        keep_reasoning_tail: None,
         last_written_sig: None,
         last_transcript_err: None,
         pending_edit_note: None,
@@ -783,7 +1034,8 @@ pub fn run_agent_with_hooks(
             match check_transcript_edit(cfg, &mut st.last_written_sig) {
                 Some(Some(edited)) => {
                     st.messages = edited;
-                    st.reset_usage();
+                    st.keep_reasoning_tail = None;
+                    st.accounting.mark_history_mutated();
                     on_event(&AgentEvent::Compaction {
                         ok: true,
                         detail: "adopted edited transcript.json".into(),
@@ -798,17 +1050,19 @@ pub fn run_agent_with_hooks(
                 None => {}
             }
         }
-        if ctx.maybe_compact_context(&mut st) {
-            st.stats.emit_metric(cfg, "cancelled", turn.saturating_sub(1));
-            ctx.persist_transcript(&mut st);
-            return Ok(());
-        }
+        let turn_max_tokens = match ctx.prepare_turn_context(&mut st) {
+            Ok(limit) => limit,
+            Err(()) => {
+                st.stats.emit_metric(cfg, "cancelled", turn.saturating_sub(1));
+                ctx.persist_transcript(&mut st);
+                return Ok(());
+            }
+        };
 
         // Keep messages[0] byte-identical across turns so local KV prefix caches
         // stay warm; live plan status rides in the per-turn [harness: ...] trailer.
-        let sent_len = st.messages.len();
         let mut turn_cfg = cfg.clone();
-        turn_cfg.max_tokens = safe_max_tokens;
+        turn_cfg.max_tokens = turn_max_tokens;
         turn_cfg.reasoning_effort = effective_turn_effort(
             &cfg.reasoning_effort,
             turn,
@@ -832,14 +1086,14 @@ pub fn run_agent_with_hooks(
                 text: t.to_string(),
             });
         };
-        let res = match ctx.chat_with_retries(
-            &turn_cfg,
-            &st.messages,
+        let (res, sent_layout) = match ctx.chat_with_overflow_recovery(
+            &mut st,
+            &mut turn_cfg,
             &on_delta,
             &on_reasoning,
             &streamed_any,
         ) {
-            Ok(r) => r,
+            Ok(pair) => pair,
             Err(e) if e == CANCELLED_ERR => {
                 st.stats.emit_metric(cfg, "cancelled", turn);
                 ctx.persist_transcript(&mut st);
@@ -866,12 +1120,13 @@ pub fn run_agent_with_hooks(
                 return Err(e);
             }
         };
+        let sent_len = st.messages.len();
         st.stats.total_in += res.prompt_tokens;
         st.stats.total_out += res.completion_tokens;
         st.stats.record_timings(&res.timings);
         if res.prompt_tokens > 0 {
-            st.last_prompt_tokens = res.prompt_tokens;
-            st.msgs_at_last_usage = sent_len;
+            st.accounting
+                .observe_measured(&st.messages[..sent_len], sent_layout, res.prompt_tokens);
         }
         st.messages.push(res.message.clone());
 
@@ -892,7 +1147,7 @@ pub fn run_agent_with_hooks(
                 let msg = if res.finish_reason == "length" {
                     format!(
                         "response hit max_tokens ({}) before finishing — raise max_tokens",
-                        safe_max_tokens
+                        turn_cfg.max_tokens
                     )
                 } else {
                     "model returned an empty reply".to_string()
@@ -905,7 +1160,11 @@ pub fn run_agent_with_hooks(
                 return Err(msg);
             }
             ctx.persist_transcript(&mut st);
-            let ctx_now = ctx.effective_context_tokens(&st);
+            let ctx_now = if res.prompt_tokens > 0 {
+                res.prompt_tokens.saturating_add(res.completion_tokens)
+            } else {
+                ctx.effective_context_tokens(&mut st)
+            };
             on_event(&AgentEvent::Turn {
                 n: turn,
                 context_tokens: ctx_now,
@@ -921,13 +1180,14 @@ pub fn run_agent_with_hooks(
 
         let mut last_tool_msg_idx: Option<usize> = None;
         let mut did_bash = false;
+        let mut history_mutated = false;
         let mut turn_all_readonly = !calls.is_empty();
         let mut turn_had_error = false;
         let workdir_str = cfg.workdir.to_string_lossy().to_string();
         let dispatch_ctx = ToolDispatchCtx {
             cfg,
             turn,
-            window,
+            window: st.window,
             server_slots,
             workdir_str: &workdir_str,
             eligible_prune_end: sent_len,
@@ -941,8 +1201,7 @@ pub fn run_agent_with_hooks(
             messages: &mut st.messages,
             recent_calls: &mut st.recent_calls,
             last_tool_msg_idx: &mut last_tool_msg_idx,
-            last_prompt_tokens: &mut st.last_prompt_tokens,
-            msgs_at_last_usage: &mut st.msgs_at_last_usage,
+            history_mutated: &mut history_mutated,
             oracle_calls: &mut st.stats.oracle_calls,
             edits_count: &mut st.stats.edits_count,
             edit_fails: &mut st.stats.edit_fails,
@@ -957,6 +1216,9 @@ pub fn run_agent_with_hooks(
         };
         for (call_idx, call) in calls.iter().enumerate() {
             dispatch_tool_call(&dispatch_ctx, &mut dispatch_state, call_idx, call);
+        }
+        if history_mutated {
+            st.accounting.mark_history_mutated();
         }
 
         // Track whether this turn was purely read-only so the next turn can
@@ -994,7 +1256,9 @@ pub fn run_agent_with_hooks(
                         .messages
                         .iter()
                         .rposition(|m| m.get_str("role") == Some("tool"));
-                    st.reset_usage();
+                    st.keep_reasoning_tail = None;
+                    st.accounting.mark_history_mutated();
+                    ctx.persist_transcript(&mut st);
                     on_event(&AgentEvent::Compaction {
                         ok: true,
                         detail: "adopted mid-turn transcript.json edit".into(),
@@ -1010,7 +1274,7 @@ pub fn run_agent_with_hooks(
             }
         }
 
-        let ctx_now = ctx.effective_context_tokens(&st);
+        let ctx_now = ctx.effective_context_tokens(&mut st);
         let elapsed = st.stats.started.elapsed().as_secs();
         ctx.append_turn_trailer(
             &mut st,

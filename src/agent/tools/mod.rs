@@ -7,7 +7,12 @@ mod web;
 mod widget_view;
 mod widgets;
 
-pub use context::{context_breakdown, wire_context_breakdown, ContextBreakdown};
+pub use context::{
+    context_breakdown, smart_prune_messages, wire_context_breakdown, ContextBreakdown, PruneLevel,
+    PruneReport,
+};
+#[cfg(test)]
+pub(crate) use context::auto_prune_stale_tool_outputs;
 pub(crate) use context::{handle_context_prune, prunable_stats};
 pub use defs::widget_tool_def;
 pub(crate) use defs::{

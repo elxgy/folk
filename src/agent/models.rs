@@ -25,6 +25,12 @@ pub struct ModelInfo {
     pub default_effort: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotStatus {
+    pub total: usize,
+    pub busy: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServerHealth {
     pub is_basalt: bool,
@@ -35,6 +41,8 @@ pub struct ServerHealth {
     pub percent: Option<u8>,
     pub model: Option<String>,
     pub max_context: usize,
+    pub slots_total: Option<usize>,
+    pub slots_busy: Option<usize>,
 }
 
 /// Strip a trailing `/v1` or `/v1/` suffix so root-level Basalt endpoints
@@ -67,6 +75,7 @@ pub fn parse_health(v: &Value) -> ServerHealth {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let max_context = positive_usize(v, "max_context").unwrap_or(0);
+    let slot_info = parse_slot_fields(v);
     ServerHealth {
         is_basalt,
         starting,
@@ -76,6 +85,8 @@ pub fn parse_health(v: &Value) -> ServerHealth {
         percent,
         model,
         max_context,
+        slots_total: slot_info.as_ref().map(|s| s.total).filter(|&n| n > 0),
+        slots_busy: slot_info.and_then(|s| s.busy),
     }
 }
 
@@ -216,6 +227,96 @@ fn positive_usize(v: &Value, key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+fn nonneg_usize(v: &Value, key: &str) -> Option<usize> {
+    v.get_num(key)
+        .filter(|n| n.is_finite() && *n >= 0.0 && *n < 1.0e6)
+        .map(|n| n.round() as usize)
+}
+
+fn slot_item_is_busy(item: &Value) -> bool {
+    if let Some(Value::Bool(b)) = item.get("is_processing") {
+        return *b;
+    }
+    if let Some(state) = item.get_str("state") {
+        let low = state.trim().to_ascii_lowercase();
+        return matches!(low.as_str(), "processing" | "busy" | "active" | "running");
+    }
+    if let Some(state_num) = item.get_num("state") {
+        return state_num.is_finite() && state_num >= 1.0;
+    }
+    if let Some(id_task) = item.get_num("id_task") {
+        return id_task.is_finite() && id_task >= 0.0;
+    }
+    false
+}
+
+fn parse_slot_fields(v: &Value) -> Option<SlotStatus> {
+    if let Some(items) = v.get("slots").and_then(|s| s.as_arr()) {
+        if !items.is_empty() {
+            let busy = items.iter().filter(|it| slot_item_is_busy(it)).count();
+            return Some(SlotStatus {
+                total: items.len(),
+                busy: Some(busy),
+            });
+        }
+    }
+    if let Some(nested) = v.get("slots").filter(|s| matches!(s, Value::Obj(_))) {
+        if let Some(st) = parse_slot_fields(nested) {
+            return Some(st);
+        }
+    }
+    let total = positive_usize(v, "total_slots")
+        .or_else(|| positive_usize(v, "max_slots"))
+        .or_else(|| positive_usize(v, "total"))
+        .or_else(|| positive_usize(v, "slots"))
+        .unwrap_or(0);
+    let busy = nonneg_usize(v, "busy_slots")
+        .or_else(|| nonneg_usize(v, "active_slots"))
+        .or_else(|| nonneg_usize(v, "slots_busy"))
+        .or_else(|| nonneg_usize(v, "slots_processing"))
+        .or_else(|| nonneg_usize(v, "in_flight"))
+        .or_else(|| nonneg_usize(v, "active_requests"))
+        .or_else(|| nonneg_usize(v, "processing"))
+        .or_else(|| nonneg_usize(v, "busy"))
+        .or_else(|| nonneg_usize(v, "active"))
+        .or_else(|| {
+            if total == 0 {
+                return None;
+            }
+            let avail = nonneg_usize(v, "available_slots")
+                .or_else(|| nonneg_usize(v, "free_slots"))
+                .or_else(|| nonneg_usize(v, "slots_idle"))
+                .or_else(|| nonneg_usize(v, "available"))
+                .or_else(|| nonneg_usize(v, "free"))?;
+            Some(total.saturating_sub(avail))
+        });
+    if total == 0 && busy.is_none() {
+        None
+    } else {
+        Some(SlotStatus { total, busy })
+    }
+}
+
+/// Parse live server slot capacity and busy count from llama.cpp `/slots` arrays
+/// or Basalt/proxy object payloads.
+pub fn parse_slot_status(v: &Value) -> Option<SlotStatus> {
+    match v {
+        Value::Arr(items) => {
+            if items.is_empty() {
+                None
+            } else {
+                let busy = items.iter().filter(|it| slot_item_is_busy(it)).count();
+                Some(SlotStatus {
+                    total: items.len(),
+                    busy: Some(busy),
+                })
+            }
+        }
+        Value::Obj(_) => parse_slot_fields(v),
+        _ => None,
+    }
+}
+
 /// Parse an OpenAI-style `/models` payload into model records. Tolerates both
 /// `data` (spec) and `models` (Basalt also repeats the list there).
 pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
@@ -293,34 +394,51 @@ pub(crate) fn slots_from_models(v: &Value) -> Option<usize> {
     pick_loaded(&models).map(|m| m.slots).filter(|n| *n > 0)
 }
 
+/// Probe live server slot count & occupancy from `/slots` first (llama.cpp / Basalt),
+/// falling back to `/props` (`total_slots`, unknown busy count).
+pub fn fetch_slot_status_timeout(
+    base_url: &str,
+    timeout: Duration,
+    api_key: Option<&str>,
+) -> Option<SlotStatus> {
+    let root = root_base_url(base_url);
+    let client =
+        parse_base_url(&root).ok()?.with_api_key(api_key.map(|s| s.trim().to_string()));
+    if let Ok((200, bytes)) = client.get_timeout("/slots", timeout) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = crate::json::parse(text) {
+                if let Some(st) = parse_slot_status(&v) {
+                    if st.total > 0 || st.busy.is_some() {
+                        return Some(st);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok((200, bytes)) = client.get_timeout("/props", timeout) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = crate::json::parse(text) {
+                if let Some(n) = crate::agent::session::slots_from_props(&v) {
+                    return Some(SlotStatus {
+                        total: n,
+                        busy: None,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Probe server slot count from `/props` (`total_slots`) or `/slots` (array length).
 pub fn fetch_slots_timeout(
     base_url: &str,
     timeout: Duration,
     api_key: Option<&str>,
 ) -> Option<usize> {
-    let root = root_base_url(base_url);
-    let client =
-        parse_base_url(&root).ok()?.with_api_key(api_key.map(|s| s.trim().to_string()));
-    if let Ok((200, bytes)) = client.get_timeout("/props", timeout) {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            if let Ok(v) = crate::json::parse(text) {
-                if let Some(n) = crate::agent::session::slots_from_props(&v) {
-                    return Some(n);
-                }
-            }
-        }
-    }
-    if let Ok((200, bytes)) = client.get_timeout("/slots", timeout) {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            if let Ok(Value::Arr(items)) = crate::json::parse(text) {
-                if !items.is_empty() {
-                    return Some(items.len());
-                }
-            }
-        }
-    }
-    None
+    fetch_slot_status_timeout(base_url, timeout, api_key)
+        .map(|s| s.total)
+        .filter(|&n| n > 0)
 }
 
 pub fn fetch_models_timeout_with_key(
@@ -467,5 +585,69 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].slots, 4);
         assert_eq!(slots_from_models(&v), Some(4));
+    }
+
+    #[test]
+    fn parses_live_slot_status_from_llamacpp_and_proxy_shapes() {
+        let arr = crate::json::parse(
+            r#"[{"id":0,"is_processing":true,"id_task":9},{"id":1,"is_processing":false,"id_task":-1},{"id":2,"state":"processing"},{"id":3,"state":0}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_slot_status(&arr),
+            Some(SlotStatus {
+                total: 4,
+                busy: Some(2),
+            })
+        );
+
+        let obj_avail = crate::json::parse(r#"{"total_slots":4,"available_slots":3}"#).unwrap();
+        assert_eq!(
+            parse_slot_status(&obj_avail),
+            Some(SlotStatus {
+                total: 4,
+                busy: Some(1),
+            })
+        );
+
+        let health_slots = crate::json::parse(
+            r#"{"status":"ok","service":"basalt","loaded":true,"slots":4,"active_slots":2,"max_context":262144}"#,
+        )
+        .unwrap();
+        let h = parse_health(&health_slots);
+        assert_eq!(h.slots_total, Some(4));
+        assert_eq!(h.slots_busy, Some(2));
+    }
+
+    #[test]
+    fn fetch_slot_status_reads_live_busy_from_http_slots_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"[{"id":0,"is_processing":true},{"id":1,"is_processing":false},{"id":2,"is_processing":false},{"id":3,"is_processing":true}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let st = fetch_slot_status_timeout(&base, Duration::from_secs(2), None);
+        let _ = handle.join();
+        assert_eq!(
+            st,
+            Some(SlotStatus {
+                total: 4,
+                busy: Some(2),
+            })
+        );
     }
 }

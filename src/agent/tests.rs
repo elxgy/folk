@@ -24,6 +24,21 @@ fn config_defaults_to_qwen_on_8082() {
     assert_eq!(c.max_tokens, 16_384);
 }
 
+#[test]
+fn turn_limits_follow_agent_depth_and_respect_smaller_budgets() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.turn_limit(), 100);
+    cfg.depth = 1;
+    assert_eq!(cfg.turn_limit(), 50);
+    cfg.depth = 2;
+    cfg.max_turns = 200;
+    assert_eq!(cfg.turn_limit(), 50);
+    cfg.max_turns = 8;
+    assert_eq!(cfg.turn_limit(), 8);
+    cfg.max_turns = 0;
+    assert_eq!(cfg.turn_limit(), 1);
+}
+
 fn msg(role: &str, content: &str) -> Value {
     Value::obj(vec![
         ("role".into(), Value::str(role)),
@@ -1032,4 +1047,246 @@ fn e2e_transcript_write_failure_emits_warning_instead_of_silent_loss() {
     assert_eq!(ws.len(), 1, "expected exactly 1 warning, got {:?}", *ws);
     assert!(ws[0].contains("cannot create session dir") || ws[0].contains("cannot write transcript"));
     let _ = fs::remove_file(&blocker);
+}
+
+#[test]
+fn e2e_recovers_from_exact_basalt_http_400_context_overflow() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_max_tokens = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let seen_srv = seen_max_tokens.clone();
+    let srv = thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let body = read_http_body(&mut s);
+            let parsed = crate::json::parse(&body).unwrap();
+            let mt = parsed.get_num("max_tokens").unwrap_or(0.0) as usize;
+            seen_srv.lock().unwrap().push(mt);
+            if attempt == 0 {
+                // Exact HTTP 400 error reported by Basalt on 262,144 window.
+                let err_body = r#"{"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (249029 tokens) + max tokens (16384) exceeds the context (262144); requests are never truncated. Send a smaller max_tokens (at most 13107 here), or start the server with --fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a model entry of the --config file) to shorten it to the room left"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else {
+                write_sse(
+                    &mut s,
+                    &[r#"{"choices":[{"delta":{"content":"Recovered cleanly!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":249029,"completion_tokens":12}}"#.to_string()],
+                );
+            }
+        }
+    });
+
+    let cfg = Config {
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        workdir: std::env::temp_dir(),
+        context_window: 262_144,
+        max_tokens: 16_384,
+        ..Config::default()
+    };
+    let final_reply = Arc::new(Mutex::new(String::new()));
+    let fr_cb = final_reply.clone();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n_cb = notices.clone();
+    run_agent(
+        &cfg,
+        initial_messages("t.json", "Continue implementing feature".into()),
+        &|ev| match ev {
+            AgentEvent::Final { text } => *fr_cb.lock().unwrap() = text.clone(),
+            AgentEvent::Compaction { detail, .. } => n_cb.lock().unwrap().push(detail.clone()),
+            _ => {}
+        },
+    )
+    .unwrap();
+    srv.join().unwrap();
+
+    let mts = seen_max_tokens.lock().unwrap();
+    assert_eq!(mts.len(), 2, "expected 1 automatic recovery retry, got {mts:?}");
+    assert_eq!(mts[0], 16_384);
+    assert!(
+        mts[1] <= 13_107 && mts[1] >= 12_000,
+        "retry max_tokens should fit safely inside 13107 room, got {}",
+        mts[1]
+    );
+    assert_eq!(*final_reply.lock().unwrap(), "Recovered cleanly!");
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("context overflow recovered")),
+        "expected recovery notice, got {:?}",
+        *notices.lock().unwrap()
+    );
+}
+
+#[test]
+fn e2e_overflow_recovery_compacts_when_generation_room_too_small() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rb_srv = req_bodies.clone();
+    let srv = thread::spawn(move || {
+        // 1: initial inference -> HTTP 400 (only 336 tokens left — too small to fit)
+        // 2: structured compaction request -> 200 checkpoint summary
+        // 3: retried inference with compacted history -> 200 final answer
+        for step in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let body = read_http_body(&mut s);
+            rb_srv.lock().unwrap().push(body.clone());
+            if step == 0 {
+                let err_body = r#"{"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (261800 tokens) + max tokens (16384) exceeds the context (262144); requests are never truncated. Send a smaller max_tokens (at most 336 here)"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if step == 1 {
+                write_sse(
+                    &mut s,
+                    &[r###"{"choices":[{"delta":{"content":"## Original Objective & User Corrections\nShip compact recovery"},"finish_reason":"stop"}]}"###.to_string()],
+                );
+            } else {
+                write_sse(
+                    &mut s,
+                    &[r#"{"choices":[{"delta":{"content":"Done after compaction!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4200,"completion_tokens":18}}"#.to_string()],
+                );
+            }
+        }
+    });
+
+    let cfg = Config {
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        workdir: std::env::temp_dir(),
+        context_window: 262_144,
+        max_tokens: 16_384,
+        ..Config::default()
+    };
+    let initial = vec![
+        msg("system", "You are a helpful coding agent."),
+        msg("user", "Earlier task"),
+        msg("assistant", "Earlier detailed answer."),
+        msg("user", "Follow-up task"),
+    ];
+    let final_reply = Arc::new(Mutex::new(String::new()));
+    let fr_cb = final_reply.clone();
+    run_agent(&cfg, initial, &|ev| {
+        if let AgentEvent::Final { text } = ev {
+            *fr_cb.lock().unwrap() = text.clone();
+        }
+    })
+    .unwrap();
+    srv.join().unwrap();
+
+    let bodies = req_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].contains("Original Objective & User Corrections"));
+    assert!(bodies[2].contains("<context_summary>"));
+    assert_eq!(*final_reply.lock().unwrap(), "Done after compaction!");
+}
+
+#[test]
+fn e2e_high_pressure_probes_server_tokenizer_and_clamps_max_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_max = Arc::new(Mutex::new(0usize));
+    let sp_srv = seen_paths.clone();
+    let sm_srv = seen_max.clone();
+    let srv = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= hdr_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            sp_srv.lock().unwrap().push(path.clone());
+            let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            if path == "/apply-template" {
+                let json = r#"{"prompt":"rendered prompt"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if path == "/tokenize" {
+                // Report exact 7,200 tokens inside an 8,192 window (leaving 992 tokens).
+                let json = r#"{"count":7200}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else {
+                let parsed = crate::json::parse(body).unwrap();
+                *sm_srv.lock().unwrap() = parsed.get_num("max_tokens").unwrap_or(0.0) as usize;
+                write_sse(
+                    &mut s,
+                    &[r#"{"choices":[{"delta":{"content":"fit ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7200,"completion_tokens":8}}"#.to_string()],
+                );
+            }
+        }
+    });
+
+    let cfg = Config {
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        workdir: std::env::temp_dir(),
+        context_window: 8_192,
+        max_tokens: 4_096,
+        compact: false, // disable compaction to force >90% HardValidate path directly
+        ..Config::default()
+    };
+    let big_user = "code_token_alpha ".repeat(1_500);
+    let initial = vec![msg("system", "sys"), msg("user", &big_user)];
+    run_agent(&cfg, initial, &|_| {}).unwrap();
+    srv.join().unwrap();
+
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(
+        *paths,
+        vec!["/apply-template", "/tokenize", "/v1/chat/completions"]
+    );
+    let sent_max = *seen_max.lock().unwrap();
+    assert!(
+        sent_max > 0 && 7_200 + sent_max <= 8_192,
+        "clamped max_tokens must fit inside 8192 window, got {sent_max}"
+    );
 }

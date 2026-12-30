@@ -157,9 +157,6 @@ pub(crate) fn run_subagent(
         .unwrap_or_else(|| "complete the task independently".to_string());
     let mut sub = cfg.clone();
     sub.depth = cfg.depth + 1;
-    // Cap subagents to a focused turn budget so a runaway child cannot burn
-    // 50 turns and die empty-handed; the trailer nudges wrap-up at turn N-2.
-    sub.max_turns = cfg.max_turns.clamp(1, 20);
     // Reuse the parent's resolved context window and pin to an assigned worker slot
     // so the parent's KV cache on slot 0 stays warm in VRAM.
     sub.context_window = window;

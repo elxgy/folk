@@ -38,8 +38,7 @@ pub(crate) struct ToolDispatchState<'a> {
     pub messages: &'a mut Vec<Value>,
     pub recent_calls: &'a mut Vec<(String, String, bool)>,
     pub last_tool_msg_idx: &'a mut Option<usize>,
-    pub last_prompt_tokens: &'a mut usize,
-    pub msgs_at_last_usage: &'a mut usize,
+    pub history_mutated: &'a mut bool,
     pub oracle_calls: &'a mut usize,
     pub edits_count: &'a mut usize,
     pub edit_fails: &'a mut usize,
@@ -213,10 +212,17 @@ fn handle_web_fetch_call(
 ) {
     let url = args.get_str("url").unwrap_or("").trim();
     let query = args.get_str("query").unwrap_or("").trim();
+    let urls_count = args
+        .get("urls")
+        .and_then(Value::as_arr)
+        .map(|a| a.len())
+        .unwrap_or(0);
     let label = if !url.is_empty() && !query.is_empty() {
         format!("web_fetch {url} ({})", one_line(query, 48))
     } else if !url.is_empty() {
         format!("web_fetch {url}")
+    } else if urls_count > 0 {
+        format!("web_fetch {urls_count} URLs")
     } else {
         format!("web_fetch {}", one_line(query, 80))
     };
@@ -248,12 +254,12 @@ fn handle_web_search_call(
 ) {
     let query = args.get_str("query").unwrap_or("").trim();
     let domain = args.get_str("domain").unwrap_or("").trim();
-    let source = args.get_str("source").unwrap_or("").trim();
+    let category = args.get_str("category").unwrap_or("").trim();
     let mut label = format!("web_search {}", one_line(query, 90));
     if !domain.is_empty() {
         label.push_str(&format!(" ({domain})"));
-    } else if !source.is_empty() && !source.eq_ignore_ascii_case("auto") {
-        label.push_str(&format!(" ({source})"));
+    } else if !category.is_empty() && !category.eq_ignore_ascii_case("general") {
+        label.push_str(&format!(" ({category})"));
     }
     (ctx.on_event)(&AgentEvent::ToolCall {
         n: ctx.turn,
@@ -352,10 +358,14 @@ fn handle_context_prune_call(
             "context_prune replace".into()
         },
     });
-    let (out, pruned) = handle_context_prune(state.messages, args, ctx.eligible_prune_end);
+    let (out, pruned) = handle_context_prune(
+        state.messages,
+        args,
+        ctx.eligible_prune_end,
+        ctx.cfg.session_dir.as_deref(),
+    );
     if pruned {
-        *state.last_prompt_tokens = 0;
-        *state.msgs_at_last_usage = 0;
+        *state.history_mutated = true;
         (ctx.on_event)(&AgentEvent::Compaction {
             ok: true,
             detail: out.clone(),

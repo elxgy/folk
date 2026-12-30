@@ -9,6 +9,8 @@ pub const DEFAULT_MODEL: &str = "Qwen4-35B-A3B";
 /// Reasoning models (e.g. Qwen4-35B) routinely burn >4k tokens
 /// thinking on non-trivial tasks, so default to 16,384.
 pub const DEFAULT_MAX_TOKENS: usize = 16_384;
+pub const DEFAULT_MAX_TURNS: usize = 100;
+const SUBAGENT_MAX_TURNS: usize = 50;
 
 #[derive(Clone)]
 pub struct Config {
@@ -39,9 +41,9 @@ pub struct Config {
     pub oracle: OracleConfig,
     /// Optional iterative loop mode (`Off | Auto | Refine | Deep | Verify | Race`).
     pub loop_cfg: LoopConfig,
-    /// Optional web search backend (`""` / `"auto"` = open sources, `"searxng"`, `"brave"`, `"tavily"`, `"exa"`).
+    /// Web search backend (`"searxng"` default, or `"brave"`, `"tavily"`, `"exa"`).
     pub search_provider: String,
-    /// Self-hosted SearXNG base URL (e.g. `http://localhost:8080`).
+    /// SearXNG base URL (default `http://127.0.0.1:8888`, locally managed by Folk).
     pub search_url: String,
     /// Optional API key for Brave / Tavily / Exa web search.
     pub search_api_key: String,
@@ -60,7 +62,7 @@ impl Default for Config {
             workdir: PathBuf::from("."),
             context_window: 0,
             tool_timeout_secs: 120,
-            max_turns: 50,
+            max_turns: DEFAULT_MAX_TURNS,
             temperature: 0.2,
             reasoning_effort: String::new(),
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -74,8 +76,8 @@ impl Default for Config {
             server_slots: 0,
             oracle: OracleConfig::default(),
             loop_cfg: LoopConfig::default(),
-            search_provider: String::new(),
-            search_url: String::new(),
+            search_provider: "searxng".to_string(),
+            search_url: crate::agent::DEFAULT_SEARXNG_URL.to_string(),
             search_api_key: String::new(),
             allow_destructive: false,
             depth: 0,
@@ -84,6 +86,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(super) fn turn_limit(&self) -> usize {
+        if self.depth == 0 {
+            self.max_turns.max(1)
+        } else {
+            self.max_turns.clamp(1, SUBAGENT_MAX_TURNS)
+        }
+    }
+
     /// Defaults + `FOLK_*` environment overrides.
     pub fn from_env() -> Self {
         let mut c = Config::default();
@@ -183,36 +193,50 @@ impl Config {
         if let Some(v) = env_var("LOOP_VERIFY_CMD") {
             c.loop_cfg.verify_cmd = v.trim().to_string();
         }
-        if let Some(v) = env_var("SEARCH_PROVIDER") {
-            let p = v.trim().to_ascii_lowercase();
-            if matches!(p.as_str(), "" | "auto" | "searxng" | "brave" | "tavily" | "exa") {
-                c.search_provider = p;
-            }
-        }
-        if let Some(v) = env_var("SEARCH_URL") {
-            let u = v.trim().to_string();
-            if !u.is_empty() {
-                c.search_url = u;
-            }
-        }
-        if let Some(v) = env_var("SEARCH_API_KEY") {
-            c.search_api_key = v.trim().to_string();
-        } else if let Some(v) = env_var("BRAVE_API_KEY") {
-            if !v.trim().is_empty() {
-                c.search_provider = "brave".to_string();
-                c.search_api_key = v.trim().to_string();
-            }
-        } else if let Some(v) = env_var("TAVILY_API_KEY") {
-            if !v.trim().is_empty() {
-                c.search_provider = "tavily".to_string();
-                c.search_api_key = v.trim().to_string();
-            }
-        } else if let Some(v) = env_var("EXA_API_KEY") {
-            if !v.trim().is_empty() {
-                c.search_provider = "exa".to_string();
-                c.search_api_key = v.trim().to_string();
-            }
-        }
+        c.apply_search_env(env_var);
         c
     }
+
+    pub fn apply_search_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        if let Some(provider) = get("SEARCH_PROVIDER") {
+            let provider = provider.trim().to_ascii_lowercase();
+            let selected = match provider.as_str() {
+                "" | "auto" | "searxng" => "searxng",
+                "brave" | "tavily" | "exa" => &provider,
+                _ => &self.search_provider,
+            };
+            if selected != self.search_provider {
+                self.search_api_key.clear();
+                self.search_provider = selected.to_string();
+            }
+        }
+        if let Some(url) = get("SEARCH_URL").filter(|v| !v.trim().is_empty()) {
+            self.search_url = url.trim().to_string();
+        }
+        let key = get("SEARCH_API_KEY").or_else(|| match self.search_provider.as_str() {
+            "brave" => get("BRAVE_API_KEY"),
+            "tavily" => get("TAVILY_API_KEY"),
+            "exa" => get("EXA_API_KEY"),
+            _ => None,
+        });
+        if let Some(key) = key {
+            self.search_api_key = key.trim().to_string();
+        }
+    }
+}
+
+#[test]
+fn provider_keys_cannot_redirect_search_or_cross_between_providers() {
+    let mut cfg = Config::default();
+    cfg.apply_search_env(|name| (name == "BRAVE_API_KEY").then(|| "a".into()));
+    assert_eq!(cfg.search_provider, "searxng");
+    cfg.apply_search_env(|name| match name {
+        "SEARCH_PROVIDER" => Some("exa".into()),
+        "BRAVE_API_KEY" => Some("a".into()),
+        "EXA_API_KEY" => Some("b".into()),
+        _ => None,
+    });
+    assert_eq!(cfg.search_api_key, "b");
+    cfg.apply_search_env(|name| (name == "SEARCH_PROVIDER").then(|| "tavily".into()));
+    assert!(cfg.search_api_key.is_empty());
 }
