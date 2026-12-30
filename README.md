@@ -18,9 +18,9 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.webp" width="960" alt="folk desktop walkthrough: Qwen4-35B-A3B running locally in /goal mode inside an isolated wt-goal worktree, catching a streaming EOF bug via the Implementation Analyst, rolling a fresh Pass 2 context to fix it, and surfacing View Diff and Apply.">
+  <img src="assets/demo.webp" width="960" alt="folk desktop walkthrough: Qwen4-35B-A3B running locally in /goal mode inside an isolated wt-goal worktree, catching a streaming EOF bug via the Implementation Analyst, rolling a fresh Pass 2 context to fix it, and presenting the verified report alongside measured context accounting.">
   <br>
-  <sub><code>Qwen4-35B-A3B</code> running locally on Basalt (4 slots): <code>/goal</code> freezes criteria in an isolated <code>wt-goal</code> worktree, catches an EOF bug via the Implementation Analyst after <code>cargo check</code> passes, rolls a fresh Pass 2 context, and stages <b>View Diff</b> / <b>Apply</b>.</sub>
+  <sub><code>Qwen4-35B-A3B</code> running locally on Basalt (4 slots): <code>/goal</code> freezes criteria in an isolated <code>wt-goal</code> worktree, catches an EOF bug via the Implementation Analyst after <code>cargo check</code> passes, rolls a fresh Pass 2 context, and verifies every criterion with <code>file:line</code> proof.</sub>
 </p>
 
 ---
@@ -32,37 +32,46 @@ Frontier agent harnesses have shown that when a massive cloud model can reason a
 Local inference runs into hard physical constraints that hosted APIs hide:
 
 - **KV-cache eviction is expensive.** Mutating the system prompt mid-session invalidates gigabytes of KV cache and turns every turn into a multi-second prefill stall. Folk keeps `messages[0]` byte-identical for the entire session, rides dynamic state (plan, loop notes) in a trailing harness note, sends `cache_prompt: true`, and pins parallel subagents onto separate Basalt / llama.cpp slots (`slot 0` stays dedicated to the parent thread).
-- **Context windows degrade fast under noise.** Dumping 40 KB of build output wrecks small-model attention. Folk auto-detects the real context window and slot count from `/props` and `/v1/models`, middle-truncates noisy tool output with spill-to-disk pointers, gives the model `context_prune` with stable observation IDs (`obs-<call_id>`), and compacts assistant+tool groups atomically.
-- **Local failure modes are mechanical.** Repetition tails, trailing-comma JSON tool calls, mid-stream stalls, and single-pass blind spots happen constantly at 30–40B scale. Folk absorbs them silently at the harness layer — repetition-tail abort (on both prose and tool arguments), lenient JSON repair, doom-loop guards, static-check multi-pass verification, and optional read-only escalation (`ask_oracle`) to a bigger advisor model when truly stuck.
+- **Context windows degrade fast under noise.** Dumping 40 KB of build output or raw source files wrecks small-model attention. Folk auto-detects the real context window and slot count from `/props` and `/v1/models`, redirects un-piped whole-file `bash` reads (`>= 300` lines) to targeted `repo_map` slices with an inline symbol outline, middle-truncates noisy tool output with spill-to-disk pointers, enforces adaptive context pressure bands (smart semantic pruning + archiving under `<session_dir>/outputs/`, 8-section structured checkpoint compaction, dynamic `max_tokens` fit, and automatic HTTP 400/413/422 overflow recovery), and gives the model explicit `context_prune` with stable observation IDs (`obs-<call_id>`).
+- **Local failure modes are mechanical.** Repetition tails, trailing-comma JSON tool calls, mid-stream stalls, invalid mixed tool batches, and single-pass blind spots happen constantly at 30–40B scale. Folk absorbs them cleanly at the harness layer — repetition-tail abort (on both prose and tool arguments), lenient JSON repair, atomic pre-validated tool batches, stale-edit revision checks, doom-loop guards, bounded process RAM via Linux systemd user scopes, static-check multi-pass verification, and optional read-only escalation (`ask_oracle`, with canonical-path secret/credential filtering) when truly stuck.
 - **Long tasks suffer from context rot.** Instead of letting one giant 80-turn session drift, `/goal` freezes acceptance criteria upfront, rolls fresh contexts inside an isolated git worktree (`wt-goal`), and verifies *actual implementation quality* before stopping.
 - **Zero dependency bloat.** The entire agent core (`src/agent/`, hand-rolled HTTP/1.1 + cancelable SSE, hand-rolled JSON) is **std-only Rust** — zero serde/reqwest/tokio, builds offline in seconds, and powers every surface: CLI, native GPUI desktop app (`folk-gui`), daemon, localhost web UI, MCP, and ACP.
 
 | Concern | Typical cloud harness | folk (local-first) |
 | --- | --- | --- |
 | **Prompt & KV cache** | Rewrites system prompt with dynamic reminders | Immutable `messages[0]` + `cache_prompt: true` + explicit slot pinning (`slot 0` parent, worker slots for subagents) |
-| **Context & memory** | Blind truncation or opaque compaction | Live `/props` window probe, spill-to-disk pointers, stable-ID `context_prune`, real token breakdown in Overview |
-| **Failure recovery** | Assumes frontier tool accuracy | Lenient tool-JSON repair, repetition-tail abort, doom-loop guards, static-check passes, optional read-only Oracle |
+| **Context & memory** | Blind truncation or opaque compaction | Adaptive pressure bands, fail-open `bash` large-read guard with inline outline, spill-to-disk archiving, stable-ID `context_prune`, 8-section checkpoint compaction, automatic HTTP overflow recovery |
+| **Failure & safety** | Assumes frontier tool accuracy | Atomic tool-batch pre-validation, lenient tool-JSON repair, repetition-tail abort, session write leases & backup recovery, cgroup memory caps, `ask_oracle` secret denylist |
 | **Autonomous work** | Fixed turn cap in one degrading thread | Unbounded `/goal` loop rolling fresh contexts in isolated `wt-goal` until a read-only Implementation Analyst verifies `file:line` proof |
-| **Footprint** | Node/Electron runtime + heavy dependency tree | Std-only Rust core + native GPUI desktop shell, compiles offline with zero idle CPU spin |
+| **Footprint** | Node/Electron runtime + heavy dependency tree | Std-only Rust core + native GPUI `0.3.0` desktop shell, compiles offline with zero idle CPU spin |
 
 ---
 
 ## Desktop workspace
 
-`folk-gui` is a native, borderless desktop workspace with four dual-mode dark/light themes (`Storm Slate`, `Elbe Nocturne`, `Dresden Lantern`, `Obsidian`) plus JSON custom themes in `~/.folk/themes/`.
+`folk-gui` is a native, borderless GPUI `0.3.0` desktop workspace with four dual-mode dark/light themes (`Storm Slate`, `Elbe Nocturne`, `Dresden Lantern`, `Obsidian`) plus JSON custom themes in `~/.folk/themes/`.
 
-The right panel opens straight to **Overview** — combining real-time Context & Slot accounting, active `/goal` criteria, Tasks, parallel Subagents, and customizable **native widgets** — while **Files** and **Changes** stay one click away.
+- **Overview & measured context:** Real-time **Context** accounting (`Used / Reserved / Available` with reserved-output bar marker, `measured` vs `est.` chip, 4-part breakdown across `Instructions`, `Conversation`, `Tool outputs`, and `Reasoning`, reclaimable estimate, and one-click **Prune** / **Compact**), active `/goal` criteria, Tasks, parallel Subagents, and customizable widgets — with **Files** and **Changes** one click away.
+- **Integrated PTY terminal drawer:** Toggle a per-thread bottom shell anytime via `Ctrl+J` (or the header toggle), with `vt100` emulation, theme-matched ANSI colors, scrollback jump pill, clear/restart controls, and resizable height.
+- **Detachable native widgets:** Build live GPU-rendered telemetry gauges, sparklines, charts, or SVG cards via `/widget` or **+ › Build with agent**, then detach any card into a draggable, resizable floating block that stays visible even when the right sidebar is collapsed.
+- **In-app attachment picker:** Press **+** in the composer to search workspace files or browse folders with quick-jump places, a hidden-file toggle, and multi-select badges (plus clipboard image paste and drag-and-drop for images & PDFs).
 
 <p align="center">
-  <img src="assets/workspace-light.png" width="960" alt="folk in Cloudbreak Light showing an everyday coding thread with a de-boxed Markdown verification table, expanded Context and 4 Basalt Slots breakdown, Tasks, and parallel Subagents.">
+  <img src="assets/workspace-light.png" width="960" alt="folk in Cloudbreak Light showing an everyday coding thread with parallel subagents, a clean Markdown verification table, and the flat borderless Context breakdown with Used, Reserved, Available, measured status, Reclaimable tokens, and Prune/Compact actions.">
   <br>
-  <sub><b>Overview &amp; Cloudbreak Light:</b> live Context and Basalt slot accounting (<code>4 slots</code>), atomic pruning/compaction controls, active tasks, and parallel subagent summaries alongside clean Markdown tables and code.</sub>
+  <sub><b>Overview &amp; Cloudbreak Light:</b> measured Context accounting (<code>Used / Reserved / Available</code>, 4-part breakdown, reclaimable estimate, and one-click <b>Prune</b> / <b>Compact</b>), Basalt slot &amp; KV hit telemetry, active tasks, and parallel subagents.</sub>
 </p>
 
 <p align="center">
-  <img src="assets/custom-widgets.png" width="960" alt="folk in Storm Slate Dark showing agent-built native widgets: a Local inference KV and Basalt slot arc gauge with throughput sparkline alongside Workspace checks.">
+  <img src="assets/terminal-drawer.png" width="960" alt="folk in Storm Slate Dark showing the integrated bottom PTY terminal drawer running cargo test and git status alongside a verified /goal report and live Context sidebar.">
   <br>
-  <sub><b>Agent-built native widgets (Storm Slate Dark):</b> ask Folk via <code>/widget</code> or <b>+ › Build with agent</b> to build live Basalt telemetry gauges, charts, or workspace status cards that inherit your active theme. See <a href="docs/widgets.md">docs/widgets.md</a>.</sub>
+  <sub><b>Integrated PTY terminal drawer (<code>Ctrl+J</code>):</b> per-thread interactive shell with theme-matched ANSI colors, quick restart/clear controls, and resizable drawer height right beneath the composer.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/floating-widgets.png" width="960" alt="folk in Storm Slate Dark showing a detached floating Local inference GPU widget with a 240-degree VRAM arc gauge, Basalt slot badge, memory split bar, and tok/s sparkline alongside a docked Workspace checks card.">
+  <br>
+  <sub><b>Native GPU &amp; detachable floating widgets:</b> ask Folk via <code>/widget</code> to build live telemetry gauges, charts, or status cards, then detach any block to drag, resize, or shade it anywhere over the workspace. See <a href="docs/widgets.md">docs/widgets.md</a>.</sub>
 </p>
 
 Visual design tokens, themes, and icon specs live in [`docs/DESIGN-SHEET.md`](docs/DESIGN-SHEET.md).
@@ -73,9 +82,9 @@ Visual design tokens, themes, and icon specs live in [`docs/DESIGN-SHEET.md`](do
 
 `/goal` is designed for larger tasks you want verified end-to-end without babysitting or context rot:
 
-1. **Isolated worktree (`wt-goal`)** — Runs in `<session_dir>/wt-goal` (snapshotting any pre-existing dirty files into its detached base commit). Your real working tree stays untouched until you inspect **View Diff** and click **Apply** (which saves a safety checkpoint first so `/undo` can always revert).
+1. **Isolated worktree (`wt-goal`)** — Runs in `<session_dir>/wt-goal` (snapshotting any pre-existing dirty files into its detached base commit). Your real working tree stays untouched until you inspect **Changes › Worktrees** and apply (which saves a safety checkpoint first so `/undo` can always revert).
 2. **Frozen acceptance criteria** — Phase 0 writes concrete criteria (`C1..Cn`) and milestones into `goal.json` + `plan.json` before coding starts, preventing goalpost shifting.
-3. **Real implementation analysis, not just static checks** — Static checks (`cargo check`, `tsc`, `--check`) act only as the fast-fail floor. A fresh, read-only, tool-using **Implementation Analyst** inspects real files, callers, edge cases, and tests, grading every criterion `PASS` / `FAIL` with cited `file:line` or command evidence (rubber-stamped `PASS` without proof is automatically rejected).
+3. **Real implementation analysis, not just static checks** — Static checks (`cargo check`, `tsc`, `--check`) act only as the fast-fail floor. A fresh, read-only, tool-using **Implementation Analyst** inspects real files, callers, edge cases, and tests, grading every criterion `PASS` / `FAIL` with cited `file:line` or command evidence (rubber-stamped `PASS` without reading the exact changed file is automatically rejected).
 4. **No arbitrary pass or time caps** — Rolls fresh builder contexts (up to 100 turns per pass by default) until verified, interrupted (`Esc`), or paused on a genuine 3× zero-delta deadlock.
 5. **Strategic Oracle checkpoints** — When Oracle is enabled (and `--no-oracle` isn't passed), Folk consults Oracle at three high-leverage moments: drafting the Phase 0 criteria, diagnosing a 2-pass stall, and running an independent read-only final audit before declaring **Goal Achieved**.
 
@@ -90,7 +99,7 @@ Visual design tokens, themes, and icon specs live in [`docs/DESIGN-SHEET.md`](do
 folk --goal --workdir ~/Projects/myproj "Add token-bucket rate limiter with burst tests"
 ```
 
-Completed goals leave Overview automatically. Their reports remain in the thread. Review pending edits in **Changes › Worktrees** before applying them. Paused and blocked goals stay visible. The X dismisses a goal without discarding its worktree.
+Completed goals leave Overview automatically while their reports remain in the thread; review pending edits in **Changes › Worktrees** before applying them. Paused and blocked goals stay visible, and dismissing a goal never discards its worktree.
 
 ---
 
@@ -109,21 +118,21 @@ Static checks cover `cargo check`, `tsc --noEmit`, `go vet`, `ruff`/`pyright`, M
 
 ## Tools
 
-Dynamically gated by role and depth (subagents and the read-only Implementation Analyst only see safe inspection tools):
+Dynamically gated by role and depth (subagents and the read-only Implementation Analyst only see safe inspection tools, and multi-call turns are pre-validated atomically before any side effects run):
 
 | Tool | Purpose |
 | --- | --- |
-| `bash` | non-login shell with cached login `PATH`, process-group timeout/cancel, streaming, destructive-command gate |
-| `edit_file` | exact / whitespace-tolerant edits with unified diff output |
-| `repo_map` | fast symbol outline so small models locate code in one turn |
+| `bash` | non-login shell with cached login `PATH`, process-group timeout/cancel, streaming + bounded spill-to-disk, destructive-command gate, automatic Linux cgroup memory caps, and fail-open large-read guard (`>= 300` lines) with inline `repo_map` outline |
+| `edit_file` | exact / whitespace-tolerant edits with stale-edit revision checks (`expected_rev`), overwrite guard, and unified diff output |
+| `repo_map` | fast symbol outline, bounded `read` slices (`120` lines / `10 KB`, including saved session `outputs/`), and literal workspace `search` |
 | `web_search` | search through Folk-managed SearXNG by default, with Brave, Tavily and Exa available in Settings |
 | `web_fetch` | read up to four URLs, extract page text, JSON or PDF content, and save long output in the session |
 | `plan` | persistent step tracker synced live to **Overview › Tasks** |
-| `delegate` | slot-aware parallel subagents with optional git-worktree isolation |
-| `widget` | create/inspect/update native `ui` layouts, gauges, charts, SVGs, and live command views |
+| `delegate` | slot-aware parallel subagents with role allowlists and optional git-worktree isolation |
+| `widget` | create/inspect/update native `ui` layouts, gauges, charts, SVGs, and detachable floating live command views |
 | `context_prune` | replace old tool observations (`obs-<call_id>`) with compact summaries |
 | `ask_user` | multiple-choice clarification card when a UI is attached |
-| `ask_oracle` | read-only escalation to a bigger advisor model via OpenCode CLI |
+| `ask_oracle` | read-only escalation to a bigger advisor model via OpenCode CLI with canonical-path secret/credential denylist and sensitive git-diff redaction |
 
 ---
 
@@ -175,7 +184,7 @@ folk acp                                     # ACP stdio agent
 folk web --port 8080 --workdir DIR           # localhost web UI
 ```
 
-Every surface shares the same core; transcripts are inspectable JSONL at `~/.folk/sessions/<id>/transcript.json`, flushed after every turn and editable live mid-run.
+Every surface shares the same core and session write leases; transcripts are inspectable JSONL at `~/.folk/sessions/<id>/transcript.json` with atomic backup recovery, flushed after every turn and editable live mid-run.
 
 ### Configuration
 
@@ -187,6 +196,7 @@ Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`. P
 | `FOLK_WORKDIR` / `FOLK_HOME` | working directory, state directory |
 | `FOLK_MAX_TOKENS` / `FOLK_MAX_TURNS` / `FOLK_TEMPERATURE` | generation limits. The main agent defaults to 100 turns per run or goal pass. Subagents use the smaller of 50 turns and the configured limit. |
 | `FOLK_MAX_PROCESSES` / `FOLK_MAX_WEB_FETCH` | Concurrent shell commands and fetches per Folk process, both default to 2. |
+| `FOLK_MAX_SPILL_MIB` | Per-command spill file cap for large `bash` outputs (default `64` MiB, clamped `1..512`). |
 | `FOLK_BASH_READ_MAX_LINES` | Fail-open threshold (default `300` lines; `0` disables) for redirecting un-piped whole-file `bash` reads (`cat`/`nl`/`bat`/`sed`/`head`/`tail`) to targeted `repo_map` reads with an inline symbol outline. |
 | `FOLK_TOOL_MEMORY_MIB` | Per-command memory limit for shell and widget process trees. On Linux with a working systemd user memory controller, shell commands default to the smaller of one eighth of RAM and one third of available RAM, clamped to 512–3072 MiB. Widgets default to 512 MiB. Folk retains tighter inherited cgroup memory limits. Set a positive MiB value to require a specific limit or 0 to disable it. Without a controller the automatic mode uses only concurrency and thread limits. |
 | `FOLK_SLOTS` | concurrent server slots (auto-detected from Basalt / llama.cpp when omitted) |
@@ -200,9 +210,9 @@ Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`. P
 
 ### Layout
 
-- `src/agent/` — std-only agent core (`config`, `prompt`, `runner`, `chat`, `tool_dispatch`, `tools/`, `loops/` including `goal/`, `oracle/`, `subagent`, `events`, `transcript`, `session`, `models`, `attachments`, `repomap`).
+- `src/agent/` — std-only agent core (`config`, `budget`, `leases`, `resources`, `prompt`, `runner`, `chat`, `tool_dispatch`, `bash`, `edit`, `tools/`, `loops/` including `goal/`, `oracle/`, `subagent`, `events`, `transcript`, `session`, `models`, `attachments`, `repomap`).
 - `src/http.rs` / `src/json.rs` — zero-dependency HTTP/1.1 client (cancelable SSE) and JSON parser.
-- `src/gui/` — native GPUI desktop shell (`app/`, `chat/`, `sidebar/`, `right_panel/`, `render/`, `file_viewer/`, `settings/`, `modals/`, `theme/`, `ui_kit/`, `tests/`).
+- `src/gui/` — native GPUI `0.3.0` desktop shell (`app/`, `chat/`, `sidebar/`, `right_panel/`, `terminal/`, `persistence/`, `render/`, `file_viewer/`, `settings/`, `modals/`, `theme/`, `ui_kit/`, `tests/`).
 - `src/main.rs`, `src/acp.rs`, `src/mcp.rs`, `src/web.rs`, `src/daemon.rs`, `src/snapshots.rs` — thin surfaces over the same core.
 
 ---
@@ -212,7 +222,7 @@ Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`. P
 Folk was shaped directly by two open-source projects whose ideas and craft pushed this codebase forward:
 
 - **[FreeHand](https://github.com/microsoft/FreeHand)** *(Microsoft Research, AgentOpt series)* — for challenging bloated agent harnesses with a minimalist runtime, transparent context metering, and model-driven memory control. Folk adapts that spirit to the physical constraints of local 30–40B inference.
-- **[T3 Code](https://github.com/pingdotgg/t3code)** *(T3 Tools)* — for setting the bar on what a fast, calm, worktree-first coding-agent desktop UI should feel like. Folk's borderless surfaces, compact tab/control rhythm, Overview ergonomics, and diff/worktree review flow draw heavily from T3 Code's design discipline.
+- **[T3 Code](https://github.com/pingdotgg/t3code)** *(T3 Tools)* — for setting the bar on what a fast, calm, worktree-first coding-agent desktop UI should feel like. Folk's borderless surfaces, compact tab/control rhythm, Overview ergonomics, integrated terminal drawer, and diff/worktree review flow draw heavily from T3 Code's design discipline.
 
 *Folk is an independent open-source project and is not affiliated with or endorsed by Microsoft or T3 Tools.*
 
