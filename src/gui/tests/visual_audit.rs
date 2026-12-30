@@ -9,7 +9,8 @@ use crate::gui::root::{register_folk_keybindings, FolkRoot};
 use crate::gui::theme::{Appearance, FolkAssets};
 use folk::agent::{
     self, Config, ContextBreakdown, CriterionStatus, GoalCriterion, GoalState, GoalStatus,
-    ModelInfo, ServerHealth, TurnTimings, GOAL_WORKTREE_NAME,
+    LoopMode, ModelInfo, OpenCodeAgentInfo, OpenCodeCatalog, OpenCodeModelInfo, ServerHealth,
+    TurnTimings, GOAL_WORKTREE_NAME,
 };
 use folk::json;
 use gpui::{px, size, AppContext};
@@ -31,6 +32,16 @@ fn render_audit_png(
     h: f32,
     configure: impl FnOnce(&mut FolkApp) + 'static,
 ) {
+    render_audit_png_with_root(filename, w, h, configure, |_| {});
+}
+
+fn render_audit_png_with_root(
+    filename: &str,
+    w: f32,
+    h: f32,
+    configure: impl FnOnce(&mut FolkApp) + 'static,
+    after_warmup: impl FnOnce(&mut FolkRoot) + 'static,
+) {
     let dir = audit_dir();
     let _ = fs::create_dir_all(&dir);
     let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
@@ -48,9 +59,14 @@ fn render_audit_png(
                 cfg.model = "Qwen4-35B-A3B".to_string();
                 cfg.workdir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
                 let mut app = FolkApp::new(cfg);
+                let (ptx, prx) = std::sync::mpsc::channel();
+                app.server.probe_tx = ptx;
+                app.server.probe_rx = prx;
+                app.server.probe_pending = false;
                 app.demo.mode = true;
                 app.server.ok = true;
                 app.server.probed_once = true;
+                app.server.next_auto_probe = Instant::now() + std::time::Duration::from_secs(60);
                 app.server.ctx_window = 262_144;
                 app.server.slots = 4;
                 app.server.health = Some(ServerHealth {
@@ -62,6 +78,8 @@ fn render_audit_png(
                     percent: None,
                     model: Some("Qwen4-35B-A3B".into()),
                     max_context: 262_144,
+                    slots_total: Some(4),
+                    slots_busy: None,
                 });
                 app.server.probed_models = vec![
                     ModelInfo {
@@ -89,8 +107,9 @@ fn render_audit_png(
                 app.rp.ctx_measured = true;
                 app.rp.ctx_breakdown = ContextBreakdown {
                     system_tokens: 2_600,
-                    chat_tokens: 16_400,
+                    chat_tokens: 12_800,
                     tool_tokens: 25_800,
+                    reasoning_tokens: 3_600,
                     prunable_count: 2,
                     prunable_tokens: 14_200,
                 };
@@ -136,6 +155,18 @@ fn render_audit_png(
             })
         })
         .expect("open headless visual audit window");
+    // Warmup frame populates prepaint bounds probes (anchored popovers) & scroll metrics.
+    let _ = cx.capture_screenshot(win.into());
+    cx.update(|cx| {
+        let _ = win.update(cx, |root, _, cx| {
+            after_warmup(root);
+            cx.notify();
+        });
+    });
+    let _ = cx.capture_screenshot(win.into());
+    cx.update(|cx| {
+        let _ = win.update(cx, |_, _, cx| cx.notify());
+    });
     let img = cx
         .capture_screenshot(win.into())
         .expect("capture WGPU screenshot");
@@ -175,13 +206,21 @@ fn seed_sidebar_threads(app: &mut FolkApp, active_first: bool) {
 
 fn seed_rich_conversation(app: &mut FolkApp) {
     seed_sidebar_threads(app, true);
+    app.theme_ui.chat_max_w = 736.0;
     app.lines = vec![
+        "You: Check how T3 Code structures its composer, minimap, and floating scrollbars.".into(),
+        "--- final ---\nT3 uses a 736px (`46rem`) centered reading lane, a 103px raised composer card with a 36px circular Send button, a left-edge fisheye prompt minimap, and slim 6px floating scrollbars.".into(),
+        "@turn Done · 1 tool · 0.9s · 64.0 tok/s".into(),
+        "You: Audit the existing egui layout jitter and idle repaint CPU usage before migrating.".into(),
+        "--- final ---\nAudited `src/gui/`: immediate-mode `ScrollArea` height feedback causes 1-frame `Shift+Enter` jumps, and timer repaints burn 2–5% CPU while idle. Moving to GPUI `0.3.0` eliminates both.".into(),
+        "@turn Done · 3 tools · 1.4s · 61.2 tok/s".into(),
         "You: Port folk-gui to Zed's standalone GPUI 0.3.0 with hardware-accelerated charts and zero idle CPU.".into(),
-        "@tool rg -n \"PathBuilder\" src/gui/\nsrc/gui/right_panel/widget_ui/charts.rs:198\nsrc/gui/ui_kit/controls.rs:285".into(),
-        "@thought Checking WGPU headless rendering and CosmicText shaping for multiline Shift+Enter without frame flicker.".into(),
+        "$ rg -n \"PathBuilder\" src/gui/".into(),
+        "> src/gui/right_panel/widget_ui/charts.rs:198\nsrc/gui/ui_kit/controls.rs:285".into(),
+        "thinking: Checking WGPU headless rendering and CosmicText shaping for multiline Shift+Enter without frame flicker.".into(),
         "@subagent 2 workers\n=== [s1] theme-porter ===\nPorted all 4 dual-mode palettes and custom theme JSON loader to gpui::Hsla.\n=== [s2] widget-charts ===\nBuilt GPU canvas gauges, area/bar charts, and theme-aware SVG renderer.".into(),
-        "Final: Migrated `folk-gui` onto **GPUI 0.3.0** (`WGPU` + `CosmicText`) while keeping the `folk` CLI binary 100% std-only.\n\n### What improved\n- **Zero idle CPU** — `RepaintWake` bridges worker threads directly into GPUI's async executor.\n- **Zero `Shift+Enter` flicker** — two-pass `request_measured_layout` sizes the multiline composer synchronously.\n- **GPU native widgets** — 240° arc gauges, area/bar charts, and theme-aware SVGs paint directly via `PathBuilder`.\n\n```rust\nlet mut pb = PathBuilder::stroke(px(2.0));\npb.move_to(p0);\npb.line_to(p1);\nwindow.paint_path(pb.build()?, t.link);\n```\n\n| Subsystem | Previous | GPUI 0.3.0 |\n| --- | --- | --- |\n| Idle CPU | 2–5% repaint loop | **0.0%** event-driven |\n| Shift+Enter | 1-frame height jump | **Single-pass exact** |\n| Charts & Gauges | CPU tessellation | **GPU PathBuilder** |".into(),
-        "@summary 2.1s · 58.4 tok/s · 94% KV cache hit".into(),
+        "--- final ---\nMigrated `folk-gui` onto **GPUI 0.3.0** (`WGPU` + `CosmicText`) while keeping the `folk` CLI binary 100% std-only.\n\n### What improved\n- **Zero idle CPU** — `RepaintWake` bridges worker threads directly into GPUI's async executor.\n- **Zero `Shift+Enter` flicker** — two-pass `request_measured_layout` sizes the multiline composer synchronously.\n- **GPU native widgets** — 240° arc gauges, area/bar charts, and theme-aware SVGs paint directly via `PathBuilder`.\n\n```rust\nlet mut pb = PathBuilder::stroke(px(2.0));\npb.move_to(p0);\npb.line_to(p1);\nwindow.paint_path(pb.build()?, t.link);\n```\n\n| Subsystem | Previous | GPUI 0.3.0 |\n| --- | --- | --- |\n| Idle CPU | 2–5% repaint loop | **0.0%** event-driven |\n| Shift+Enter | 1-frame height jump | **Single-pass exact** |\n| Charts & Gauges | CPU tessellation | **GPU PathBuilder** |".into(),
+        "@turn Done · 2 tools · 2.1s · 58.4 tok/s".into(),
     ];
 }
 
@@ -248,7 +287,12 @@ fn audit_02_streaming_goal_and_subagents() {
         app.cfg.session_dir = Some(sd_clone.clone());
         app.lines = vec![
             "You: /goal Migrate folk-gui to GPUI 0.3.0 and verify all views visually".into(),
+            "@subagent parallel (1): worker\n=== [1] worker ===\nVerified 4-slot KV affinity and clean worktree diff.\n[worktree kept: /tmp/wt-sub]".into(),
         ];
+        app.rp.ctx_expanded = false;
+        app.rp
+            .expanded_subagent_rows
+            .insert("hist:1:0:worker".into());
         let (_tx, rx) = std::sync::mpsc::channel();
         let (stx, _srx) = std::sync::mpsc::channel();
         app.runs.insert(
@@ -397,6 +441,67 @@ fn audit_04_changes_file_viewer_and_popovers() {
         seed_rich_conversation(app);
         app.composer.model_menu_open = true;
     });
+
+    render_audit_png("17_files_tree_and_find.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.rp.tab = RpTab::Files;
+        app.side.expanded.insert("src".into());
+        app.side.expanded.insert("src/gui".into());
+        app.thread_find.open = true;
+        app.thread_find.query = "GPUI".into();
+        app.thread_find.idx = 0;
+        app.thread_find.scroll_to = true;
+    });
+
+    render_audit_png("15_empty_state_loop_popover.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_sidebar_threads(app, false);
+        app.lines.clear();
+        app.rp.ctx_tokens = 0;
+        app.rp.ctx_measured = false;
+        app.rp.ctx_breakdown = ContextBreakdown::default();
+        app.last_timings = TurnTimings::default();
+        app.cfg.loop_cfg.mode = LoopMode::Deep;
+        app.composer.loop_menu_open = true;
+    });
+
+    render_audit_png("18_project_picker_no_project.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_sidebar_threads(app, false);
+        app.projects = vec![
+            "/home/pengusz".into(),
+            app.cfg.workdir.display().to_string(),
+            "/home/pengusz/Projects/F-15C".into(),
+        ];
+        app.lines.clear();
+        app.rp.ctx_tokens = 0;
+        app.rp.ctx_measured = false;
+        app.rp.ctx_breakdown = ContextBreakdown::default();
+        app.last_timings = TurnTimings::default();
+        app.picker.open = true;
+        app.picker.sel = None;
+    });
+
+    render_audit_png("19_no_project_empty_and_sidebar.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_sidebar_threads(app, false);
+        app.projects = vec![
+            "/home/pengusz".into(),
+            app.cfg.workdir.display().to_string(),
+            "/home/pengusz/Projects/F-15C".into(),
+        ];
+        let np_dir = std::env::temp_dir().join("folk-audit-no-proj-thread");
+        let _ = std::fs::create_dir_all(&np_dir);
+        crate::gui::persistence::write_session_meta_no_project(&np_dir, "Quick Rust lifetime notes");
+        app.sessions
+            .insert(0, (np_dir, "Quick Rust lifetime notes".into(), "4m".into()));
+        let _ = app.open_new_no_project_thread();
+        app.side
+            .expanded_projects
+            .insert(crate::gui::persistence::NO_PROJECT_KEY.to_string());
+        app.rp.tab = RpTab::Files;
+    });
 }
 
 #[test]
@@ -406,6 +511,139 @@ fn audit_05_modals_and_settings() {
         seed_rich_conversation(app);
         app.open_settings();
         app.settings.tab = 2;
+    });
+
+    render_audit_png("13_settings_appearance_light.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_rich_conversation(app);
+        app.open_settings();
+        app.settings.tab = 2;
+    });
+
+    render_audit_png("11_settings_model_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.open_settings();
+        app.settings.tab = 0;
+    });
+
+    render_audit_png_with_root(
+        "16_settings_oracle_picker.png",
+        1440.0,
+        900.0,
+        |app| {
+            app.apply_theme("storm-slate", Appearance::Dark, false);
+            seed_rich_conversation(app);
+            app.cfg.oracle.mode = "confirm".into();
+            app.cfg.oracle.model = "opencode-go/deepseek-v4.1-flash#high".into();
+            app.cfg.oracle.agent = "plan".into();
+            app.oracle.probed_once = true;
+            app.oracle.catalog = Some(OpenCodeCatalog {
+                version: "1.3.4".into(),
+                default_model: Some("anthropic/claude-sonnet-4-6".into()),
+                models: vec![
+                    OpenCodeModelInfo {
+                        slug: "anthropic/claude-opus-4-6".into(),
+                        name: "Claude Opus 4.6".into(),
+                        provider: "Anthropic".into(),
+                        variants: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                        is_default: false,
+                        deprecated: false,
+                    },
+                    OpenCodeModelInfo {
+                        slug: "anthropic/claude-sonnet-4-6".into(),
+                        name: "Claude Sonnet 4.6".into(),
+                        provider: "Anthropic".into(),
+                        variants: vec!["low".into(), "high".into()],
+                        is_default: true,
+                        deprecated: false,
+                    },
+                    OpenCodeModelInfo {
+                        slug: "opencode-go/deepseek-v4.1-flash".into(),
+                        name: "DeepSeek V4.1 Flash".into(),
+                        provider: "OpenCode Go".into(),
+                        variants: vec!["low".into(), "high".into()],
+                        is_default: false,
+                        deprecated: false,
+                    },
+                    OpenCodeModelInfo {
+                        slug: "openai/gpt-5.4".into(),
+                        name: "GPT-5.4".into(),
+                        provider: "OpenAI".into(),
+                        variants: vec!["low".into(), "medium".into(), "high".into()],
+                        is_default: false,
+                        deprecated: false,
+                    },
+                ],
+                agents: vec![
+                    OpenCodeAgentInfo {
+                        id: "plan".into(),
+                        name: "plan".into(),
+                        mode: "primary".into(),
+                        read_only: true,
+                    },
+                    OpenCodeAgentInfo {
+                        id: "explore".into(),
+                        name: "explore".into(),
+                        mode: "subagent".into(),
+                        read_only: true,
+                    },
+                ],
+            });
+            app.open_settings();
+            app.settings.tab = 0;
+        },
+        |root| {
+            root.scroll_settings
+                .set_offset(gpui::point(px(0.0), px(-560.0)));
+            root.app.oracle.picker_open = true;
+            root.app.oracle.picker_sel = root.initial_oracle_picker_sel();
+        },
+    );
+
+    render_audit_png_with_root(
+        "20_settings_web_searxng.png",
+        1440.0,
+        900.0,
+        |app| {
+            app.apply_theme("storm-slate", Appearance::Dark, false);
+            seed_rich_conversation(app);
+            app.cfg.search_provider = "searxng".into();
+            app.cfg.search_url = folk::agent::DEFAULT_SEARXNG_URL.into();
+            app.searxng.probed_once = true;
+            app.searxng.status = Some(folk::agent::SearxngStatus {
+                installed: true,
+                running: true,
+                managed_pid: Some(42108),
+                url: folk::agent::DEFAULT_SEARXNG_URL.into(),
+            });
+            app.open_settings();
+            app.settings.tab = 0;
+        },
+        |root| {
+            root.scroll_settings
+                .set_offset(gpui::point(px(0.0), px(-900.0)));
+        },
+    );
+
+    render_audit_png("14_settings_projects_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        let wd = app.cfg.workdir.display().to_string();
+        app.projects = vec![
+            "/home/pengusz".into(),
+            wd.clone(),
+            "/home/pengusz/Projects/F-15C".into(),
+        ];
+        app.default_project = wd;
+        app.open_settings();
+        app.settings.tab = 1;
+    });
+
+    render_audit_png("12_workspace_scaled_125.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        app.theme_ui.ui_scale = 1.25;
+        seed_rich_conversation(app);
     });
 
     render_audit_png("08_palette_and_goal_modal.png", 1440.0, 900.0, |app| {
@@ -432,5 +670,232 @@ fn audit_05_modals_and_settings() {
         app.apply_theme("dresden-lantern", Appearance::Light, false);
         seed_rich_conversation(app);
         app.composer.input = "/".into();
+    });
+}
+
+#[test]
+fn audit_narrow_goal_steps() {
+    let sd = std::env::temp_dir().join(format!("folk-audit-narrow-goal-{}", std::process::id()));
+    let mut goal = GoalState::new(
+        "Review the search service and check that it restarts after a network interruption.".into(),
+        String::new(),
+        false,
+    );
+    goal.status = GoalStatus::Paused;
+    goal.criteria = vec![
+        GoalCriterion {
+            id: "C1".into(),
+            text: "Keep long paths readable when the workspace panel is narrow.".into(),
+            status: CriterionStatus::Pass,
+            evidence: "src/agent/tools/web/fixtures/a_very_long_directory_name_without_any_spaces/lookup.rs:128".into(),
+        },
+        GoalCriterion {
+            id: "C2".into(),
+            text: "Restart the managed search service and verify the first result.".into(),
+            status: CriterionStatus::Fail,
+            evidence: "The local endpoint did not respond before the timeout.".into(),
+        },
+    ];
+    agent::save_goal_state(&sd, &goal).unwrap();
+    fs::write(sd.join("plan.json"), r#"[{"goal":"Recheck the new install using an isolated profile and a long search query.","status":"pending"}]"#).unwrap();
+    let session = sd.clone();
+    render_audit_png("goal_narrow.png", 650.0, 800.0, move |app| {
+        app.side.open = false;
+        app.cfg.session_dir = Some(session);
+        app.rp.ctx_expanded = false;
+        app.rp.tasks_collapsed = false;
+        app.rp.width = Some(270.0);
+    });
+    fs::remove_dir_all(sd).unwrap();
+}
+
+#[test]
+fn audit_20_context_sidebar_high_pressure_and_estimated() {
+    render_audit_png("20_context_sidebar_high_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.rp.ctx_expanded = true;
+        app.rp.ctx_tokens = 204_500;
+        app.rp.ctx_measured = true;
+        app.rp.ctx_breakdown = ContextBreakdown {
+            system_tokens: 4_200,
+            chat_tokens: 52_800,
+            tool_tokens: 113_100,
+            reasoning_tokens: 34_400,
+            prunable_count: 6,
+            prunable_tokens: 68_200,
+        };
+    });
+    render_audit_png("21_context_sidebar_est_light.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_rich_conversation(app);
+        app.rp.ctx_expanded = true;
+        app.rp.ctx_tokens = 136_300;
+        app.rp.ctx_measured = false;
+        app.rp.ctx_breakdown = ContextBreakdown {
+            system_tokens: 4_200,
+            chat_tokens: 52_800,
+            tool_tokens: 44_900,
+            reasoning_tokens: 34_400,
+            prunable_count: 0,
+            prunable_tokens: 0,
+        };
+        app.last_timings = TurnTimings::default();
+    });
+}
+
+#[test]
+fn audit_22_floating_detached_widgets() {
+    let seed_floating = |app: &mut FolkApp| {
+        seed_rich_conversation(app);
+        let gpu_widget = json::parse(
+            r#"{
+                "id":"float-gpu",
+                "name":"GPU & VRAM",
+                "kind":"ui",
+                "project":"",
+                "view":{
+                    "version":1,"type":"column","gap":8,
+                    "children":[
+                        {"type":"row","gap":12,"align":"center","children":[
+                            {"type":"gauge","value":16.2,"max":24,"style":"arc","size":96,"thickness":7.5,"label":"VRAM","value_text":"16.2 GB","sublabel":"68% of 24","warn_at":75,"danger_at":90,"ticks":true},
+                            {"type":"column","gap":4,"children":[
+                                {"type":"badge","text":"RTX 4090","tone":"accent"},
+                                {"type":"kv","label":"GPU load","value":"72%"},
+                                {"type":"kv","label":"Temp","value":"64°C","dot":"ok"},
+                                {"type":"kv","label":"Power","value":"285 W"}
+                            ]}
+                        ]},
+                        {"type":"chart","style":"area","label":"Decode tok/s","height":54,"values":[48,52,55,54,59,61,60,61.4,63,62]}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let notes_widget = json::parse(
+            r#"{
+                "id":"float-notes",
+                "name":"Scratch checklist",
+                "kind":"text",
+                "project":"",
+                "content":"- Detach from right panel\n- Drag title bar anywhere\n- Resize from edges or corner grip\n- Double-click corner to auto-fit\n- Dock back with one click"
+            }"#,
+        )
+        .unwrap();
+        app.rp.custom = vec![gpu_widget, notes_widget];
+        app.rp.floating_widgets.clear();
+        app.rp.floating_widgets.insert(
+            "float-gpu".into(),
+            crate::gui::persistence::FloatingWidgetLayout {
+                x: 684.0,
+                y: 66.0,
+                w: 344.0,
+                h: 0.0,
+                z: 2,
+            },
+        );
+        app.rp.floating_widgets.insert(
+            "float-notes".into(),
+            crate::gui::persistence::FloatingWidgetLayout {
+                x: 348.0,
+                y: 472.0,
+                w: 310.0,
+                h: 196.0,
+                z: 1,
+            },
+        );
+        app.rp.next_widget_z = 3;
+    };
+
+    render_audit_png("22_floating_widgets_dark.png", 1440.0, 900.0, move |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_floating(app);
+    });
+    render_audit_png("23_floating_widgets_light.png", 1440.0, 900.0, move |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_floating(app);
+        // Also verify floating widget stays visible when right panel is closed!
+        app.rp.open = false;
+    });
+}
+
+#[test]
+fn audit_12_t3_question_and_approval_banners() {
+    use folk::agent::{DestructiveCommand, UserQuestionOption, UserQuestionRequest};
+
+    // 1. Dark single-select question matching the exact long prompt that previously overflowed.
+    render_audit_png("24_ask_user_t3_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.demo.question = Some((
+            UserQuestionRequest {
+                header: "Question".into(),
+                question: "How should I proceed? (The advisor confirmed steps 6-7 are premature — the uncertainty evidence doesn't cover the PTBI panels, so we should sequence the `13b-2X` second reader and decision memo before chartering EGC-4.)".into(),
+                options: vec![
+                    UserQuestionOption {
+                        label: "Follow the recommended sequence".into(),
+                        description: "Start the 13b-2X second reader now (autonomous), prepare the decision memo, then charter EGC-4 as evidence hardening (not steps 6-7).".into(),
+                    },
+                    UserQuestionOption {
+                        label: "Just do the 13b-2X second reader".into(),
+                        description: "Close the one closable residual now; hold everything else until you decide.".into(),
+                    },
+                    UserQuestionOption {
+                        label: "Answer the 4 decisions first".into(),
+                        description: "You'll answer the decision-memo questions now, then I sequence from there.".into(),
+                    },
+                    UserQuestionOption {
+                        label: "Something else".into(),
+                        description: "Tell me the direction you want.".into(),
+                    },
+                ],
+                multi_select: false,
+            },
+            vec![true, false, false, false],
+            String::new(),
+        ));
+    });
+
+    // 2. Light multi-select question with checked boxes and custom composer note.
+    render_audit_png("25_ask_user_multi_light.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_rich_conversation(app);
+        app.demo.question = Some((
+            UserQuestionRequest {
+                header: "Validation scope".into(),
+                question: "Which verification checks should run before we package `folk-0.2.0-47`?".into(),
+                options: vec![
+                    UserQuestionOption {
+                        label: "Rust compiler strict checks".into(),
+                        description: "Run cargo check --all-targets with -D warnings and verify std-only folk CLI.".into(),
+                    },
+                    UserQuestionOption {
+                        label: "Headless 2x GPU visual audit".into(),
+                        description: "Render dark and light screenshots for banners, widgets, and sidebar.".into(),
+                    },
+                    UserQuestionOption {
+                        label: "Clean Arch package build".into(),
+                        description: "Build folk-0.2.0-47-x86_64.pkg.tar.zst with makepkg.".into(),
+                    },
+                ],
+                multi_select: true,
+            },
+            vec![true, true, false],
+            String::new(),
+        ));
+    });
+
+    // 3. Destructive Bash confirmation banner + long toast wrapping (zero left slop border, zero overflow).
+    render_audit_png("26_approval_banners_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.demo.bash_confirm = Some(DestructiveCommand {
+            command: "git reset --hard origin/main && rm -rf target/tmp-artifacts/stale-cache-directory-with-a-very-long-name".into(),
+            reason: "Destructive history reset and recursive directory removal in the active checkout that cannot be undone automatically.".into(),
+        });
+        app.toast(
+            "Saved workspace layout and verified long toast wrapping across narrow bounds without clipping",
+            false,
+        );
     });
 }

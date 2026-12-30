@@ -11,6 +11,288 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
+fn transcript_mouse_wheel_animates_without_panicking() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{point, px, ScrollDelta, ScrollEvent, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let cfg = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        };
+        let mut app = FolkApp::new(cfg);
+        app.demo.mode = true;
+        app.lines = (0..60)
+            .map(|index| format!("You: Message {index}"))
+            .collect();
+        app.scroll_to_bottom_now = false;
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    let (position, before) = window.update(|root, _, _| {
+        let scroll = &root.scroll_transcript;
+        assert!(scroll.max_offset().y > px(200.0));
+        let bounds = scroll.bounds();
+        (bounds.center(), scroll.offset().y)
+    });
+    window.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+        ..Default::default()
+    });
+    window.draw();
+    let first_step = window.update(|root, window, cx| {
+        let offset = root.scroll_transcript.offset().y;
+        assert!(offset < before);
+        assert!(window.simulate_next_frame(cx) > 0);
+        offset
+    });
+    window.draw();
+    window.update(|root, _, _| assert!(root.scroll_transcript.offset().y < first_step));
+}
+
+#[test]
+fn expanding_terminal_output_keeps_transcript_scroll_separate() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{point, px, MouseButton, ScrollDelta, ScrollEvent, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.side.open = false;
+        app.rp.open = false;
+        app.follow = true;
+        app.scroll_to_bottom_now = false;
+        app.lines = vec![
+            "You: Run the tests".into(),
+            "$ cargo test".into(),
+            format!("> {}", "Terminal output line\n".repeat(85)),
+        ];
+        app.lines.extend((0..45).map(|i| format!("You: Follow-up {i}")));
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    let group = window.update(|root, _, _| root.scroll_transcript.bounds_for_item(1).unwrap());
+    window.simulate_click(point(group.center().x, group.top() + px(14.0)), MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(root.app.expanded_tools.contains(&1));
+        assert!(!root.app.follow);
+    });
+
+    window.simulate_click(point(group.center().x, group.top() + px(45.0)), MouseButton::Left);
+    window.draw();
+    let (position, before) = window.update(|root, _, _| {
+        let regions = root.inline_scroll_regions.borrow();
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].size.height <= px(240.0));
+        (regions[0].center(), root.scroll_transcript.offset().y)
+    });
+    window.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+        ..Default::default()
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(root.smooth_scrolls.is_empty());
+        assert_eq!(root.scroll_transcript.offset().y, before);
+    });
+}
+
+#[test]
+fn shift_enter_resizes_composer_in_one_frame_without_sending() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{Focusable, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.lines = vec!["You: Earlier message".into()];
+        app.composer.input = "First line".into();
+        app.composer.cursor_end = true;
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    let before = window.update(|root, window, cx| {
+        window.focus(&root.composer_input.read(cx).focus_handle(cx), cx);
+        root.scroll_transcript.bounds().size.height
+    });
+    window.draw();
+    window.simulate_keystroke("shift-enter");
+    window.draw();
+    let after = window.update(|root, _, _| {
+        assert_eq!(root.app.composer.input, "First line\n");
+        assert!(root.app.runs.is_empty());
+        let height = root.scroll_transcript.bounds().size.height;
+        assert!(height < before);
+        height
+    });
+    window.draw();
+    window.update(|root, _, _| assert_eq!(root.scroll_transcript.bounds().size.height, after));
+}
+
+#[test]
+fn palette_shortcut_keeps_an_open_dialog_in_focus() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{Focusable, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.open_add_project(AddProjectOrigin::Sidebar);
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.simulate_keystroke("ctrl-k");
+    window.draw();
+    window.update(|root, window, cx| {
+        assert!(root.app.add_project.open);
+        assert!(!root.app.palette.open);
+        assert!(root.add_project_input.read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[test]
+fn zoomed_short_scroll_area_keeps_thumb_inside_track() {
+    use crate::gui::{theme, ui_kit::scroll_metrics};
+    use gpui::{div, prelude::*, px, Render, ScrollHandle, TestApp};
+
+    struct ShortScroller(ScrollHandle);
+
+    impl Render for ShortScroller {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .h(px(36.0))
+                .w(px(100.0))
+                .flex()
+                .flex_col()
+                .id("short-scroller")
+                .overflow_y_scroll()
+                .track_scroll(&self.0)
+                .child(div().flex_shrink_0().h(px(200.0)))
+        }
+    }
+
+    let mut cx = TestApp::new();
+    let mut window = cx.open_window(|_, _| ShortScroller(ScrollHandle::new()));
+    window.draw();
+    window.update(|view, _, _| {
+        let original = theme::ui_scale();
+        theme::set_ui_scale(1.5);
+        let metrics = scroll_metrics(&view.0).unwrap();
+        theme::set_ui_scale(original);
+        assert!(metrics.max_y > 100.0);
+        assert_eq!(metrics.thumb_h, 24.0);
+        assert_eq!(metrics.travel, 0.0);
+    });
+}
+
+#[test]
+fn file_viewer_clears_find_highlights_and_resets_scroll_for_the_next_file() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{px, ScrollStrategy, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("folk-file-view-scroll-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let first = dir.join("first.txt");
+    let next = dir.join("next.txt");
+    let content = "a searchable document\n".repeat(100);
+    fs::write(&first, &content).unwrap();
+    fs::write(&next, &content).unwrap();
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let cfg = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            workdir: dir.clone(),
+            ..Config::default()
+        };
+        let mut app = FolkApp::new(cfg);
+        app.demo.mode = true;
+        app.open_file_view(&first, "first.txt");
+        let file = app.open_file.as_mut().unwrap();
+        file.search_open = true;
+        file.search_query = "searchable".into();
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(root.app.open_file.as_ref().unwrap().search_cache.is_some());
+        assert!(root.app.handle_escape());
+        root.scroll_file.scroll_to_item(65, ScrollStrategy::Top);
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(root.app.open_file.as_ref().unwrap().search_cache.is_none());
+        assert!(root.scroll_file.0.borrow().base_handle.offset().y < px(-100.0));
+        root.app.open_file_view(&next, "next.txt");
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        assert_eq!(root.scroll_file.0.borrow().base_handle.offset().y, px(0.0));
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closing_a_window_flushes_a_draft_before_the_debounce() {
+    use crate::gui::persistence::read_session_draft;
+    use crate::gui::theme::FolkAssets;
+    use gpui::TestApp;
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let session = std::env::temp_dir().join(format!("folk-close-draft-{}", std::process::id()));
+    fs::create_dir(&session).unwrap();
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    let mut window = cx.open_window(|_, cx| {
+        let cfg = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            session_dir: Some(session.clone()),
+            workdir: session.clone(),
+            ..Config::default()
+        };
+        FolkRoot::from_app(FolkApp::new(cfg), cx)
+    });
+    window.update(|root, window, _| {
+        root.app.composer.input = "unsent note from this thread".into();
+        root.app.sync_active_draft_text();
+        assert!(read_session_draft(&session).is_empty());
+        window.remove_window();
+    });
+    assert_eq!(read_session_draft(&session), "unsent note from this thread");
+    fs::remove_dir_all(session).unwrap();
+}
+
+#[test]
 fn app_state_defaults_when_server_unreachable() {
     let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = Config::default();
@@ -47,6 +329,7 @@ fn offline_probe_retries_fast_and_success_maps_model_and_context() {
         previous: app.cfg.model.clone(),
         label: String::new(),
         health: None,
+        slot_status: None,
         result: Err("connection refused".to_string()),
     });
     assert!(!app.server.ok);
@@ -66,6 +349,7 @@ fn offline_probe_retries_fast_and_success_maps_model_and_context() {
         previous: app.cfg.model.clone(),
         label: String::new(),
         health: None,
+        slot_status: None,
         result: Ok((vec![model], 262144)),
     });
     assert!(app.server.ok);
@@ -203,7 +487,7 @@ fn folk_env_overrides_settings_and_cli_overrides_env() {
         oracle_agent: String::new(),
         oracle_max_calls: 3,
         loop_mode: "auto".into(),
-        loop_max_passes: 2,
+        loop_max_passes: 5,
         loop_verify_cmd: String::new(),
         search_provider: String::new(),
         search_url: String::new(),
@@ -214,14 +498,20 @@ fn folk_env_overrides_settings_and_cli_overrides_env() {
         last_ctx_slots: 0,
         last_ctx_base_url: String::new(),
         last_ctx_model: String::new(),
+        floating_widgets: HashMap::new(),
     };
     let env_map = |k: &str| match k {
         "FOLK_BASE_URL" => Some("http://folk-env:8084/v1".to_string()),
         "FOLK_API_KEY" => Some("sk-env".to_string()),
+        "FOLK_MAX_TURNS" => Some("75".to_string()),
         "FOLK_COMPACT" => Some("off".to_string()),
         _ => None,
     };
+    assert_eq!(resolve_gui_config(&[], &s, Path::new("."), |_| None).max_turns, 40);
+    assert_eq!(resolve_gui_config(&[], &s, Path::new("."), env_map).max_turns, 75);
     let args = vec![
+        "--max-turns".to_string(),
+        "100".to_string(),
         "--model".to_string(),
         "cli-model".to_string(),
         "--max-tokens".to_string(),
@@ -231,8 +521,14 @@ fn folk_env_overrides_settings_and_cli_overrides_env() {
     assert_eq!(cfg.base_url, "http://folk-env:8084/v1");
     assert_eq!(cfg.model, "cli-model");
     assert_eq!(cfg.api_key, "sk-env");
+    assert_eq!(cfg.max_turns, 100);
     assert!(!cfg.compact);
     assert_eq!(cfg.max_tokens, 4096);
+    assert_eq!(cfg.loop_cfg.max_passes, 4);
+    let cfg = resolve_gui_config(&[], &s, Path::new("."), |name| {
+        (name == "FOLK_LOOP_PASSES").then(|| "99".into())
+    });
+    assert_eq!(cfg.loop_cfg.max_passes, 4);
 }
 
 #[test]
@@ -676,6 +972,7 @@ fn context_persists_across_thread_switch_and_app_reopen() {
         previous: cfg.model.clone(),
         label: String::new(),
         health: None,
+        slot_status: None,
         result: Ok((
             vec![agent::ModelInfo {
                 id: cfg.model.clone(),
@@ -962,6 +1259,7 @@ fn subagent_queue_progress_and_cached_server_slots_persist() {
         previous: cfg.model.clone(),
         label: String::new(),
         health: None,
+        slot_status: None,
         result: Ok((
             vec![agent::ModelInfo {
                 id: cfg.model.clone(),
@@ -982,3 +1280,1131 @@ fn subagent_queue_progress_and_cached_server_slots_persist() {
     assert_eq!(reopened.server.ctx_window, 262_144);
 }
 
+#[test]
+fn ui_scale_helper_clamps_and_scales_pixels_cleanly() {
+    theme::set_ui_scale(1.25);
+    assert!((theme::ui_scale() - 1.25).abs() < 0.001);
+    let scaled: f32 = theme::spx(16.0).into();
+    assert!((scaled - 20.0).abs() < 0.01);
+    theme::set_ui_scale(3.0);
+    assert!((theme::ui_scale() - 1.5).abs() < 0.001);
+    theme::set_ui_scale(0.2);
+    assert!((theme::ui_scale() - 0.85).abs() < 0.001);
+    theme::set_ui_scale(1.0);
+    assert!((theme::ui_scale() - 1.0).abs() < 0.001);
+}
+
+#[test]
+fn transcript_wire_prefixes_and_rename_meta_title_work() {
+    assert_eq!(
+        render::messages::strip_final_prefix("--- final ---\nHello **world**"),
+        Some("Hello **world**")
+    );
+    assert_eq!(
+        render::messages::strip_final_prefix("Final: Legacy reply"),
+        Some("Legacy reply")
+    );
+    assert_eq!(render::messages::strip_final_prefix("You: Hi"), None);
+
+    let dir = std::env::temp_dir().join(format!("folk-rename-meta-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    persistence::write_session_meta_title(&dir, Path::new("/tmp"), "Initial title");
+    assert_eq!(persistence::session_title(&dir).as_deref(), Some("Initial title"));
+    persistence::write_session_meta_title(&dir, Path::new("/tmp"), "Renamed cleanly");
+    assert_eq!(persistence::session_title(&dir).as_deref(), Some("Renamed cleanly"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeline_minimap_derives_turns_and_fisheye_math() {
+    let lines = vec![
+        "You: [IMG shot.png]\nCheck the **layout**".to_string(),
+        "$ cargo check".to_string(),
+        "--- final ---\n### Fixed\n- Updated [composer](src/gui/chat/composer.rs) cleanly".to_string(),
+        "You: Add scrollbars".to_string(),
+        "Final: Added floating `6px` pill scrollbars.".to_string(),
+    ];
+    let turns = chat::derive_minimap_turns(&lines);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].line_idx, 0);
+    assert_eq!(turns[0].user_text, "Check the **layout**");
+    assert_eq!(
+        turns[0].assistant_text.as_deref(),
+        Some("Fixed Updated composer cleanly")
+    );
+    assert_eq!(turns[1].line_idx, 3);
+    assert_eq!(turns[1].user_text, "Add scrollbars");
+    assert_eq!(
+        turns[1].assistant_text.as_deref(),
+        Some("Added floating 6px pill scrollbars.")
+    );
+    assert_eq!(chat::minimap_fisheye_width(Some(0)), 24.0);
+    assert_eq!(chat::minimap_fisheye_width(Some(1)), 16.0);
+    assert_eq!(chat::minimap_fisheye_width(Some(2)), 10.0);
+    assert_eq!(chat::minimap_fisheye_width(Some(3)), 8.0);
+    assert_eq!(chat::minimap_fisheye_width(None), 8.0);
+    assert_eq!(chat::minimap_mark_count(10, 200.0), 10);
+    assert_eq!(chat::minimap_mark_index(0, 100, 21), 0);
+    assert_eq!(chat::minimap_mark_index(99, 100, 21), 20);
+    assert_eq!(chat::minimap_turn_for_mark(0, 100, 21), 0);
+    assert_eq!(chat::minimap_turn_for_mark(20, 100, 21), 99);
+}
+
+#[test]
+fn oracle_picker_groups_filters_and_selects_active_model() {
+    use crate::gui::settings::{
+        build_oracle_picker_entries, oracle_picker_index_for, oracle_variant_label, OraclePickEntry,
+    };
+
+    assert_eq!(oracle_variant_label("xhigh"), "Max");
+    assert_eq!(oracle_variant_label("high"), "High");
+    assert_eq!(oracle_variant_label("extra_low"), "Extra Low");
+
+    let cat = agent::OpenCodeCatalog {
+        version: "1.3.4".into(),
+        default_model: Some("anthropic/claude-sonnet-4-6".into()),
+        models: vec![
+            agent::OpenCodeModelInfo {
+                slug: "opencode-go/deepseek-v4.1-flash".into(),
+                name: "DeepSeek V4.1 Flash".into(),
+                provider: "OpenCode Go".into(),
+                variants: vec!["low".into(), "high".into()],
+                is_default: false,
+                deprecated: false,
+            },
+            agent::OpenCodeModelInfo {
+                slug: "anthropic/claude-legacy".into(),
+                name: "Claude Legacy".into(),
+                provider: "Anthropic".into(),
+                variants: vec![],
+                is_default: false,
+                deprecated: true,
+            },
+            agent::OpenCodeModelInfo {
+                slug: "anthropic/claude-sonnet-4-6".into(),
+                name: "Claude Sonnet 4.6".into(),
+                provider: "Anthropic".into(),
+                variants: vec!["low".into(), "high".into()],
+                is_default: true,
+                deprecated: false,
+            },
+        ],
+        agents: vec![],
+    };
+
+    let (flat, groups, default_idx, custom_idx) = build_oracle_picker_entries(Some(&cat), "");
+    assert_eq!(default_idx, Some(0));
+    assert_eq!(custom_idx, None);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].0, "Anthropic");
+    assert_eq!(groups[0].1[0].1.name, "Claude Sonnet 4.6");
+    assert_eq!(groups[0].1[1].1.name, "Claude Legacy"); // deprecated sorted after active
+    assert_eq!(groups[1].0, "OpenCode Go");
+
+    // Active model with `#variant` suffix resolves directly to its base row index.
+    assert_eq!(oracle_picker_index_for(&flat, ""), 0);
+    let ds_idx = oracle_picker_index_for(&flat, "opencode-go/deepseek-v4.1-flash#high");
+    assert!(matches!(
+        &flat[ds_idx],
+        OraclePickEntry::Model(m) if m.slug == "opencode-go/deepseek-v4.1-flash"
+    ));
+
+    // Multi-term filter matches provider + model name; custom `provider/model` offers custom entry.
+    let (filtered_flat, filtered_groups, filtered_def, _) =
+        build_oracle_picker_entries(Some(&cat), "go flash");
+    assert_eq!(filtered_def, None);
+    assert_eq!(filtered_groups.len(), 1);
+    assert_eq!(filtered_flat.len(), 1);
+
+    let (custom_flat, _, _, custom_idx) =
+        build_oracle_picker_entries(Some(&cat), "custom-provider/my-model");
+    let cidx = custom_idx.expect("custom slug entry expected");
+    assert!(matches!(
+        &custom_flat[cidx],
+        OraclePickEntry::Custom(s) if s == "custom-provider/my-model"
+    ));
+}
+
+#[test]
+fn markdown_links_file_tree_thread_find_and_local_prune_work() {
+    use crate::gui::chat::transcript::thread_find_matches;
+    use crate::gui::render::markdown::{parse_link_target, MarkdownLinkTarget};
+    use crate::gui::right_panel::files::flatten_file_tree;
+
+    let wd = Path::new("/repo");
+    assert_eq!(
+        parse_link_target("https://example.com/docs", wd),
+        Some(MarkdownLinkTarget::Web("https://example.com/docs".into()))
+    );
+    assert_eq!(
+        parse_link_target("src/gui/root.rs:42", wd),
+        Some(MarkdownLinkTarget::File {
+            full: std::path::PathBuf::from("/repo/src/gui/root.rs"),
+            rel: "src/gui/root.rs".into(),
+            line: Some(42),
+        })
+    );
+    assert_eq!(
+        parse_link_target("file:///repo/src/main.rs#L12-L20", wd),
+        Some(MarkdownLinkTarget::File {
+            full: std::path::PathBuf::from("/repo/src/main.rs"),
+            rel: "src/main.rs".into(),
+            line: Some(12),
+        })
+    );
+
+    // Collapsible Files tree
+    let index = vec![
+        "README.md".into(),
+        "src/main.rs".into(),
+        "src/gui/root.rs".into(),
+        "Cargo.toml".into(),
+    ];
+    let mut expanded = HashSet::new();
+    let collapsed_rows = flatten_file_tree(&index, &expanded);
+    assert_eq!(collapsed_rows.len(), 3); // src/ (collapsed), Cargo.toml, README.md
+    assert!(collapsed_rows[0].is_dir && collapsed_rows[0].name == "src");
+    assert!(!collapsed_rows[1].is_dir && collapsed_rows[1].name == "Cargo.toml");
+    assert!(!collapsed_rows[2].is_dir && collapsed_rows[2].name == "README.md");
+
+    expanded.insert("src".into());
+    let open_src = flatten_file_tree(&index, &expanded);
+    assert_eq!(open_src.len(), 5); // src/, src/gui/, src/main.rs, Cargo.toml, README.md
+    assert!(open_src[1].is_dir && open_src[1].rel == "src/gui" && open_src[1].depth == 1);
+    assert!(!open_src[2].is_dir && open_src[2].rel == "src/main.rs" && open_src[2].depth == 1);
+
+    // Find in Thread matches
+    let lines = vec![
+        "You: Check GPUI layout".into(),
+        "--- final ---\nUpdated gpui scrollbar".into(),
+        "You: Thanks".into(),
+    ];
+    assert_eq!(thread_find_matches(&lines, "gpui"), vec![0, 1]);
+    assert!(thread_find_matches(&lines, "   ").is_empty());
+
+    // Local zero-token tool output pruning
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-local-prune-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("sess");
+    let repo = base.join("repo");
+    fs::create_dir_all(&sd).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let bulky = format!("HEADER {}\n[full output saved to /tmp/spill.log]", "A".repeat(3000));
+    let tx = [
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("Run build")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("content".into(), Value::str(bulky)),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("Next turn")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("Done.")),
+        ]),
+    ]
+    .iter()
+    .map(Value::to_json)
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(sd.join("transcript.json"), &tx).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.workdir = repo;
+    let mut app = FolkApp::new(cfg);
+    app.open_session(&sd);
+    let before_tokens = app.rp.ctx_tokens;
+    app.prune_session_tool_outputs();
+    assert!(app.rp.ctx_tokens < before_tokens);
+    let after_raw = fs::read_to_string(sd.join("transcript.json")).unwrap();
+    assert!(after_raw.contains("[Pruned earlier tool output]"));
+    assert!(after_raw.contains("(full output saved to /tmp/spill.log)"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multi_block_text_selection_drags_across_blocks_and_copies() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{point, px, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.side.open = false;
+        app.rp.open = false;
+        app.lines = vec![
+            "You: Explain how selection works.".into(),
+            "--- final ---\nFirst paragraph alpha beta gamma.\n\nSecond paragraph delta epsilon zeta.".into(),
+        ];
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    let (p1_pos, p2_mid, p2_below) = window.update(|root, _, _| {
+        let sel = root.text_selection.borrow();
+        let b1 = sel
+            .blocks
+            .iter()
+            .find(|b| b.raw_text.contains("First paragraph"))
+            .expect("first paragraph block");
+        let b2 = sel
+            .blocks
+            .iter()
+            .find(|b| b.raw_text.contains("Second paragraph"))
+            .expect("second paragraph block");
+        (
+            point(b1.bounds.left() + px(8.0), b1.bounds.center().y),
+            point(b2.bounds.center().x, b2.bounds.center().y),
+            point(b2.bounds.right() + px(20.0), b2.bounds.bottom() + px(18.0)),
+        )
+    });
+
+    // Press in paragraph 1, drag into paragraph 2, then past paragraph 2's bottom edge
+    window.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: p1_pos,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.draw();
+    window.simulate_event(MouseMoveEvent {
+        position: p2_mid,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        let txt = root.text_selection.borrow().selected_text.clone();
+        assert!(txt.contains("paragraph alpha"), "expected para 1 in `{txt}`");
+        assert!(txt.contains('\n'), "expected newline join across blocks in `{txt}`");
+        assert!(txt.contains("Second"), "expected para 2 in `{txt}`");
+    });
+
+    // Dragging below the bottom of paragraph 2 must select to end of paragraph 2 (never snap to 0)
+    window.simulate_event(MouseMoveEvent {
+        position: p2_below,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    window.draw();
+    window.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: p2_below,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        let st = root.text_selection.borrow();
+        assert!(!st.dragging);
+        assert!(
+            st.selected_text.ends_with("zeta."),
+            "dragging past bottom should reach end of block, got `{}`",
+            st.selected_text
+        );
+    });
+
+    // Ctrl+C copies the cross-block selected text to clipboard
+    window.simulate_keystroke("ctrl-c");
+    window.draw();
+    let clip = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(clip.contains("paragraph alpha") && clip.ends_with("zeta."));
+}
+
+#[test]
+fn loop_popover_stays_open_when_switching_modes() {
+    use crate::gui::theme::FolkAssets;
+    use folk::agent::LoopMode;
+    use gpui::{point, px, MouseButton, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.cfg.loop_cfg.mode = LoopMode::Off;
+        app.composer.loop_menu_open = true;
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.draw();
+    // Click "Critique" segment inside the anchored loop popover (3rd of 4 segments above the loop button)
+    let click_pt = window.update(|root, _, _| {
+        let btn = root.loop_btn_bounds.get().expect("loop trigger bounds");
+        // Popover card (324px wide) sits above loop trigger with 6px offset; segment bar sits ~38px below card top
+        point(btn.left() + px(195.0), btn.top() - px(80.0))
+    });
+    window.simulate_click(click_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            root.app.composer.loop_menu_open,
+            "loop popover must remain open while inspecting modes"
+        );
+    });
+}
+
+#[test]
+fn live_slot_usage_and_compaction_context_reflect_reality() {
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-live-slots-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sd1 = base.join("s1");
+    let sd2 = base.join("s2");
+    fs::create_dir_all(&sd1).unwrap();
+    fs::create_dir_all(&sd2).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:8082/v1".into();
+    cfg.model = "Qwen4-35B-A3B".into();
+    cfg.workdir = base.clone();
+    let mut app = FolkApp::new(cfg.clone());
+    app.demo.mode = true;
+
+    // 1. Online probe with live server slot telemetry (2 busy out of 4)
+    app.apply_probe(ProbeDone {
+        base: cfg.base_url.clone(),
+        map_model: false,
+        previous: cfg.model.clone(),
+        label: String::new(),
+        health: None,
+        slot_status: Some(agent::SlotStatus {
+            total: 4,
+            busy: Some(2),
+        }),
+        result: Ok((
+            vec![agent::ModelInfo {
+                id: cfg.model.clone(),
+                context_length: 262_144,
+                slots: 4,
+                loaded: true,
+                asleep: false,
+                reasoning_efforts: vec![],
+                default_effort: None,
+            }],
+            262_144,
+        )),
+    });
+    assert_eq!(app.live_slot_usage(), (2, 4));
+
+    // 2. Local active run + 2 running subagents on second run => 3 busy (beats stale server 2)
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (stx1, _srx1) = std::sync::mpsc::channel();
+    app.cfg.session_dir = Some(sd1.clone());
+    app.runs.insert(
+        sd1.clone(),
+        ActiveRun {
+            rx: rx1,
+            steer_tx: stx1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: vec![],
+            active_delegate_header: None,
+            turn_count: 0,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 50_000,
+            ctx_measured: true,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: vec![],
+            queued: vec![],
+            last_prompt: "test".into(),
+            pending_question: None,
+            pending_oracle: None,
+            pending_bash: None,
+        },
+    );
+    let (_tx2, rx2) = std::sync::mpsc::channel();
+    let (stx2, _srx2) = std::sync::mpsc::channel();
+    app.runs.insert(
+        sd2.clone(),
+        ActiveRun {
+            rx: rx2,
+            steer_tx: stx2,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: vec![
+                LiveSubagent {
+                    role: "a".into(),
+                    task: "t1".into(),
+                    worktree: false,
+                    slot_id: Some(1),
+                    status: SubagentState::Running,
+                    detail: String::new(),
+                    steps: 1,
+                    started: Instant::now(),
+                    finished_secs: None,
+                },
+                LiveSubagent {
+                    role: "b".into(),
+                    task: "t2".into(),
+                    worktree: false,
+                    slot_id: Some(2),
+                    status: SubagentState::Running,
+                    detail: String::new(),
+                    steps: 1,
+                    started: Instant::now(),
+                    finished_secs: None,
+                },
+            ],
+            active_delegate_header: None,
+            turn_count: 0,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 0,
+            ctx_measured: false,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: vec![],
+            queued: vec![],
+            last_prompt: "test2".into(),
+            pending_question: None,
+            pending_oracle: None,
+            pending_bash: None,
+        },
+    );
+    assert_eq!(app.live_slot_usage(), (3, 4));
+
+    // 3. Compaction event immediately updates active context from compacted transcript.json
+    let compact_tx = [
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("short summary")),
+        ]),
+    ]
+    .iter()
+    .map(Value::to_json)
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(sd1.join("transcript.json"), &compact_tx).unwrap();
+    app.rp.ctx_tokens = 50_000;
+    app.rp.ctx_measured = true;
+    tx1.send(GuiEvent::Agent(agent::AgentEvent::Compaction {
+        ok: true,
+        detail: "compacted 20 -> 2 msgs".into(),
+    }))
+    .unwrap();
+    assert!(app.drain_events());
+    assert!(app.rp.ctx_tokens < 50_000 && app.rp.ctx_tokens > 0);
+    assert!(!app.rp.ctx_measured);
+
+    // 4. Switching to a remote endpoint clears stale local slots
+    app.apply_probe(ProbeDone {
+        base: "https://api.example.com/v1".into(),
+        map_model: false,
+        previous: cfg.model.clone(),
+        label: String::new(),
+        health: None,
+        slot_status: None,
+        result: Ok((
+            vec![agent::ModelInfo {
+                id: "remote-model".into(),
+                context_length: 128_000,
+                slots: 0,
+                loaded: true,
+                asleep: false,
+                reasoning_efforts: vec![],
+                default_effort: None,
+            }],
+            128_000,
+        )),
+    });
+    assert_eq!(app.server.slots, 0);
+    assert_eq!(app.server.slots_busy, None);
+
+    // 5. Offline probe clears server.ok and slots_busy
+    app.apply_probe(ProbeDone {
+        base: cfg.base_url.clone(),
+        map_model: false,
+        previous: cfg.model.clone(),
+        label: String::new(),
+        health: None,
+        slot_status: None,
+        result: Err("connection refused".into()),
+    });
+    assert!(!app.server.ok);
+    assert_eq!(app.server.slots_busy, None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn no_project_threads_persist_group_and_never_pollute_projects() {
+    use crate::gui::persistence::{
+        branch_session, is_scratch_workdir, load_saved_drafts, save_saved_drafts, session_cwd,
+        session_is_no_project, write_session_meta_no_project, NO_PROJECT_KEY,
+    };
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-no-proj-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("alpha-repo");
+    let np_session = base.join("np-sess");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&np_session).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.workdir = repo.clone();
+    let mut app = FolkApp::new(cfg);
+    app.demo.mode = true;
+    let repo_key = FolkApp::canonical_project_key(&repo);
+    app.projects = vec![repo_key.clone()];
+    app.default_project = repo_key.clone();
+
+    // Open a standalone "No project" thread
+    assert!(app.open_new_no_project_thread());
+    assert!(app.no_project_active);
+    assert!(is_scratch_workdir(&app.cfg.workdir));
+    assert!(app.git.status.is_none());
+    assert_eq!(app.projects, vec![repo_key.clone()]);
+    assert!(
+        !app.projects.iter().any(|p| is_scratch_workdir(Path::new(p))),
+        "scratch dir must never appear in projects list"
+    );
+
+    // Window title must omit `· scratch`
+    let title = app.desired_window_title().unwrap_or_default();
+    assert!(!title.to_lowercase().contains("scratch"), "title leaked scratch: {title}");
+
+    // Persist a no-project draft and verify serialization roundtrip
+    app.composer.input = "Quick standalone question".into();
+    app.sync_active_draft_text();
+    let saved_pair = vec![(NO_PROJECT_KEY.to_string(), "Quick standalone question".to_string())];
+    save_saved_drafts(&saved_pair).unwrap();
+    let loaded = load_saved_drafts();
+    assert!(
+        loaded
+            .iter()
+            .any(|(p, t)| p.is_empty() && t == "Quick standalone question"),
+        "expected no-project draft roundtrip, got {loaded:?}"
+    );
+    let _ = save_saved_drafts(&[]);
+
+    // Explicit no-project session metadata roundtrip, grouping, reopen & branch preservation
+    write_session_meta_no_project(&np_session, "Standalone note");
+    assert!(session_is_no_project(&np_session));
+    assert_eq!(session_cwd(&np_session), None);
+    assert_eq!(
+        app.cached_session_project_key(&np_session).as_deref(),
+        Some(NO_PROJECT_KEY)
+    );
+
+    // Switch back to real project -> no_project_active becomes false
+    assert!(app.open_new_thread(&repo_key));
+    assert!(!app.no_project_active);
+    assert_eq!(FolkApp::canonical_project_key(&app.cfg.workdir), repo_key);
+
+    // Reopen the no-project session -> restores no_project_active without adding scratch
+    app.open_session(&np_session);
+    assert!(app.no_project_active);
+    assert!(is_scratch_workdir(&app.cfg.workdir));
+    assert_eq!(app.projects, vec![repo_key.clone()]);
+
+    // Branching preserves no_project metadata
+    fs::write(
+        np_session.join("transcript.json"),
+        format!(
+            "{}\n",
+            Value::obj(vec![
+                ("role".into(), Value::str("user")),
+                ("content".into(), Value::str("hi")),
+            ])
+            .to_json()
+        ),
+    )
+    .unwrap();
+    let branched = branch_session(&np_session, None, &app.cfg.workdir).expect("branch no-project session");
+    assert!(session_is_no_project(&branched));
+    assert_eq!(session_cwd(&branched), None);
+    let _ = fs::remove_dir_all(&branched);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn project_picker_opens_without_false_highlight_and_supports_no_project() {
+    use crate::gui::chat::menus::PickerEntry;
+    use crate::gui::persistence::is_scratch_workdir;
+    use crate::gui::theme::FolkAssets;
+    use gpui::{Focusable, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-picker-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let p1 = base.join("pengusz");
+    let p2 = base.join("F-15C");
+    fs::create_dir_all(&p1).unwrap();
+    fs::create_dir_all(&p2).unwrap();
+    let p1_key = FolkApp::canonical_project_key(&p1);
+    let p2_key = FolkApp::canonical_project_key(&p2);
+
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+    let p1_k = p1_key.clone();
+    let p2_k = p2_key.clone();
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            workdir: p2.clone(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.projects = vec![p1_k.clone(), p2_k.clone()];
+        app.default_project = p2_k.clone();
+        app.no_project_active = false;
+        app.picker.open = true;
+        app.picker.sel = None;
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+
+    // Opening the picker must NEVER falsely highlight row 0, and NoProject is first
+    window.update(|root, window, cx| {
+        assert_eq!(root.app.picker.sel, None);
+        let entries = root.filtered_picker_entries();
+        assert_eq!(
+            entries,
+            vec![
+                PickerEntry::NoProject,
+                PickerEntry::Project(p1_key.clone()),
+                PickerEntry::Project(p2_key.clone()),
+            ]
+        );
+        // Filtering "f-15" narrows strictly to F-15C
+        root.app.picker.query = "f-15".into();
+        assert_eq!(
+            root.filtered_picker_entries(),
+            vec![PickerEntry::Project(p2_key.clone())]
+        );
+        root.app.picker.query.clear();
+        let fh = root.picker_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    window.draw();
+
+    // Pressing Down highlights index 0 (No project), then Enter activates no-project mode
+    window.simulate_keystroke("down");
+    window.draw();
+    window.update(|root, _, _| {
+        assert_eq!(root.app.picker.sel, Some(0));
+    });
+    window.simulate_keystroke("enter");
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(!root.app.picker.open);
+        assert!(root.app.no_project_active);
+        assert!(is_scratch_workdir(&root.app.cfg.workdir));
+        assert_eq!(root.app.projects.len(), 2);
+    });
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn overview_subagents_collect_live_and_historical_entries() {
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-ov-subagents-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("sess");
+    fs::create_dir_all(&sd).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.workdir = base.clone();
+    let mut app = FolkApp::new(cfg);
+    app.demo.mode = true;
+    app.cfg.session_dir = Some(sd.clone());
+
+    // 1. Historical completed subagents remain listed in Overview even with no active run
+    app.lines = vec![
+        "You: Refactor slot pool".into(),
+        "@subagent parallel (2): worker, reviewer\n=== [1] worker ===\nUpdated slot scheduler.\n[worktree kept: /tmp/wt-1]\n\n=== [2] reviewer ===\nsubagent failed: test timeout".into(),
+    ];
+    let hist = app.collect_overview_subagents();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].role, "worker");
+    assert_eq!(hist[0].status, SubagentState::Done);
+    assert!(hist[0].worktree);
+    assert!(hist[0].reply.contains("Updated slot scheduler."));
+    assert_eq!(hist[1].role, "reviewer");
+    assert_eq!(hist[1].status, SubagentState::Error);
+
+    // 2. Live subagents appear ahead of historical ones, sorted Running -> Queued -> Error -> Done
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let (stx, _srx) = std::sync::mpsc::channel();
+    app.runs.insert(
+        sd.clone(),
+        ActiveRun {
+            rx,
+            steer_tx: stx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: vec![
+                LiveSubagent {
+                    role: "finished-scout".into(),
+                    task: "scan".into(),
+                    worktree: false,
+                    slot_id: Some(1),
+                    status: SubagentState::Done,
+                    detail: "found 3 files".into(),
+                    steps: 2,
+                    started: Instant::now(),
+                    finished_secs: Some(3),
+                },
+                LiveSubagent {
+                    role: "queued-tester".into(),
+                    task: "run cargo test".into(),
+                    worktree: true,
+                    slot_id: None,
+                    status: SubagentState::Queued,
+                    detail: "waiting for slot".into(),
+                    steps: 0,
+                    started: Instant::now(),
+                    finished_secs: None,
+                },
+                LiveSubagent {
+                    role: "active-builder".into(),
+                    task: "patch parser".into(),
+                    worktree: true,
+                    slot_id: Some(2),
+                    status: SubagentState::Running,
+                    detail: "edit_file: src/parser.rs".into(),
+                    steps: 4,
+                    started: Instant::now(),
+                    finished_secs: None,
+                },
+            ],
+            active_delegate_header: None,
+            turn_count: 1,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 0,
+            ctx_measured: false,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: vec![],
+            queued: vec![],
+            last_prompt: "test".into(),
+            pending_question: None,
+            pending_oracle: None,
+            pending_bash: None,
+        },
+    );
+    let combined = app.collect_overview_subagents();
+    assert_eq!(combined.len(), 5);
+    assert_eq!(combined[0].role, "active-builder");
+    assert_eq!(combined[0].status, SubagentState::Running);
+    assert_eq!(combined[1].role, "queued-tester");
+    assert_eq!(combined[1].status, SubagentState::Queued);
+    assert_eq!(combined[2].role, "finished-scout");
+    assert_eq!(combined[2].status, SubagentState::Done);
+    assert_eq!(combined[3].role, "worker");
+    assert_eq!(combined[4].role, "reviewer");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn completed_goals_leave_overview_without_deleting_session_work() {
+    let _guard = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sd = std::env::temp_dir().join(format!("folk-goal-visibility-{}", std::process::id()));
+    let wt = sd.join(agent::GOAL_WORKTREE_NAME);
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join("result"), "pending review").unwrap();
+    let mut app = FolkApp::new(Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        ..Config::default()
+    });
+    let mut goal = agent::GoalState::new("Test objective".into(), String::new(), false);
+    goal.worktree_path = Some(wt.display().to_string());
+    goal.isolated = true;
+    for status in [
+        agent::GoalStatus::Running,
+        agent::GoalStatus::Achieved,
+        agent::GoalStatus::Applied,
+        agent::GoalStatus::Paused,
+        agent::GoalStatus::Blocked,
+    ] {
+        goal.status = status;
+        agent::save_goal_state(&sd, &goal).unwrap();
+        app.open_session(&sd);
+        let visible = !matches!(status, agent::GoalStatus::Achieved | agent::GoalStatus::Applied);
+        assert_eq!(app.current_session_goal().is_some(), visible, "{status:?}");
+        assert_eq!(agent::load_goal_state(&sd).unwrap().status, status);
+    }
+    app.dismiss_active_goal();
+    assert!(app.current_session_goal().is_none());
+    assert_eq!(fs::read_to_string(wt.join("result")).unwrap(), "pending review");
+    fs::remove_dir_all(&sd).unwrap();
+}
+
+#[test]
+fn floating_widgets_detach_move_resize_zorder_clamp_and_dock() {
+    use crate::gui::right_panel::floating::{
+        clamp_floating_layout, ResizeEdge, WidgetDrag, FLOAT_DEFAULT_W, FLOAT_MIN_H, FLOAT_MIN_W,
+    };
+    use crate::gui::theme::FolkAssets;
+    use gpui::TestApp;
+
+    let _guard = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = FolkApp::new(Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        ..Config::default()
+    });
+    app.demo.mode = true;
+    app.rp.floating_widgets.clear();
+    app.rp.next_widget_z = 1;
+
+    // 1. Detaching two widgets cascades position & increments z-order.
+    app.detach_widget("w-one", 1440.0, 900.0);
+    app.detach_widget("w-two", 1440.0, 900.0);
+    let l1 = app.rp.floating_widgets.get("w-one").unwrap().clone();
+    let l2 = app.rp.floating_widgets.get("w-two").unwrap().clone();
+    assert_eq!(l1.w, FLOAT_DEFAULT_W);
+    assert_eq!(l1.h, 0.0);
+    assert!(l2.z > l1.z);
+    assert_ne!((l1.x, l1.y), (l2.x, l2.y));
+
+    // 2. Click-to-front raises w-one above w-two.
+    app.bring_widget_to_front("w-one");
+    assert!(
+        app.rp.floating_widgets["w-one"].z > app.rp.floating_widgets["w-two"].z
+    );
+
+    // 3. Viewport clamping keeps off-screen floating widgets reachable on small windows.
+    let offscreen = crate::gui::persistence::FloatingWidgetLayout {
+        x: 2400.0,
+        y: 1900.0,
+        w: 800.0,
+        h: 700.0,
+        z: 9,
+    };
+    let (cx, cy, cw, ch) = clamp_floating_layout(&offscreen, 900.0, 640.0);
+    assert!(cx + cw <= 900.0 && cx >= 12.0);
+    assert!(cy < 640.0 && cy >= 12.0);
+    assert!(cw >= FLOAT_MIN_W && ch >= FLOAT_MIN_H);
+
+    // 4. Live drag move & bottom-right resize inside a real GPUI FolkRoot.
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx_app = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx_app.update(register_folk_keybindings);
+    let mut window = cx_app.open_window(|_, cx| {
+        app.rp.custom = vec![folk::json::parse(
+            r#"{"id":"w-one","name":"Test Card","kind":"text","project":"","content":"Hello floating"}"#,
+        )
+        .unwrap()];
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.update(|root, _, _| {
+        let orig = root.app.rp.floating_widgets["w-one"].clone();
+        root.dragging_widget = Some(WidgetDrag::Move {
+            wid: "w-one".into(),
+            grab_dx: 20.0,
+            grab_dy: 10.0,
+        });
+        assert!(root.apply_widget_drag(320.0, 210.0, 1440.0, 900.0));
+        let moved = &root.app.rp.floating_widgets["w-one"];
+        assert!((moved.x - 300.0).abs() < 1.0);
+        assert!((moved.y - 200.0).abs() < 1.0);
+        assert_ne!(moved.x, orig.x);
+
+        // Resize from bottom-right corner
+        root.dragging_widget = Some(WidgetDrag::Resize {
+            wid: "w-one".into(),
+            edge: ResizeEdge::BottomRight,
+            start_mx: 640.0,
+            start_my: 440.0,
+            orig_x: moved.x,
+            orig_y: moved.y,
+            orig_w: moved.w,
+            orig_h: 240.0,
+        });
+        assert!(root.apply_widget_drag(740.0, 560.0, 1440.0, 900.0));
+        let resized = &root.app.rp.floating_widgets["w-one"];
+        assert!((resized.w - (FLOAT_DEFAULT_W + 100.0)).abs() < 1.0);
+        assert!((resized.h - 360.0).abs() < 1.0);
+
+        // Reset size restores auto-fit
+        root.app.reset_floating_widget_size("w-one");
+        let reset = &root.app.rp.floating_widgets["w-one"];
+        assert_eq!(reset.w, FLOAT_DEFAULT_W);
+        assert_eq!(reset.h, 0.0);
+
+        // Dock removes floating layout cleanly and uncollapses the widget
+        root.app.rp.widgets_collapsed.insert("w-one".into());
+        root.app.dock_widget("w-one");
+        assert!(!root.app.rp.floating_widgets.contains_key("w-one"));
+        assert!(!root.app.rp.widgets_collapsed.contains("w-one"));
+        assert!(root.app.rp.floating_widgets.contains_key("w-two"));
+    });
+}
+
+#[test]
+fn pending_question_select_custom_submit_and_dismiss() {
+    use folk::agent::{UserQuestionOption, UserQuestionRequest};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let _guard = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = FolkApp::new(Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        ..Config::default()
+    });
+    let sd = PathBuf::from("/tmp/folk-test-pending-q");
+    app.cfg.session_dir = Some(sd.clone());
+    app.composer.input = "/help".to_string();
+    assert!(app.composer_popup_active());
+
+    let make_run = |q: UserQuestionRequest, tx: mpsc::SyncSender<Result<String, String>>| {
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        let (st_tx, _st_rx) = mpsc::channel();
+        let len = q.options.len();
+        ActiveRun {
+            rx: ev_rx,
+            steer_tx: st_tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: Vec::new(),
+            active_delegate_header: None,
+            turn_count: 1,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 0,
+            ctx_measured: false,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: Vec::new(),
+            queued: Vec::new(),
+            last_prompt: String::new(),
+            pending_question: Some((q, tx, vec![false; len], String::new())),
+            pending_oracle: None,
+            pending_bash: None,
+        }
+    };
+
+    // 1. Single-select: popup suppressed, empty submit rejected, custom answer overrides radio.
+    let (tx1, rx1) = mpsc::sync_channel(1);
+    let q1 = UserQuestionRequest {
+        header: "Question".into(),
+        question: "How should I proceed?".into(),
+        options: vec![
+            UserQuestionOption {
+                label: "Option A".into(),
+                description: "First".into(),
+            },
+            UserQuestionOption {
+                label: "Option B".into(),
+                description: "Second".into(),
+            },
+        ],
+        multi_select: false,
+    };
+    app.runs.insert(sd.clone(), make_run(q1, tx1));
+    assert!(app.has_pending_question());
+    assert!(!app.composer_popup_active());
+    assert!(!app.submit_pending_question());
+
+    let seq = app.select_pending_question_option(1);
+    assert!(seq.is_some());
+    app.set_pending_question_custom_answer("Custom plan".into());
+    assert!(app.submit_pending_question());
+    assert_eq!(rx1.try_recv().unwrap(), Ok("Custom plan".to_string()));
+    assert!(!app.has_pending_question());
+    assert_eq!(app.composer.input, "/help");
+
+    // 2. Multi-select: toggles without auto-submit seq, joins picks + custom text.
+    let (tx2, rx2) = mpsc::sync_channel(1);
+    let q2 = UserQuestionRequest {
+        header: "Scope".into(),
+        question: "Which parts should we update?".into(),
+        options: vec![
+            UserQuestionOption {
+                label: "Backend".into(),
+                description: "".into(),
+            },
+            UserQuestionOption {
+                label: "Frontend".into(),
+                description: "".into(),
+            },
+        ],
+        multi_select: true,
+    };
+    app.runs.insert(sd.clone(), make_run(q2, tx2));
+    assert!(app.select_pending_question_option(0).is_none());
+    assert!(app.select_pending_question_option(1).is_none());
+    app.set_pending_question_custom_answer("Docs".into());
+    assert!(app.submit_pending_question());
+    assert_eq!(
+        rx2.try_recv().unwrap(),
+        Ok("Backend, Frontend, Docs".to_string())
+    );
+
+    // 3. Dismiss sends Err and resets collapse state.
+    let (tx3, rx3) = mpsc::sync_channel(1);
+    let q3 = UserQuestionRequest {
+        header: "Confirm".into(),
+        question: "Continue?".into(),
+        options: vec![],
+        multi_select: false,
+    };
+    app.runs.insert(sd.clone(), make_run(q3, tx3));
+    app.composer.ask_collapsed = true;
+    assert!(app.dismiss_pending_question());
+    assert!(!app.composer.ask_collapsed);
+    assert!(rx3.try_recv().unwrap().is_err());
+}
