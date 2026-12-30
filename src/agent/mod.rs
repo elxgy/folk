@@ -31,17 +31,18 @@ pub use config::{Config, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL};
 pub use edit::{apply_edit_file, edit_file_tool_def};
 pub use events::{AgentEvent, AgentHooks, UserQuestionOption, UserQuestionRequest};
 pub use loops::{
-    apply_goal_worktree, command_exists, detect_project_check_label, detect_verify_cmd,
-    detect_verify_spec, detect_verify_specs, effective_verify_summary, format_check_labels,
-    goal_state_path, load_goal_state, parse_goal_command, read_goal_worktree_patch,
-    remove_goal_state, remove_goal_worktree, run_agent_with_loop, run_goal_loop, save_goal_state,
-    CriterionStatus, GoalCommand, GoalCriterion, GoalLedgerEntry, GoalRunMode, GoalState,
-    GoalStatus, LoopConfig, LoopMode, VerifySpec, GOAL_WORKTREE_NAME,
+    apply_goal_worktree, command_exists, detect_project_check_label,
+    detect_verify_cmd, detect_verify_spec, detect_verify_specs, effective_verify_summary, format_check_labels, goal_state_path, load_goal_state,
+    parse_goal_command, read_goal_worktree_patch, remove_goal_state, remove_goal_worktree,
+    run_agent_with_loop, run_goal_loop, save_goal_state, CriterionStatus, GoalCommand,
+    GoalCriterion, GoalLedgerEntry, GoalRunMode, GoalState, GoalStatus, LoopConfig, LoopMode,
+    VerifySpec, GOAL_WORKTREE_NAME,
 };
 pub use models::{
     basalt_control, detect_model, fetch_health_timeout, fetch_models, fetch_models_timeout,
-    fetch_models_with_key, fetch_slots_timeout, find_basalt_bin, parse_health, parse_models,
-    start_local_basalt, stop_local_basalt, ModelInfo, ServerHealth,
+    fetch_models_with_key, fetch_slots_timeout, find_basalt_bin,
+    parse_health, parse_models, start_local_basalt, stop_local_basalt,
+    ModelInfo, ServerHealth,
 };
 pub use oracle::{
     append_oracle_exchange, build_oracle_plan_question, format_oracle_model_variant,
@@ -71,12 +72,19 @@ pub use session::{
     resolve_server_caps, resolve_slots, resolve_window, RunMetric,
 };
 pub use subagent::{subagent_concurrency, MAX_DELEGATE_BATCH};
+pub(crate) use tools::is_managed_runtime;
 pub use tools::{
-    context_breakdown, decode_html_entities, extract_relevant_sections, global_widgets_dir,
-    handle_web_fetch, handle_web_search, handle_widget_tool, handle_widget_tool_for_project,
-    html_to_markdown, is_global_widget, load_custom_widgets, normalize_widget_file_spec,
-    parse_tool_args_lenient, parse_tool_args_lenient_tracked, resolve_widget_asset_file,
-    save_custom_widgets, validate_web_url, validate_widget_view, widget_design_sheet, widget_slug,
-    widgets_for_project, widgets_path, wire_context_breakdown, ContextBreakdown, SearchResult,
+    context_breakdown, decode_html_entities, ensure_searxng_running, extract_relevant_sections,
+    global_widgets_dir, handle_web_fetch, handle_web_search, handle_widget_tool,
+    handle_widget_tool_for_project, html_to_markdown, install_searxng, is_global_widget,
+    is_local_searxng_url, load_custom_widgets, managed_searxng_pid, normalize_widget_file_spec,
+    normalized_searxng_url, parse_local_port, parse_tool_args_lenient,
+    parse_tool_args_lenient_tracked, probe_searxng_health, remove_searxng_data,
+    resolve_widget_asset_file, save_custom_widgets, searxng_dir, searxng_installed,
+    searxng_pid_path, searxng_status, start_searxng, stop_searxng,
+    stop_searxng_if_owned, validate_web_url, validate_widget_view, widget_design_sheet,
+    widget_slug, widgets_for_project, widgets_path, wire_context_breakdown,
+    write_searxng_settings, ContextBreakdown, SearchResult,
+    SearxngStatus, DEFAULT_SEARXNG_PORT, DEFAULT_SEARXNG_URL,
 };
 pub use transcript::compact_messages;

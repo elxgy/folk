@@ -3,6 +3,7 @@ pub mod agent;
 pub mod daemon;
 pub mod http;
 pub mod mcp;
+pub mod uninstall;
 pub mod web;
 pub mod json;
 pub mod snapshots;

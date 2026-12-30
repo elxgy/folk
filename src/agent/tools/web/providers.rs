@@ -1,50 +1,166 @@
-//! Search provider adapters: SearXNG, Brave, Tavily, Exa, GitHub, Stack Overflow, HN, Wikipedia, crates.io.
-use super::html::{decode_html_entities, strip_all_tags};
+//! Search provider adapters: SearXNG (default, Folk-managed), Brave, Tavily, and Exa.
+use super::html::{collapse_ws, decode_html_entities, strip_all_tags};
 use super::{curl_request, url_encode, SearchResult};
 use crate::json::{self, Value};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+pub(super) struct SearxngOutput {
+    pub(super) results: Vec<SearchResult>,
+    pub(super) answers: Vec<String>,
+    pub(super) infobox: Option<(String, String)>,
+}
+
+impl SearxngOutput {
+    pub(super) fn cacheable(&self) -> bool {
+        if self.results.is_empty() && self.answers.is_empty() && self.infobox.is_none() {
+            return false;
+        }
+        let bytes = self
+            .results
+            .iter()
+            .map(|r| r.title.len() + r.url.len() + r.snippet.len() + r.source.len())
+            .sum::<usize>()
+            + self.answers.iter().map(String::len).sum::<usize>()
+            + self
+                .infobox
+                .as_ref()
+                .map_or(0, |(title, body)| title.len() + body.len());
+        bytes <= 64 * 1024
+    }
+}
 
 pub(super) fn search_searxng(
     base_url: &str,
     query: &str,
     domain: Option<&str>,
-    max_results: usize,
+    category: Option<&str>,
+    time_range: Option<&str>,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
+) -> Result<Arc<SearxngOutput>, String> {
     let q = match domain {
         Some(d) => format!("site:{d} {query}"),
         None => query.to_string(),
     };
-    let url = format!(
-        "{}/search?q={}&format=json",
-        base_url.trim_end_matches('/'),
-        url_encode(&q)
-    );
-    let resp = curl_request("GET", &url, &[("Accept", "application/json")], None, 12, cancel)?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
+    let mut path = format!("/search?q={}&format=json", url_encode(&q));
+    if let Some(cat) = category.filter(|s| !s.is_empty() && *s != "general") {
+        path.push_str("&categories=");
+        path.push_str(&url_encode(cat));
     }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed.get("results").and_then(Value::as_arr).unwrap_or(&[]) {
+    if let Some(tr) = time_range {
+        path.push_str("&time_range=");
+        path.push_str(&url_encode(tr));
+    }
+    let url = format!("{base_url}{path}");
+    super::cache::cached_searxng(&url, cancel, || {
+        let request = || super::searxng::get(base_url, &path, 15, cancel);
+        let resp = match request() {
+            Err(e)
+                if super::looks_like_connection_error(&e)
+                    && super::is_local_searxng_url(base_url)
+                    && super::parse_local_port(base_url) >= 1024 =>
+            {
+                super::ensure_searxng_running(base_url, cancel)?;
+                request()?
+            }
+            other => other?,
+        };
+        parse_searxng(resp)
+    })
+}
+
+fn parse_searxng((status, body): (u16, Vec<u8>)) -> Result<SearxngOutput, String> {
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let parsed = json::parse(&String::from_utf8_lossy(&body))?;
+
+    let items = parsed
+        .get("results")
+        .and_then(Value::as_arr)
+        .ok_or_else(|| {
+            "expected SearXNG JSON results. Check the endpoint and enable JSON search.".to_string()
+        })?;
+    let mut answers = Vec::new();
+    for a in parsed.get("answers").and_then(Value::as_arr).unwrap_or(&[]) {
+        let text = a
+            .as_str()
+            .or_else(|| a.get_str("answer"))
+            .unwrap_or("")
+            .trim();
+        if !text.is_empty() {
+            answers.push(decode_html_entities(&strip_all_tags(text)));
+            if answers.len() == 2 {
+                break;
+            }
+        }
+    }
+
+    let infobox = parsed
+        .get("infoboxes")
+        .and_then(Value::as_arr)
+        .and_then(|arr| arr.first())
+        .and_then(|ib| {
+            let title = ib.get_str("infobox").unwrap_or("").trim();
+            let content = ib.get_str("content").unwrap_or("").trim();
+            if title.is_empty() || content.is_empty() {
+                None
+            } else {
+                Some((
+                    collapse_ws(&decode_html_entities(title)),
+                    collapse_ws(&decode_html_entities(&strip_all_tags(content))),
+                ))
+            }
+        });
+
+    let mut results = Vec::new();
+    for item in items {
         let title = item.get_str("title").unwrap_or("").trim();
         let u = item.get_str("url").unwrap_or("").trim();
         if title.is_empty() || u.is_empty() {
             continue;
         }
         let snippet = item.get_str("content").unwrap_or("");
-        let engine = item.get_str("engine").unwrap_or("searxng");
-        out.push(SearchResult {
-            title: title.to_string(),
+        let engines: Vec<&str> = item
+            .get("engines")
+            .and_then(Value::as_arr)
+            .map(|arr| arr.iter().filter_map(Value::as_str).take(3).collect())
+            .unwrap_or_default();
+        let mut source = if !engines.is_empty() {
+            engines.join(", ")
+        } else {
+            item.get_str("engine").unwrap_or("searxng").to_string()
+        };
+        if let Some(pub_date) = item.get_str("publishedDate").and_then(|s| s.get(..10)) {
+            source.push_str(&format!(" · {pub_date}"));
+        }
+        results.push(SearchResult {
+            title: decode_html_entities(&strip_all_tags(title)),
             url: u.to_string(),
             snippet: decode_html_entities(&strip_all_tags(snippet)),
-            source: engine.to_string(),
+            source,
         });
-        if out.len() >= max_results {
+        if results.len() >= 15 {
             break;
         }
     }
-    Ok(out)
+    if results.is_empty() && answers.is_empty() && infobox.is_none() {
+        if let Some(failed) = parsed
+            .get("unresponsive_engines")
+            .and_then(Value::as_arr)
+            .filter(|a| !a.is_empty())
+        {
+            return Err(format!(
+                "No results and {} upstream engines failed to respond. Retry later.",
+                failed.len()
+            ));
+        }
+    }
+    Ok(SearxngOutput {
+        results,
+        answers,
+        infobox,
+    })
 }
 
 pub(super) fn search_brave(
@@ -66,7 +182,10 @@ pub(super) fn search_brave(
     let resp = curl_request(
         "GET",
         &url,
-        &[("Accept", "application/json"), ("X-Subscription-Token", api_key)],
+        &[
+            ("Accept", "application/json"),
+            ("X-Subscription-Token", api_key),
+        ],
         None,
         12,
         cancel,
@@ -117,7 +236,10 @@ pub(super) fn search_tavily(
     let resp = curl_request(
         "POST",
         "https://api.tavily.com/search",
-        &[("Content-Type", "application/json"), ("Accept", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
         Some(&body),
         15,
         cancel,
@@ -202,219 +324,3 @@ pub(super) fn search_exa(
     }
     Ok(out)
 }
-
-pub(super) fn search_github(
-    query: &str,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://api.github.com/search/repositories?q={}&per_page={}",
-        url_encode(query),
-        limit.min(10)
-    );
-    let resp = curl_request(
-        "GET",
-        &url,
-        &[("Accept", "application/vnd.github+json")],
-        None,
-        10,
-        cancel,
-    )?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed.get("items").and_then(Value::as_arr).unwrap_or(&[]) {
-        let name = item.get_str("full_name").unwrap_or("").trim();
-        let u = item.get_str("html_url").unwrap_or("").trim();
-        if name.is_empty() || u.is_empty() {
-            continue;
-        }
-        let stars = item.get_num("stargazers_count").unwrap_or(0.0) as usize;
-        let lang = item.get_str("language").unwrap_or("");
-        let desc = item.get_str("description").unwrap_or("");
-        let mut src = format!("github · ★{stars}");
-        if !lang.is_empty() {
-            src.push_str(&format!(" · {lang}"));
-        }
-        out.push(SearchResult {
-            title: name.to_string(),
-            url: u.to_string(),
-            snippet: desc.to_string(),
-            source: src,
-        });
-    }
-    Ok(out)
-}
-
-pub(super) fn search_stackoverflow(
-    query: &str,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={}&site=stackoverflow&pagesize={}",
-        url_encode(query),
-        limit.min(10)
-    );
-    let resp = curl_request("GET", &url, &[("Accept", "application/json")], None, 10, cancel)?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed.get("items").and_then(Value::as_arr).unwrap_or(&[]) {
-        let title = decode_html_entities(item.get_str("title").unwrap_or("").trim());
-        let u = item.get_str("link").unwrap_or("").trim();
-        if title.is_empty() || u.is_empty() {
-            continue;
-        }
-        let score = item.get_num("score").unwrap_or(0.0) as i64;
-        let answers = item.get_num("answer_count").unwrap_or(0.0) as usize;
-        let tags: Vec<&str> = item
-            .get("tags")
-            .and_then(Value::as_arr)
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(Value::as_str)
-            .take(4)
-            .collect();
-        let snippet = if tags.is_empty() {
-            format!("score {score}, {answers} answers")
-        } else {
-            format!("tags: {} · score {score}, {answers} answers", tags.join(", "))
-        };
-        out.push(SearchResult {
-            title,
-            url: u.to_string(),
-            snippet,
-            source: "stackoverflow".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-pub(super) fn search_hn(
-    query: &str,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://hn.algolia.com/api/v1/search?query={}&tags=story&hitsPerPage={}",
-        url_encode(query),
-        limit.min(10)
-    );
-    let resp = curl_request("GET", &url, &[("Accept", "application/json")], None, 10, cancel)?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed.get("hits").and_then(Value::as_arr).unwrap_or(&[]) {
-        let title = item.get_str("title").unwrap_or("").trim();
-        let oid = item.get_str("objectID").unwrap_or("");
-        let ext_url = item.get_str("url").map(str::trim).filter(|s| !s.is_empty());
-        let hn_url = if !oid.is_empty() {
-            format!("https://news.ycombinator.com/item?id={oid}")
-        } else {
-            String::new()
-        };
-        let target_url = ext_url.unwrap_or(hn_url.as_str());
-        if title.is_empty() || target_url.is_empty() {
-            continue;
-        }
-        let pts = item.get_num("points").unwrap_or(0.0) as usize;
-        let comments = item.get_num("num_comments").unwrap_or(0.0) as usize;
-        let snippet = if ext_url.is_some() && !hn_url.is_empty() {
-            format!("{pts} pts · {comments} comments · discussion: {hn_url}")
-        } else {
-            format!("{pts} pts · {comments} comments")
-        };
-        out.push(SearchResult {
-            title: title.to_string(),
-            url: target_url.to_string(),
-            snippet,
-            source: "hn".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-pub(super) fn search_wikipedia(
-    query: &str,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&format=json",
-        url_encode(query),
-        limit.min(10)
-    );
-    let resp = curl_request("GET", &url, &[("Accept", "application/json")], None, 10, cancel)?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed
-        .get("query")
-        .and_then(|q| q.get("search"))
-        .and_then(Value::as_arr)
-        .unwrap_or(&[])
-    {
-        let title = item.get_str("title").unwrap_or("").trim();
-        if title.is_empty() {
-            continue;
-        }
-        let slug = url_encode(&title.replace(' ', "_"));
-        let snippet = decode_html_entities(&strip_all_tags(item.get_str("snippet").unwrap_or("")));
-        out.push(SearchResult {
-            title: title.to_string(),
-            url: format!("https://en.wikipedia.org/wiki/{slug}"),
-            snippet,
-            source: "wikipedia".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-pub(super) fn search_crates(
-    query: &str,
-    limit: usize,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://crates.io/api/v1/crates?q={}&per_page={}",
-        url_encode(query),
-        limit.min(10)
-    );
-    let resp = curl_request("GET", &url, &[("Accept", "application/json")], None, 10, cancel)?;
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    let parsed = json::parse(&String::from_utf8_lossy(&resp.body))?;
-    let mut out = Vec::new();
-    for item in parsed.get("crates").and_then(Value::as_arr).unwrap_or(&[]) {
-        let name = item.get_str("name").unwrap_or("").trim();
-        if name.is_empty() {
-            continue;
-        }
-        let ver = item.get_str("max_version").unwrap_or("");
-        let docs = item
-            .get_str("documentation")
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("https://docs.rs/{name}"));
-        let desc = item.get_str("description").unwrap_or("");
-        out.push(SearchResult {
-            title: format!("{name} {ver}").trim().to_string(),
-            url: docs,
-            snippet: desc.to_string(),
-            source: "crates.io".to_string(),
-        });
-    }
-    Ok(out)
-}
-

@@ -300,6 +300,65 @@ fn is_void_tag(tag: &str) -> bool {
     )
 }
 
+fn is_skip_attrs(attrs: &str) -> bool {
+    if attrs.trim().is_empty() {
+        return false;
+    }
+    if let Some(role) = find_attr(attrs, "role") {
+        let r = role.trim().to_ascii_lowercase();
+        if matches!(r.as_str(), "navigation" | "banner" | "complementary" | "search" | "contentinfo") {
+            return true;
+        }
+    }
+    if let Some(hidden) = find_attr(attrs, "aria-hidden") {
+        if hidden.trim().eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_json_ld_summary(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(gt_rel) = html[start..].find('>') else {
+            break;
+        };
+        let attrs = &html[start + 7..start + gt_rel];
+        let body_start = start + gt_rel + 1;
+        let Some(end_rel) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        pos = body_start + end_rel + 9;
+        let is_ld = find_attr(attrs, "type")
+            .map(|t| t.to_ascii_lowercase().contains("ld+json"))
+            .unwrap_or(false);
+        if !is_ld {
+            continue;
+        }
+        let raw = html[body_start..body_start + end_rel].trim();
+        let Ok(val) = crate::json::parse(raw) else {
+            continue;
+        };
+        for key in ["headline", "name", "description", "articleBody", "text"] {
+            if let Some(s) = val.get_str(key) {
+                let clean = collapse_ws(&decode_html_entities(&strip_all_tags(s)));
+                if clean.len() >= 12 && !parts.iter().any(|p| p == &clean) {
+                    parts.push(clean);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 pub fn html_to_markdown(html: &str, base_url: &str) -> String {
     let title = extract_tag_inner(html, "title")
         .map(|t| collapse_ws(&decode_html_entities(&strip_all_tags(t))))
@@ -313,7 +372,16 @@ pub fn html_to_markdown(html: &str, base_url: &str) -> String {
         .or_else(|| extract_tag_inner(html, "body"))
         .unwrap_or(html);
 
-    let body = render_html_region(region, base_url);
+    let mut body = render_html_region(region, base_url);
+    // SPA shell fallback: when the visible HTML body is nearly empty, extract JSON-LD metadata.
+    if body.split_whitespace().collect::<String>().len() < 160 {
+        if let Some(ld) = extract_json_ld_summary(html) {
+            if !body.trim().is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&ld);
+        }
+    }
     let mut out = String::new();
     if let Some(t) = title {
         let already_titled = body
@@ -425,13 +493,13 @@ fn render_html_region(html: &str, base_url: &str) -> String {
                     if let Some(pos) = skip_stack.iter().rposition(|t| t == &tag) {
                         skip_stack.truncate(pos);
                     }
-                } else if !self_closing && !is_void_tag(&tag) && is_skip_tag(&tag) {
+                } else if !self_closing && !is_void_tag(&tag) && (is_skip_tag(&tag) || skip_stack.last().is_some_and(|top| top == &tag)) {
                     skip_stack.push(tag);
                 }
                 continue;
             }
 
-            if !closing && is_skip_tag(&tag) && !self_closing {
+            if !closing && !self_closing && !is_void_tag(&tag) && (is_skip_tag(&tag) || is_skip_attrs(attrs)) {
                 skip_stack.push(tag);
                 continue;
             }
@@ -455,6 +523,29 @@ fn render_html_region(html: &str, base_url: &str) -> String {
                             ensure_blank_line(&mut out);
                         } else {
                             ensure_newline(&mut out);
+                        }
+                    }
+                }
+                "strong" | "b" if pre_depth == 0 && !inline_code => {
+                    push_text("**", &mut out, &link_href, &mut link_buf, &mut cell_buf);
+                }
+                "em" | "i" if pre_depth == 0 && !inline_code => {
+                    push_text("*", &mut out, &link_href, &mut link_buf, &mut cell_buf);
+                }
+                "del" | "s" if pre_depth == 0 && !inline_code => {
+                    push_text("~~", &mut out, &link_href, &mut link_buf, &mut cell_buf);
+                }
+                "img" if !closing && pre_depth == 0 => {
+                    if let Some(alt) = find_attr(attrs, "alt") {
+                        let clean = collapse_ws(&alt);
+                        if clean.len() >= 3 && clean.len() <= 140 {
+                            push_text(
+                                &format!("[image: {clean}]"),
+                                &mut out,
+                                &link_href,
+                                &mut link_buf,
+                                &mut cell_buf,
+                            );
                         }
                     }
                 }

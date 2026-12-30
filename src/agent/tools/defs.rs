@@ -367,13 +367,18 @@ pub(crate) fn web_fetch_tool_def() -> Value {
         ("type".into(), Value::str("function")),
         ("function".into(), Value::obj(vec![
             ("name".into(), Value::str("web_fetch")),
-            ("description".into(), Value::str("Fetch a web page, documentation URL, API JSON, or raw file over HTTP/HTTPS and return clean readable Markdown (stripping HTML scripts, styles, navs, and boilerplate). Prefer over curl/wget for reading docs, releases, issues, and specs. Pass optional query to extract only the most relevant sections of long pages; full extracted content is spilled to disk when truncated.")),
+            ("description".into(), Value::str("Fetch one or up to 4 web pages, documentation URLs, PDFs, API JSON, or raw files over HTTP/HTTPS and return clean readable Markdown (stripping HTML scripts, styles, navs, and boilerplate). Prefer over curl/wget for reading docs, releases, issues, papers, and specs. Pass optional query to extract only the most relevant sections of long pages; full extracted content is spilled to disk when truncated.")),
             ("parameters".into(), Value::obj(vec![
                 ("type".into(), Value::str("object")),
                 ("properties".into(), Value::obj(vec![
                     ("url".into(), Value::obj(vec![
                         ("type".into(), Value::str("string")),
                         ("description".into(), Value::str("HTTP or HTTPS URL to fetch.")),
+                    ])),
+                    ("urls".into(), Value::obj(vec![
+                        ("type".into(), Value::str("array")),
+                        ("items".into(), Value::obj(vec![("type".into(), Value::str("string"))])),
+                        ("description".into(), Value::str("Optional list of up to 4 URLs to fetch in parallel in one call.")),
                     ])),
                     ("query".into(), Value::obj(vec![
                         ("type".into(), Value::str("string")),
@@ -388,7 +393,7 @@ pub(crate) fn web_fetch_tool_def() -> Value {
                         ("description".into(), Value::str("If true, return the raw response text without HTML-to-Markdown conversion.")),
                     ])),
                 ])),
-                ("required".into(), Value::arr(vec![Value::str("url")])),
+                ("required".into(), Value::arr(vec![])),
             ])),
         ])),
     ])
@@ -399,7 +404,7 @@ pub(crate) fn web_search_tool_def() -> Value {
         ("type".into(), Value::str("function")),
         ("function".into(), Value::obj(vec![
             ("name".into(), Value::str("web_search")),
-            ("description".into(), Value::str("Search the web for documentation, libraries, issues, error messages, and technical references, returning concise titles, URLs, and snippets. Uses the configured search backend (SearXNG/Brave/Tavily/Exa) when available, or federates open public research APIs (GitHub, Stack Overflow, Hacker News, Wikipedia, crates.io) with zero setup. Follow up promising URLs with web_fetch.")),
+            ("description".into(), Value::str("Search the web for documentation, libraries, issues, error messages, news, and references using Folk's managed local SearXNG engine by default (or configured Brave/Tavily/Exa backend), returning ranked titles, URLs, and snippets. Follow up promising URLs with web_fetch.")),
             ("parameters".into(), Value::obj(vec![
                 ("type".into(), Value::str("object")),
                 ("properties".into(), Value::obj(vec![
@@ -415,17 +420,25 @@ pub(crate) fn web_search_tool_def() -> Value {
                         ("type".into(), Value::str("string")),
                         ("description".into(), Value::str("Optional domain filter (e.g. docs.rs or github.com).")),
                     ])),
-                    ("source".into(), Value::obj(vec![
+                    ("category".into(), Value::obj(vec![
                         ("type".into(), Value::str("string")),
                         ("enum".into(), Value::arr(vec![
-                            Value::str("auto"),
-                            Value::str("github"),
-                            Value::str("stackoverflow"),
-                            Value::str("wikipedia"),
-                            Value::str("hn"),
-                            Value::str("crates"),
+                            Value::str("general"),
+                            Value::str("it"),
+                            Value::str("science"),
+                            Value::str("news"),
+                            Value::str("files"),
                         ])),
-                        ("description".into(), Value::str("Optional source focus (default auto).")),
+                        ("description".into(), Value::str("Optional SearXNG category focus (default general).")),
+                    ])),
+                    ("time_range".into(), Value::obj(vec![
+                        ("type".into(), Value::str("string")),
+                        ("enum".into(), Value::arr(vec![
+                            Value::str("day"),
+                            Value::str("month"),
+                            Value::str("year"),
+                        ])),
+                        ("description".into(), Value::str("Optional SearXNG recency filter.")),
                     ])),
                 ])),
                 ("required".into(), Value::arr(vec![Value::str("query")])),

@@ -20,6 +20,11 @@ pub fn stream_idle_timeout() -> Duration {
         .unwrap_or(Duration::from_secs(DEFAULT_STREAM_IDLE_SECS))
 }
 
+enum RequestMode {
+    Standard,
+    LocalProxy { limit: usize },
+}
+
 pub struct Client {
     pub host: String,
     pub port: u16,
@@ -283,6 +288,22 @@ impl Client {
         )
     }
 
+    pub fn post_timeout_cancelable(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        self.request(
+            "POST",
+            path,
+            Some(body.to_json().into_bytes()),
+            Some(timeout),
+            cancel,
+        )
+    }
+
     pub fn post_cancelable(
         &self,
         path: &str,
@@ -456,6 +477,28 @@ impl Client {
         quick: Option<Duration>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.request_bounded(method, path, body, quick, cancel, RequestMode::Standard)
+    }
+
+    pub(crate) fn get_loopback(
+        &self,
+        path: &str,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        limit: usize,
+    ) -> Result<(u16, Vec<u8>), String> {
+        self.request_bounded("GET", path, None, Some(timeout), cancel, RequestMode::LocalProxy { limit })
+    }
+
+    fn request_bounded(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        quick: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+        mode: RequestMode,
+    ) -> Result<(u16, Vec<u8>), String> {
         if is_cancelled(cancel) {
             return Err(CANCELLED_ERR.to_string());
         }
@@ -475,6 +518,17 @@ impl Client {
             )
             .as_bytes(),
         );
+        let limit = match mode {
+            RequestMode::Standard => MAX_BODY_BYTES,
+            RequestMode::LocalProxy { limit } => {
+                let addr = stream.local_addr().map_err(|e| e.to_string())?.ip();
+                if !addr.is_loopback() {
+                    return Err("Local service resolved outside loopback".into());
+                }
+                write!(req, "X-Real-IP: {addr}\r\n").map_err(|e| e.to_string())?;
+                limit
+            }
+        };
         self.write_auth_header(&mut req);
         if let Some(b) = &body {
             req.extend_from_slice(b"Content-Type: application/json\r\n");
@@ -491,15 +545,15 @@ impl Client {
             stream
                 .set_read_timeout(Some(CANCEL_POLL_TIMEOUT))
                 .map_err(|e| e.to_string())?;
-            let deadline = Instant::now() + DEFAULT_READ_TIMEOUT;
-            read_to_end_cancelable(&mut stream, &mut raw, MAX_BODY_BYTES, Some(c), None, deadline, "read timed out")?;
+            let deadline = Instant::now() + quick.unwrap_or(DEFAULT_READ_TIMEOUT);
+            read_to_end_cancelable(&mut stream, &mut raw, limit, Some(c), None, deadline, "read timed out")?;
         } else {
             stream
-                .take((MAX_BODY_BYTES + 1) as u64)
+                .take((limit + 1) as u64)
                 .read_to_end(&mut raw)
                 .map_err(|e| e.to_string())?;
-            if raw.len() > MAX_BODY_BYTES {
-                return Err(format!("HTTP response exceeded {MAX_BODY_BYTES} byte limit"));
+            if raw.len() > limit {
+                return Err(format!("HTTP response exceeded {limit} byte limit"));
             }
         }
         parse_response(&raw)

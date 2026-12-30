@@ -22,7 +22,7 @@ Options:
   --context-window N Auto-detects from the server's /props or /v1/models when omitted
   --slots N          Concurrent server slots (auto-detects from Basalt/llama.cpp when omitted; env FOLK_SLOTS)
   --tool-timeout S   Default bash timeout in seconds (default 120)
-  --max-turns N      Agent loop limit (default 50)
+  --max-turns N      Main agent turn limit (default 100, subagents capped at 50)
   --temperature F    (default 0.2)
   --max-tokens N     (default 16384; env FOLK_MAX_TOKENS)
   --compact-threshold N  Compact above this estimated token count (auto)
@@ -46,6 +46,8 @@ Subcommands:
   folk snapshot list [--session DIR]
   folk snapshot restore <id> [--session DIR] [--workdir DIR]
   folk daemon start|status|stop
+  folk searxng install|start|stop|restart|status|remove [--url URL]
+  folk uninstall [--yes|-y] [--dry-run] [--keep-sessions]
   folk mcp
   folk acp
   folk web [--port 8080] [--workdir DIR]
@@ -289,6 +291,75 @@ fn daemon_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn searxng_cli(args: &[String]) -> Result<(), String> {
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+    let mut url = agent::normalized_searxng_url(&agent::env_var("SEARCH_URL").unwrap_or_default());
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" => {
+                i += 1;
+                url = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "--url needs a value".to_string())?;
+            }
+            "-h" | "--help" => {
+                println!("Usage: folk searxng <install|start|stop|restart|status|remove> [--url URL]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown searxng option: {other}")),
+        }
+        i += 1;
+    }
+    match sub {
+        "-h" | "--help" => {
+            println!("Usage: folk searxng <install|start|stop|restart|status|remove> [--url URL]");
+            Ok(())
+        }
+        "status" => {
+            let st = agent::searxng_status(&url);
+            println!("url:       {}", st.url);
+            println!("installed: {}", if st.installed { "yes" } else { "no" });
+            println!("running:   {}", if st.running { "yes" } else { "no" });
+            if let Some(pid) = st.managed_pid {
+                println!("pid:       {pid}");
+            }
+            println!("dir:       {}", agent::searxng_dir().display());
+            Ok(())
+        }
+        "install" => {
+            let msg = agent::install_searxng(None)?;
+            println!("{msg}");
+            Ok(())
+        }
+        "start" => {
+            let msg = agent::start_searxng(&url, true, None)?;
+            println!("{msg}");
+            Ok(())
+        }
+        "stop" => {
+            let msg = agent::stop_searxng()?;
+            println!("{msg}");
+            Ok(())
+        }
+        "restart" => {
+            let _ = agent::stop_searxng();
+            let msg = agent::start_searxng(&url, true, None)?;
+            println!("{msg}");
+            Ok(())
+        }
+        "remove" => {
+            let msg = agent::remove_searxng_data()?;
+            println!("{msg}");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown searxng subcommand: {other} (expected install|start|stop|restart|status|remove)"
+        )),
+    }
+}
+
 fn web_cli(args: &[String]) -> Result<(), String> {
     let mut port: u16 = 8080;
     let mut cfg = Config::from_env();
@@ -369,6 +440,12 @@ fn main() -> Result<(), String> {
     }
     if raw_args.first().map(|a| a == "daemon").unwrap_or(false) {
         return daemon_cli(&raw_args);
+    }
+    if raw_args.first().map(|a| a == "searxng").unwrap_or(false) {
+        return searxng_cli(&raw_args);
+    }
+    if raw_args.first().map(|a| a == "uninstall").unwrap_or(false) {
+        return folk::uninstall::run_uninstall_cli(&raw_args);
     }
     if raw_args.first().map(|a| a == "mcp").unwrap_or(false) {
         return folk::mcp::run();
