@@ -1,6 +1,8 @@
-use crate::agent::bash::{detect_destructive_bash, run_bash_streaming, DestructiveCommand};
+use crate::agent::bash::{
+    check_large_bash_read, detect_destructive_bash, run_bash_streaming, DestructiveCommand,
+};
 use crate::agent::edit::apply_edit_file_checked;
-use crate::agent::oracle::{run_oracle, OracleRequest};
+use crate::agent::oracle::{run_oracle, validate_workspace_files, OracleRequest};
 use crate::agent::plan::save_plan;
 use crate::agent::repomap::{
     build_repo_map, read_workspace_range_with_session, search_workspace_literal,
@@ -898,6 +900,8 @@ fn handle_ask_oracle(
             ),
             true,
         )
+    } else if let Err(e) = validate_workspace_files(&ctx.cfg.workdir, &files) {
+        (format!("error: oracle failed: {e}"), true)
     } else {
         let req = OracleRequest {
             kind: kind.clone(),
@@ -1329,6 +1333,24 @@ fn handle_bash(
             }
         }
     }
+    if let Some(redirect) =
+        check_large_bash_read(&command, &ctx.cfg.workdir, ctx.cfg.session_dir.as_deref())
+    {
+        (ctx.on_event)(&AgentEvent::ToolCall {
+            n: ctx.turn,
+            name: "bash".to_string(),
+            command,
+        });
+        (ctx.on_event)(&AgentEvent::ToolResult {
+            n: ctx.turn,
+            output: redirect.clone(),
+        });
+        *state.last_tool_msg_idx = Some(push_tool_msg(state.messages, id, redirect));
+        state
+            .recent_calls
+            .push(("bash".to_string(), norm_sig, true));
+        return;
+    }
     *state.did_bash = true;
     *state.bash_calls += 1;
     (ctx.on_event)(&AgentEvent::ToolCall {
@@ -1602,5 +1624,145 @@ mod edit_argument_tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn handle_bash_redirects_large_read_with_outline_and_oracle_blocks_secrets_before_confirm() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-dispatch-guards-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mut big = String::from("pub struct GuardDemo;\npub fn target_symbol() {}\n");
+        for i in 0..340 {
+            big.push_str(&format!("// padding line {i}\n"));
+        }
+        fs::write(dir.join("src/big.rs"), &big).unwrap();
+        fs::write(dir.join(".env"), "API_KEY=super-secret\n").unwrap();
+
+        let mut cfg = Config {
+            workdir: dir.clone(),
+            ..Config::default()
+        };
+        cfg.oracle.mode = "confirm".into();
+        let workdir_str = dir.to_string_lossy().to_string();
+        let on_event = |_: &crate::agent::AgentEvent| {};
+        let confirm_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirm_flag = confirm_called.clone();
+        let confirm_oracle: Option<
+            std::sync::Arc<dyn Fn(crate::agent::oracle::OracleRequest) -> bool + Send + Sync>,
+        > = Some(std::sync::Arc::new(move |_| {
+            confirm_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }));
+        let ctx = ToolDispatchCtx {
+            cfg: &cfg,
+            turn: 1,
+            window: 32_768,
+            server_slots: 1,
+            workdir_str: &workdir_str,
+            eligible_prune_end: 0,
+            cancel: &None,
+            confirm_oracle: &confirm_oracle,
+            confirm_bash: &None,
+            ask_user: &None,
+            on_event: &on_event,
+        };
+        let mut messages = Vec::new();
+        let mut recent_calls = Vec::new();
+        let mut last_tool_msg_idx = None;
+        let mut history_mutated = false;
+        let (mut oc, mut ec, mut ef, mut bc, mut bb, mut jr, mut si, mut so) =
+            (0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut db, mut ro, mut err) = (false, true, false);
+        let mut checkpoint_focus = None;
+        let mut state = ToolDispatchState {
+            messages: &mut messages,
+            recent_calls: &mut recent_calls,
+            last_tool_msg_idx: &mut last_tool_msg_idx,
+            history_mutated: &mut history_mutated,
+            oracle_calls: &mut oc,
+            edits_count: &mut ec,
+            edit_fails: &mut ef,
+            bash_calls: &mut bc,
+            bash_blocked: &mut bb,
+            json_repairs: &mut jr,
+            subagent_in: &mut si,
+            subagent_out: &mut so,
+            did_bash: &mut db,
+            turn_all_readonly: &mut ro,
+            turn_had_error: &mut err,
+            checkpoint_focus: &mut checkpoint_focus,
+        };
+
+        // 1. Large `cat` is redirected without spawning bash, preserving inline symbol outline.
+        let cat_call = Value::obj(vec![
+            ("id".into(), Value::str("b-cat")),
+            (
+                "function".into(),
+                Value::obj(vec![
+                    ("name".into(), Value::str("bash")),
+                    (
+                        "arguments".into(),
+                        Value::str(r#"{"command":"cat src/big.rs"}"#),
+                    ),
+                ]),
+            ),
+        ]);
+        dispatch_tool_call(&ctx, &mut state, 0, &cat_call);
+        assert_eq!(*state.bash_calls, 0, "guard should intercept before spawning bash");
+        assert!(!*state.did_bash);
+        assert!(*state.turn_all_readonly);
+        assert!(!*state.turn_had_error);
+        let cat_msg = state.messages[0].get_str("content").unwrap();
+        assert!(cat_msg.contains("Large file read redirected"), "{cat_msg}");
+        assert!(cat_msg.contains("342 lines"), "{cat_msg}");
+        assert!(cat_msg.contains("target_symbol"), "{cat_msg}");
+        assert!(cat_msg.contains("repo_map"), "{cat_msg}");
+        assert_eq!(state.recent_calls.last().unwrap().2, true);
+
+        // 2. Targeted `head -n 20` on the same large file executes normally.
+        let head_call = Value::obj(vec![
+            ("id".into(), Value::str("b-head")),
+            (
+                "function".into(),
+                Value::obj(vec![
+                    ("name".into(), Value::str("bash")),
+                    (
+                        "arguments".into(),
+                        Value::str(r#"{"command":"head -n 20 src/big.rs"}"#),
+                    ),
+                ]),
+            ),
+        ]);
+        dispatch_tool_call(&ctx, &mut state, 1, &head_call);
+        assert_eq!(*state.bash_calls, 1);
+        let head_msg = state.messages[1].get_str("content").unwrap();
+        assert!(head_msg.contains("pub struct GuardDemo;"), "{head_msg}");
+
+        // 3. `ask_oracle` rejects `.env` before even invoking confirmation callback.
+        let oracle_call = Value::obj(vec![
+            ("id".into(), Value::str("o-env")),
+            (
+                "function".into(),
+                Value::obj(vec![
+                    ("name".into(), Value::str("ask_oracle")),
+                    (
+                        "arguments".into(),
+                        Value::str(r#"{"kind":"debug","question":"check config","files":[".env"]}"#),
+                    ),
+                ]),
+            ),
+        ]);
+        dispatch_tool_call(&ctx, &mut state, 2, &oracle_call);
+        assert!(
+            !confirm_called.load(std::sync::atomic::Ordering::Relaxed),
+            "secret files must be rejected before asking user confirmation"
+        );
+        let oracle_msg = state.messages[2].get_str("content").unwrap();
+        assert!(oracle_msg.contains("oracle blocked sensitive file"), "{oracle_msg}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

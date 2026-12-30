@@ -8,6 +8,7 @@ pub use runner::{
     append_oracle_exchange, build_oracle_plan_question, parse_oracle_plan_steps, run_oracle,
     OracleConfig, OracleRequest,
 };
+pub(crate) use runner::validate_workspace_files;
 
 use std::io::Read;
 use std::sync::{mpsc, Arc, Mutex};

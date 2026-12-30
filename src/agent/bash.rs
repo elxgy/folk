@@ -555,6 +555,723 @@ pub fn detect_destructive_bash(cmd: &str, workdir: &Path) -> Option<String> {
     detect_destructive_bash_inner(cmd, workdir, 0)
 }
 
+/// Default line threshold above which un-piped whole-file `bash` reads are
+/// redirected to targeted `repo_map` reads with an inline symbol outline.
+pub const LARGE_BASH_READ_MIN_LINES: usize = 300;
+const LARGE_BASH_READ_SLICE_LIMIT: usize = 120;
+const LARGE_BASH_READ_BYTE_SLICE_LIMIT: usize = 12 * 1024;
+const MAX_GUARD_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BashReadSpan {
+    WholeFile,
+    FirstLines(usize),
+    LastLines(usize),
+    ExceptLastLines(usize),
+    FromLineToEnd(usize),
+    LineRange(usize, usize),
+    FirstBytes(usize),
+    LastBytes(usize),
+    FromByteToEnd(usize),
+}
+
+impl BashReadSpan {
+    fn would_exceed(
+        self,
+        file_lines: usize,
+        file_bytes: usize,
+        min_lines: usize,
+        slice_limit: usize,
+    ) -> bool {
+        if file_lines < min_lines {
+            return false;
+        }
+        match self {
+            Self::WholeFile => true,
+            Self::FirstLines(n) | Self::LastLines(n) => {
+                n > slice_limit && n.min(file_lines) > slice_limit
+            }
+            Self::ExceptLastLines(k) => file_lines.saturating_sub(k) > slice_limit,
+            Self::FromLineToEnd(start) => {
+                file_lines.saturating_sub(start.saturating_sub(1)) > slice_limit
+            }
+            Self::LineRange(start, end) => {
+                if end < start {
+                    return false;
+                }
+                let eff_end = end.min(file_lines);
+                eff_end >= start && (eff_end - start + 1) > slice_limit
+            }
+            Self::FirstBytes(n) | Self::LastBytes(n) => {
+                n > LARGE_BASH_READ_BYTE_SLICE_LIMIT && file_bytes > LARGE_BASH_READ_BYTE_SLICE_LIMIT
+            }
+            Self::FromByteToEnd(start) => {
+                file_bytes.saturating_sub(start.saturating_sub(1)) > LARGE_BASH_READ_BYTE_SLICE_LIMIT
+            }
+        }
+    }
+}
+
+struct BashReadIntent {
+    paths: Vec<String>,
+    span: BashReadSpan,
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = k.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Fail-open tokenizer for a single un-piped, un-redirected shell command.
+/// Returns `None` on any shell pipeline, redirection, chaining, subshell,
+/// variable expansion, glob, comment, multiline script, or unclosed quote.
+fn tokenize_simple_shell_command(cmd: &str) -> Option<Vec<String>> {
+    if cmd.trim().is_empty() || cmd.contains('\n') || cmd.contains('\r') {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(sc);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(dc) = chars.next() {
+                    match dc {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let next = chars.next()?;
+                            if matches!(next, '"' | '\\' | '$' | '`') {
+                                cur.push(next);
+                            } else {
+                                cur.push('\\');
+                                cur.push(next);
+                            }
+                        }
+                        '$' | '`' => return None,
+                        _ => cur.push(dc),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                in_token = true;
+                let next = chars.next()?;
+                cur.push(next);
+            }
+            '|' | '&' | ';' | '>' | '<' | '(' | ')' | '`' | '$' | '*' | '?' | '[' | ']' | '~'
+            | '#' => {
+                return None;
+            }
+            _ => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    let start = tokens
+        .iter()
+        .position(|t| !is_env_assignment(t))
+        .unwrap_or(tokens.len());
+    if start >= tokens.len() {
+        return None;
+    }
+    Some(tokens[start..].to_vec())
+}
+
+fn parse_byte_count_arg(raw: &str) -> Option<(Option<char>, usize)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = trimmed.strip_prefix('+') {
+        (Some('+'), r)
+    } else if let Some(r) = trimmed.strip_prefix('-') {
+        (Some('-'), r)
+    } else {
+        (None, trimmed)
+    };
+    let split = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if split == 0 {
+        return None;
+    }
+    let base: usize = rest[..split].parse().ok()?;
+    let mult: usize = match &rest[split..] {
+        "" => 1,
+        "b" => 512,
+        "kB" | "KB" => 1000,
+        "K" | "KiB" | "k" => 1024,
+        "MB" => 1_000_000,
+        "M" | "MiB" | "m" => 1024 * 1024,
+        "GB" => 1_000_000_000,
+        "G" | "GiB" | "g" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    Some((sign, base.saturating_mul(mult)))
+}
+
+fn parse_bat_line_range(spec: &str) -> Option<BashReadSpan> {
+    let (a, b) = spec.split_once(':')?;
+    let a = a.trim();
+    let b = b.trim();
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Some(BashReadSpan::WholeFile),
+        (true, false) => Some(BashReadSpan::FirstLines(b.parse().ok()?)),
+        (false, true) => Some(BashReadSpan::FromLineToEnd(a.parse().ok()?)),
+        (false, false) => {
+            let start: usize = a.parse().ok()?;
+            if let Some(delta) = b.strip_prefix('+') {
+                let d: usize = delta.parse().ok()?;
+                Some(BashReadSpan::LineRange(start, start.saturating_add(d)))
+            } else {
+                Some(BashReadSpan::LineRange(start, b.parse().ok()?))
+            }
+        }
+    }
+}
+
+fn parse_sed_print_span(expr: &str, quiet: bool) -> Option<BashReadSpan> {
+    let trimmed = expr.trim().trim_end_matches(';').trim();
+    if trimmed == "p" || (!quiet && trimmed.is_empty()) {
+        return Some(BashReadSpan::WholeFile);
+    }
+    if !quiet {
+        return None;
+    }
+    let body = trimmed.strip_suffix('p')?.trim();
+    if body.is_empty() {
+        return Some(BashReadSpan::WholeFile);
+    }
+    let (a_raw, b_raw) = body.split_once(',')?;
+    let start: usize = a_raw.trim().parse().ok()?;
+    if start == 0 {
+        return None;
+    }
+    let b_trim = b_raw.trim();
+    if b_trim == "$" {
+        Some(BashReadSpan::FromLineToEnd(start))
+    } else {
+        let end: usize = b_trim.parse().ok()?;
+        Some(BashReadSpan::LineRange(start, end))
+    }
+}
+
+fn parse_bash_read_intent(tokens: &[String]) -> Option<BashReadIntent> {
+    let head = tokens.first()?;
+    let head_base = Path::new(head)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(head.as_str());
+    let args = &tokens[1..];
+    if args.is_empty() {
+        return None;
+    }
+    match head_base {
+        "cat" | "less" | "more" => {
+            let mut paths = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_dd && tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && tok == "-" {
+                    return None;
+                }
+                if !after_dd && tok.starts_with('-') {
+                    if matches!(head_base, "less" | "more")
+                        && matches!(tok.as_str(), "-p" | "-P" | "-x" | "-j" | "-b" | "-h")
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                paths.push(tok.clone());
+                i += 1;
+            }
+            (!paths.is_empty()).then_some(BashReadIntent {
+                paths,
+                span: BashReadSpan::WholeFile,
+            })
+        }
+        "nl" => {
+            let mut paths = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_dd && tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && tok == "-" {
+                    return None;
+                }
+                if !after_dd && tok.starts_with('-') {
+                    if matches!(
+                        tok.as_str(),
+                        "-b" | "-d"
+                            | "-f"
+                            | "-h"
+                            | "-i"
+                            | "-l"
+                            | "-n"
+                            | "-s"
+                            | "-v"
+                            | "-w"
+                            | "--body-numbering"
+                            | "--section-delimiter"
+                            | "--footer-numbering"
+                            | "--header-numbering"
+                            | "--line-increment"
+                            | "--join-blank-lines"
+                            | "--number-format"
+                            | "--number-separator"
+                            | "--starting-line-number"
+                            | "--number-width"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                paths.push(tok.clone());
+                i += 1;
+            }
+            (!paths.is_empty()).then_some(BashReadIntent {
+                paths,
+                span: BashReadSpan::WholeFile,
+            })
+        }
+        "bat" | "batcat" => {
+            let mut paths = Vec::new();
+            let mut after_dd = false;
+            let mut range_count = 0usize;
+            let mut span = BashReadSpan::WholeFile;
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_dd && tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && tok == "-" {
+                    return None;
+                }
+                if !after_dd && tok.starts_with('-') {
+                    if tok == "-r" || tok == "--line-range" {
+                        let spec = args.get(i + 1)?;
+                        range_count += 1;
+                        if range_count > 1 {
+                            return None;
+                        }
+                        span = parse_bat_line_range(spec)?;
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(spec) = tok
+                        .strip_prefix("--line-range=")
+                        .or_else(|| tok.strip_prefix("-r"))
+                    {
+                        if !spec.is_empty() {
+                            range_count += 1;
+                            if range_count > 1 {
+                                return None;
+                            }
+                            span = parse_bat_line_range(spec)?;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if matches!(
+                        tok.as_str(),
+                        "-l" | "--language"
+                            | "--theme"
+                            | "--style"
+                            | "--color"
+                            | "--paging"
+                            | "--pager"
+                            | "--tabs"
+                            | "--wrap"
+                            | "-H"
+                            | "--highlight-line"
+                            | "--map-syntax"
+                            | "--file-name"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                paths.push(tok.clone());
+                i += 1;
+            }
+            (!paths.is_empty()).then_some(BashReadIntent { paths, span })
+        }
+        "head" | "tail" => {
+            let is_head = head_base == "head";
+            let mut paths = Vec::new();
+            let mut span: Option<BashReadSpan> = None;
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_dd && tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && tok == "-" {
+                    return None;
+                }
+                if !after_dd && tok.starts_with('-') {
+                    if !is_head
+                        && (tok == "-f"
+                            || tok == "-F"
+                            || tok == "--follow"
+                            || tok.starts_with("--follow="))
+                    {
+                        return None;
+                    }
+                    let (is_bytes, val_opt) = if tok == "-n" || tok == "--lines" {
+                        let v = args.get(i + 1)?.as_str();
+                        i += 2;
+                        (false, Some(v))
+                    } else if let Some(v) = tok.strip_prefix("--lines=") {
+                        i += 1;
+                        (false, Some(v))
+                    } else if let Some(v) = tok.strip_prefix("-n") {
+                        i += 1;
+                        (false, Some(v))
+                    } else if tok == "-c" || tok == "--bytes" {
+                        let v = args.get(i + 1)?.as_str();
+                        i += 2;
+                        (true, Some(v))
+                    } else if let Some(v) = tok.strip_prefix("--bytes=") {
+                        i += 1;
+                        (true, Some(v))
+                    } else if let Some(v) = tok.strip_prefix("-c") {
+                        i += 1;
+                        (true, Some(v))
+                    } else if tok.len() > 1 && tok[1..].chars().all(|c| c.is_ascii_digit()) {
+                        i += 1;
+                        (false, Some(&tok[1..]))
+                    } else if matches!(
+                        tok.as_str(),
+                        "-q" | "-v"
+                            | "-z"
+                            | "--quiet"
+                            | "--silent"
+                            | "--verbose"
+                            | "--zero-terminated"
+                    ) {
+                        i += 1;
+                        continue;
+                    } else {
+                        return None;
+                    };
+                    if let Some(val) = val_opt {
+                        let (sign, n) = parse_byte_count_arg(val)?;
+                        span = Some(match (is_head, is_bytes, sign) {
+                            (true, false, Some('-')) => BashReadSpan::ExceptLastLines(n),
+                            (true, false, _) => BashReadSpan::FirstLines(n),
+                            (false, false, Some('+')) => BashReadSpan::FromLineToEnd(n),
+                            (false, false, _) => BashReadSpan::LastLines(n),
+                            (true, true, Some('-')) => return None,
+                            (true, true, _) => BashReadSpan::FirstBytes(n),
+                            (false, true, Some('+')) => BashReadSpan::FromByteToEnd(n),
+                            (false, true, _) => BashReadSpan::LastBytes(n),
+                        });
+                    }
+                    continue;
+                }
+                paths.push(tok.clone());
+                i += 1;
+            }
+            // Bare `head file` / `tail file` defaults to 10 lines — never block.
+            let span = span?;
+            (!paths.is_empty()).then_some(BashReadIntent { paths, span })
+        }
+        "sed" => {
+            let mut quiet = false;
+            let mut exprs: Vec<String> = Vec::new();
+            let mut paths: Vec<String> = Vec::new();
+            let mut after_dd = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_dd && tok == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && tok == "-" {
+                    return None;
+                }
+                if !after_dd && tok.starts_with('-') {
+                    if tok == "-i"
+                        || tok == "--in-place"
+                        || tok.starts_with("--in-place=")
+                        || tok == "-f"
+                        || tok == "--file"
+                        || tok.starts_with("--file=")
+                    {
+                        return None;
+                    }
+                    if tok == "-n" || tok == "--quiet" || tok == "--silent" {
+                        quiet = true;
+                        i += 1;
+                        continue;
+                    }
+                    if tok == "-e" || tok == "--expression" {
+                        exprs.push(args.get(i + 1)?.clone());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(e) = tok.strip_prefix("--expression=") {
+                        exprs.push(e.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if !tok.starts_with("--") {
+                        // Combined short flags like `-ne` or `-nr` (reject `-i` / `-f`).
+                        let flags = &tok[1..];
+                        if flags.contains('i') || flags.contains('f') {
+                            return None;
+                        }
+                        if flags.contains('n') {
+                            quiet = true;
+                        }
+                        if let Some(pos) = flags.find('e') {
+                            let rest = &flags[pos + 1..];
+                            if rest.is_empty() {
+                                exprs.push(args.get(i + 1)?.clone());
+                                i += 2;
+                            } else {
+                                exprs.push(rest.to_string());
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if exprs.is_empty() {
+                    exprs.push(tok.clone());
+                } else {
+                    paths.push(tok.clone());
+                }
+                i += 1;
+            }
+            if exprs.len() != 1 || paths.is_empty() {
+                return None;
+            }
+            let span = parse_sed_print_span(&exprs[0], quiet)?;
+            Some(BashReadIntent { paths, span })
+        }
+        _ => None,
+    }
+}
+
+fn count_file_lines_bounded(path: &Path) -> Option<(usize, usize, bool)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let mut lines = 0usize;
+    let mut scanned = 0usize;
+    let mut last_byte = b'\n';
+    let mut capped = false;
+    loop {
+        let remaining = MAX_GUARD_SCAN_BYTES.saturating_sub(scanned);
+        if remaining == 0 {
+            capped = file_len > MAX_GUARD_SCAN_BYTES;
+            break;
+        }
+        let want = buf.len().min(remaining);
+        let n = file.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                lines += 1;
+            }
+        }
+        last_byte = buf[n - 1];
+        scanned += n;
+    }
+    if scanned > 0 && last_byte != b'\n' && !capped {
+        lines += 1;
+    }
+    Some((lines, file_len, capped))
+}
+
+fn resolve_guard_target(
+    raw: &str,
+    workdir: &Path,
+    session_dir: Option<&Path>,
+) -> Option<(PathBuf, String, bool)> {
+    let candidate = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        workdir.join(raw)
+    };
+    let meta = fs::metadata(&candidate).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(&candidate).ok()?;
+    if let Some(sd) = session_dir {
+        if let Ok(canon_out) = fs::canonicalize(sd.join("outputs")) {
+            if let Ok(rel) = canon.strip_prefix(&canon_out) {
+                let display = format!("outputs/{}", rel.display());
+                return Some((canon, display, false));
+            }
+        }
+    }
+    if let Ok(canon_wd) = fs::canonicalize(workdir) {
+        if let Ok(rel) = canon.strip_prefix(&canon_wd) {
+            let display = rel.display().to_string();
+            return Some((canon, display, true));
+        }
+    }
+    None
+}
+
+pub(crate) fn check_large_bash_read_with_threshold(
+    cmd: &str,
+    workdir: &Path,
+    session_dir: Option<&Path>,
+    min_lines: usize,
+) -> Option<String> {
+    if min_lines == 0 {
+        return None;
+    }
+    let slice_limit = min_lines.min(LARGE_BASH_READ_SLICE_LIMIT);
+    let tokens = tokenize_simple_shell_command(cmd)?;
+    let intent = parse_bash_read_intent(&tokens)?;
+    for raw in &intent.paths {
+        let Some((canon, display_path, in_workdir)) =
+            resolve_guard_target(raw, workdir, session_dir)
+        else {
+            continue;
+        };
+        let Some((lines, file_bytes, capped)) = count_file_lines_bounded(&canon) else {
+            continue;
+        };
+        if !intent
+            .span
+            .would_exceed(lines, file_bytes, min_lines, slice_limit)
+        {
+            continue;
+        }
+        let size_note = if capped {
+            format!(
+                "{lines}+ lines (>{} MiB)",
+                MAX_GUARD_SCAN_BYTES / (1024 * 1024)
+            )
+        } else {
+            format!("{lines} lines")
+        };
+        let path_json = crate::json::Value::str(&display_path).to_json();
+        let mut msg = format!(
+            "Large file read redirected: `{display_path}` has {size_note} (guard threshold: {min_lines} lines).\n\
+             Avoid dumping whole large files via bash. Use targeted reads instead:\n\
+             - `repo_map` with {{\"mode\": \"read\", \"path\": {path_json}, \"start_line\": 1, \"max_lines\": 120}}"
+        );
+        if in_workdir {
+            msg.push_str(&format!(
+                "\n- `repo_map` with {{\"mode\": \"search\", \"path\": {path_json}, \"query\": \"<symbol>\"}}"
+            ));
+            let outline = crate::agent::repomap::build_repo_map(workdir, Some(&display_path), None, 1);
+            let trimmed = outline.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("error:")
+                && !trimmed.starts_with("No matching ")
+            {
+                msg.push_str("\n\nFile outline:\n");
+                msg.push_str(trimmed);
+            }
+        } else {
+            msg.push_str(&format!(
+                "\n- Or filter specific matches with `rg -n \"<pattern>\" {raw}`"
+            ));
+        }
+        return Some(msg);
+    }
+    None
+}
+
+/// Fail-open guard that intercepts un-piped whole-file `bash` reads above
+/// `FOLK_BASH_READ_MAX_LINES` (default 300; set to 0 to disable) and redirects
+/// them to `repo_map` with an inline symbol outline.
+pub fn check_large_bash_read(
+    cmd: &str,
+    workdir: &Path,
+    session_dir: Option<&Path>,
+) -> Option<String> {
+    let min_lines = std::env::var("FOLK_BASH_READ_MAX_LINES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(LARGE_BASH_READ_MIN_LINES);
+    check_large_bash_read_with_threshold(cmd, workdir, session_dir, min_lines)
+}
+
 fn detect_destructive_bash_inner(cmd: &str, workdir: &Path, depth: u8) -> Option<String> {
     if depth < 3 {
         for sub in extract_embedded_subshells(cmd) {
@@ -1268,5 +1985,118 @@ mod tests {
         );
         assert!(!is_err, "got: {out}");
         assert!(out.contains("NONLOGIN"), "expected non-login bash -c, got: {out}");
+    }
+
+    #[test]
+    fn large_bash_read_guard_redirects_oversized_reads_and_fails_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-read-guard-{}-{}",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let session_dir = std::env::temp_dir().join(format!(
+            "folk-read-guard-session-{}-{}",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "folk-read-guard-outside-{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&session_dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(session_dir.join("outputs")).unwrap();
+
+        let mut big_rs = String::from("pub struct Router {}\npub fn dispatch_request() {}\n");
+        for i in 0..350 {
+            big_rs.push_str(&format!("// body line {i}\n"));
+        }
+        fs::write(dir.join("src/big.rs"), &big_rs).unwrap();
+        fs::write(dir.join("src/quoted file.rs"), &big_rs).unwrap();
+        fs::write(dir.join("src/small.rs"), "pub fn tiny() {}\n".repeat(40)).unwrap();
+        let spill_log = session_dir.join("outputs/t001_c01.txt");
+        fs::write(&spill_log, "log line\n".repeat(400)).unwrap();
+        fs::write(&outside, "external line\n".repeat(400)).unwrap();
+
+        // Oversized un-piped reads must redirect with line count and inline outline.
+        for cmd in [
+            "cat src/big.rs",
+            "cat -n src/big.rs",
+            "nl -ba src/big.rs",
+            "less src/big.rs",
+            "more src/big.rs",
+            "bat --style=plain src/big.rs",
+            "bat -r 1:300 src/big.rs",
+            "head -n 250 src/big.rs",
+            "head -250 src/big.rs",
+            "tail -n 200 src/big.rs",
+            "tail -n +1 src/big.rs",
+            "sed -n '1,300p' src/big.rs",
+            "sed -n '1,$p' src/big.rs",
+            "sed -ne '1,200p' src/big.rs",
+            "LC_ALL=C cat \"src/quoted file.rs\"",
+        ] {
+            let msg = check_large_bash_read_with_threshold(cmd, &dir, Some(&session_dir), 300)
+                .unwrap_or_else(|| panic!("expected guard to intercept `{cmd}`"));
+            assert!(msg.contains("Large file read redirected"), "`{cmd}` -> {msg}");
+            assert!(msg.contains("352 lines"), "`{cmd}` -> {msg}");
+            assert!(msg.contains("dispatch_request"), "missing inline outline for `{cmd}` -> {msg}");
+            assert!(msg.contains("\"mode\": \"read\""), "`{cmd}` -> {msg}");
+            assert!(msg.contains("\"mode\": \"search\""), "`{cmd}` -> {msg}");
+        }
+
+        // Oversized session spill output redirects to `outputs/...` without workspace `search`.
+        let spill_cmd = format!("cat {}", spill_log.display());
+        let spill_msg =
+            check_large_bash_read_with_threshold(&spill_cmd, &dir, Some(&session_dir), 300)
+                .expect("expected guard to intercept oversized session spill");
+        assert!(spill_msg.contains("outputs/t001_c01.txt"), "{spill_msg}");
+        assert!(spill_msg.contains("400 lines"), "{spill_msg}");
+        assert!(!spill_msg.contains("\"mode\": \"search\""), "{spill_msg}");
+        assert!(spill_msg.contains("rg -n"), "{spill_msg}");
+
+        // Small files, targeted slices, pipelines, redirections, edits, globs, and
+        // external paths outside workdir/session outputs must fail open (`None`).
+        for allowed in [
+            "cat src/small.rs",
+            "head src/big.rs",
+            "tail src/big.rs",
+            "head -n 80 src/big.rs",
+            "tail -n 60 src/big.rs",
+            "tail -n +300 src/big.rs",
+            "tail -f src/big.rs",
+            "sed -n '10,90p' src/big.rs",
+            "sed -n '/dispatch_request/p' src/big.rs",
+            "sed -i 's/foo/bar/g' src/big.rs",
+            "bat -r 1:80 src/big.rs",
+            "cat src/big.rs | rg dispatch_request",
+            "cat src/big.rs > copy.rs",
+            "cat src/big.rs && echo done",
+            "cat src/*.rs",
+            "cat src/does-not-exist.rs",
+            "cat \"unclosed",
+            "cat -",
+            &format!("cat {}", outside.display()),
+        ] {
+            assert!(
+                check_large_bash_read_with_threshold(allowed, &dir, Some(&session_dir), 300)
+                    .is_none(),
+                "expected guard to allow `{allowed}`"
+            );
+        }
+
+        // Threshold 0 disables the guard cleanly.
+        assert!(check_large_bash_read_with_threshold(
+            "cat src/big.rs",
+            &dir,
+            Some(&session_dir),
+            0
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&session_dir);
+        let _ = fs::remove_file(&outside);
     }
 }

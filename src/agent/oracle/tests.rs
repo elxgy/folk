@@ -3,7 +3,8 @@ use super::catalog::{
     parse_opencode_models_output, parse_opencode_providers, parse_opencode_version,
 };
 use super::runner::{
-    build_opencode_config_content, parse_opencode_output, validate_workspace_files,
+    build_opencode_config_content, parse_opencode_output, redact_sensitive_git_diff,
+    validate_workspace_files,
 };
 use super::*;
 use crate::agent::Config;
@@ -336,5 +337,113 @@ fn oracle_plan_builder_and_step_parser_extract_clean_steps() {
     assert_eq!(
         parse_oracle_plan_steps(fallback),
         vec!["First check foo.rs", "Run tests"]
+    );
+}
+
+#[test]
+fn validate_workspace_files_blocks_secrets_and_symlinks_but_allows_code_and_templates() {
+    let dir = std::env::temp_dir().join(format!(
+        "folk-oracle-secrets-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("certs")).unwrap();
+    fs::create_dir_all(dir.join("src/auth")).unwrap();
+    fs::create_dir_all(dir.join(".ssh")).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+
+    // Sensitive files that MUST be blocked.
+    let blocked_files = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.example.local",
+        "config/prod.env",
+        ".envrc",
+        "certs/server.pem",
+        "certs/tls.key",
+        "certs/keystore.p12",
+        "certs/id_ed25519",
+        ".ssh/config",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        "config/gcp-credentials.json",
+        "config/my-service-account.json",
+        "config/client_secret_web.json",
+        "config/prod.secrets.yaml",
+        "terraform.tfvars",
+        "terraform.tfstate",
+    ];
+    for rel in blocked_files {
+        fs::write(dir.join(rel), "TOP_SECRET=123\n").unwrap();
+        let err = validate_workspace_files(&dir, &[rel.to_string()])
+            .expect_err(&format!("expected '{rel}' to be blocked"));
+        assert!(
+            err.contains("oracle blocked sensitive file"),
+            "unexpected error for {rel}: {err}"
+        );
+    }
+
+    // Symlink pointing to a secret file MUST be blocked via canonical path.
+    std::os::unix::fs::symlink(dir.join(".env"), dir.join("readme.txt")).unwrap();
+    let sym_err = validate_workspace_files(&dir, &["readme.txt".to_string()]).unwrap_err();
+    assert!(sym_err.contains("oracle blocked sensitive file"), "{sym_err}");
+
+    // Safe templates, public keys, and source code MUST be allowed.
+    let allowed_files = [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        "config/secrets.example.yaml",
+        "config/credentials.sample.json",
+        "certs/id_ed25519.pub",
+        "src/auth/credentials.rs",
+        "src/auth/secrets.rs",
+        "src/auth/id_rsa_test.rs",
+        "Cargo.toml",
+    ];
+    for rel in allowed_files {
+        fs::write(dir.join(rel), "// safe sample\n").unwrap();
+        validate_workspace_files(&dir, &[rel.to_string()])
+            .expect(&format!("expected '{rel}' to be allowed"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redact_sensitive_git_diff_omits_secret_hunks_and_keeps_source_hunks() {
+    let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-old
++new
+diff --git a/.env b/.env
+new file mode 100644
+--- /dev/null
++++ b/.env
+@@ -0,0 +1 @@
++OPENAI_API_KEY=sk-secret-value
+diff --git a/certs/server.pem b/certs/server.pem
+new file mode 100644
+Binary files /dev/null and b/certs/server.pem differ
+diff --git a/.env.example b/.env.example
+--- a/.env.example
++++ b/.env.example
+@@ -1 +1 @@
++OPENAI_API_KEY=your-key-here
+";
+    let redacted = redact_sensitive_git_diff(diff);
+    assert!(redacted.contains("+new"), "{redacted}");
+    assert!(redacted.contains("OPENAI_API_KEY=your-key-here"), "{redacted}");
+    assert!(!redacted.contains("sk-secret-value"), "{redacted}");
+    assert!(redacted.contains("[omitted sensitive file from Oracle diff: .env"), "{redacted}");
+    assert!(
+        redacted.contains("[omitted sensitive file from Oracle diff: certs/server.pem"),
+        "{redacted}"
     );
 }

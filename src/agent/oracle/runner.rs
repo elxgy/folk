@@ -105,7 +105,308 @@ pub struct OracleRequest {
     pub model_label: String,
 }
 
-pub(super) fn validate_workspace_files(
+const SENSITIVE_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube"];
+
+const SENSITIVE_KEY_EXTS: &[&str] = &[
+    "pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "gpg",
+];
+
+const SENSITIVE_EXACT_NAMES: &[&str] = &[
+    ".envrc",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".my.cnf",
+    ".htpasswd",
+    "htpasswd",
+    ".git-credentials",
+    ".dockercfg",
+    "kubeconfig",
+    ".kubeconfig",
+    "auth.json",
+    "credentials",
+    "credentials.json",
+    "credentials.yaml",
+    "credentials.yml",
+    "credentials.toml",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.toml",
+    "master.key",
+    "vault.json",
+    "vault.yaml",
+    "vault.yml",
+    ".vault-token",
+    "terraform.tfvars",
+    "terraform.tfvars.json",
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
+    ".terraformrc",
+    "token.json",
+    "tokens.json",
+    "service-account.json",
+    "service_account.json",
+    "client_secret.json",
+];
+
+const SENSITIVE_SSH_KEYS: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss"];
+
+const TEMPLATE_SUFFIXES: &[&str] = &[
+    ".example",
+    ".sample",
+    ".template",
+    ".dist",
+    ".defaults",
+    ".schema",
+];
+
+fn is_template_filename(lower: &str) -> bool {
+    if TEMPLATE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(lower);
+    [
+        ".example",
+        "-example",
+        "_example",
+        ".sample",
+        "-sample",
+        "_sample",
+        ".template",
+        "-template",
+        "_template",
+    ]
+    .iter()
+    .any(|s| stem.ends_with(s))
+}
+
+fn sensitive_filename_reason(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+
+    // 1. Private key / keystore extensions (allow explicit template suffixes like `.pem.example`).
+    if !TEMPLATE_SUFFIXES.iter().any(|s| lower.ends_with(s)) && SENSITIVE_KEY_EXTS.contains(&ext) {
+        return Some("private key or keystore");
+    }
+
+    // 2. SSH private keys (exclude `.pub` public keys and source files).
+    if SENSITIVE_SSH_KEYS.iter().any(|k| {
+        lower == *k
+            || (lower.starts_with(k)
+                && lower
+                    .as_bytes()
+                    .get(k.len())
+                    .is_some_and(|b| matches!(b, b'.' | b'-' | b'_'))
+                && matches!(
+                    ext,
+                    "" | "pem" | "key" | "ppk" | "priv" | "private" | "bak" | "old" | "txt"
+                ))
+    }) {
+        return Some("SSH private key");
+    }
+
+    // 3. `.env` / `.env.*` / `*.env` (allow explicit template suffixes like `.env.example`,
+    //    but never `.env.example.local`).
+    if (lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env"))
+        && !TEMPLATE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+    {
+        return Some("environment secrets file");
+    }
+
+    // 4. Exact credential / secret config filenames and Terraform state/vars.
+    if SENSITIVE_EXACT_NAMES.contains(&lower.as_str()) {
+        return Some("credential or secret config file");
+    }
+    if (lower.ends_with(".tfvars")
+        || lower.ends_with(".tfvars.json")
+        || lower.ends_with(".tfstate")
+        || lower.ends_with(".tfstate.backup"))
+        && !is_template_filename(&lower)
+    {
+        return Some("Terraform state or variables file");
+    }
+
+    // 5. Credential / secret patterns restricted to data/config files (never source code/docs).
+    if !is_template_filename(&lower) {
+        let is_data_or_config = matches!(
+            ext,
+            "" | "json"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "properties"
+                | "secret"
+                | "txt"
+                | "xml"
+        );
+        if is_data_or_config {
+            let stem = lower
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(lower.as_str());
+            if lower.contains("credential")
+                || lower.contains("service-account")
+                || lower.contains("service_account")
+                || lower.contains("client_secret")
+                || lower.contains("client-secret")
+                || lower.contains("private_key")
+                || lower.contains("private-key")
+                || stem == "secret"
+                || stem == "secrets"
+                || stem.starts_with("secret.")
+                || stem.starts_with("secrets.")
+                || stem.starts_with("secret-")
+                || stem.starts_with("secret_")
+                || stem.starts_with("secrets-")
+                || stem.starts_with("secrets_")
+                || stem.ends_with(".secret")
+                || stem.ends_with(".secrets")
+                || stem.ends_with("-secret")
+                || stem.ends_with("_secret")
+                || stem.ends_with("-secrets")
+                || stem.ends_with("_secrets")
+            {
+                return Some("credential or secret data file");
+            }
+        }
+    }
+    None
+}
+
+fn sensitive_subpath_reason(subpath: &Path) -> Option<&'static str> {
+    for comp in subpath.components() {
+        if let std::path::Component::Normal(os) = comp {
+            if let Some(s) = os.to_str() {
+                let lower = s.to_ascii_lowercase();
+                if SENSITIVE_DIRS.contains(&lower.as_str()) {
+                    return Some("sensitive credential directory");
+                }
+            }
+        }
+    }
+    subpath
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(sensitive_filename_reason)
+}
+
+fn sensitive_secret_reason(
+    rel: &Path,
+    workdir_root: &Path,
+    canon: &Path,
+) -> Option<&'static str> {
+    if let Some(reason) = sensitive_subpath_reason(rel) {
+        return Some(reason);
+    }
+    if let Ok(canon_rel) = canon.strip_prefix(workdir_root) {
+        if let Some(reason) = sensitive_subpath_reason(canon_rel) {
+            return Some(reason);
+        }
+    } else if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+        if let Some(reason) = sensitive_filename_reason(name) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+pub(crate) fn redact_sensitive_git_diff(diff: &str) -> String {
+    let mut out = String::with_capacity(diff.len());
+    let mut section_start: Option<usize> = None;
+    let mut offset = 0usize;
+    let flush_section = |section: &str, dst: &mut String| {
+        let mut lines = section.lines();
+        let header = lines.next().unwrap_or("");
+        let mut hit: Option<(String, &'static str)> = None;
+        for line in lines.take(8) {
+            let candidate = if let Some(raw) = line
+                .strip_prefix("--- ")
+                .or_else(|| line.strip_prefix("+++ "))
+            {
+                let trimmed = raw.trim().trim_matches('"');
+                if trimmed == "/dev/null" {
+                    None
+                } else {
+                    Some(
+                        trimmed
+                            .strip_prefix("a/")
+                            .or_else(|| trimmed.strip_prefix("b/"))
+                            .unwrap_or(trimmed),
+                    )
+                }
+            } else if let Some(raw) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("rename to "))
+            {
+                Some(raw.trim().trim_matches('"'))
+            } else {
+                None
+            };
+            if let Some(rel) = candidate {
+                if let Some(reason) = sensitive_subpath_reason(Path::new(rel)) {
+                    hit = Some((rel.to_string(), reason));
+                    break;
+                }
+            }
+        }
+        if hit.is_none() {
+            if let Some(rest) = header.strip_prefix("diff --git ") {
+                if let Some((a_part, b_part)) = rest.split_once(" b/") {
+                    let a_rel = a_part
+                        .trim()
+                        .trim_matches('"')
+                        .strip_prefix("a/")
+                        .unwrap_or(a_part.trim().trim_matches('"'));
+                    let b_rel = b_part.trim().trim_matches('"');
+                    for rel in [a_rel, b_rel] {
+                        if let Some(reason) = sensitive_subpath_reason(Path::new(rel)) {
+                            hit = Some((rel.to_string(), reason));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((rel, reason)) = hit {
+            dst.push_str(header);
+            dst.push('\n');
+            dst.push_str(&format!(
+                "[omitted sensitive file from Oracle diff: {rel} ({reason})]\n"
+            ));
+        } else {
+            dst.push_str(section);
+        }
+    };
+
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            if let Some(start) = section_start {
+                flush_section(&diff[start..offset], &mut out);
+            } else if offset > 0 {
+                out.push_str(&diff[..offset]);
+            }
+            section_start = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(start) = section_start {
+        flush_section(&diff[start..], &mut out);
+    } else {
+        out.push_str(diff);
+    }
+    out
+}
+
+pub(crate) fn validate_workspace_files(
     workdir: &Path,
     files: &[String],
 ) -> Result<Vec<(String, PathBuf)>, String> {
@@ -129,6 +430,11 @@ pub(super) fn validate_workspace_files(
         if !canon.is_file() {
             return Err(format!("oracle file is not a regular file: {rel}"));
         }
+        if let Some(reason) = sensitive_secret_reason(candidate, &root, &canon) {
+            return Err(format!(
+                "oracle blocked sensitive file '{rel}' ({reason}); never attach secrets or credentials—describe non-secret structure in your question instead"
+            ));
+        }
         out.push((rel.to_string(), canon));
     }
     Ok(out)
@@ -149,7 +455,7 @@ fn read_git_diff_bounded(workdir: &Path) -> Result<Option<String>, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let text = redact_sensitive_git_diff(&String::from_utf8_lossy(&out.stdout));
     if text.trim().is_empty() {
         Ok(None)
     } else {
