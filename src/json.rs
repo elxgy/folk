@@ -266,28 +266,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {
-                    // Rewind one byte and decode the UTF-8 sequence properly.
-                    self.pos -= 1;
-                    match std::str::from_utf8(&self.bytes[self.pos..]) {
-                        Ok(rest) => {
-                            let ch = rest.chars().next().unwrap_or('\u{FFFD}');
-                            out.push(ch);
-                            self.pos += ch.len_utf8();
-                        }
-                        Err(e) => {
-                            let valid = e.valid_up_to();
-                            if valid > 0 {
-                                let rest = std::str::from_utf8(&self.bytes[self.pos..self.pos + valid]).unwrap();
-                                let ch = rest.chars().next().unwrap();
-                                out.push(ch);
-                                self.pos += ch.len_utf8();
-                            } else {
-                                out.push('\u{FFFD}');
-                                let skip = e.error_len().unwrap_or(1).max(1);
-                                self.pos = (self.pos + skip).min(self.bytes.len());
-                            }
-                        }
+                    let start = self.pos - 1;
+                    while !matches!(self.peek(), None | Some(b'"' | b'\\')) {
+                        self.pos += 1;
                     }
+                    out.push_str(&String::from_utf8_lossy(&self.bytes[start..self.pos]));
                 }
             }
         }
@@ -460,6 +443,14 @@ mod tests {
             Value::Num(1000.0),
             Value::Num(-0.025),
         ]));
+    }
+
+    #[test]
+    fn long_prompt_runs_preserve_escape_boundaries() {
+        let text = format!("{}\n\\\"{}\t{}", "a".repeat(262_144), "á中🦀".repeat(4096), "tail");
+        let json = Value::str(&text).to_json();
+        assert_eq!(parse(&json).unwrap().as_str(), Some(text.as_str()));
+        assert!(parse(&json[..json.len() - 1]).is_err());
     }
 
     #[test]

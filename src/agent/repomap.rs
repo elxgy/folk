@@ -144,24 +144,65 @@ fn resolve_read_path(
         return Err("error: path must not contain '..'".into());
     }
     // Allow reading saved/pruned session outputs under `<session_dir>/outputs/`.
+    let mut expired_output_label: Option<String> = None;
     if let Some(sd) = session_dir {
         let outputs_dir = sd.join("outputs");
-        if let Ok(canon_out) = fs::canonicalize(&outputs_dir) {
-            let candidate = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else if let Some(rest) = trimmed.strip_prefix("outputs/") {
-                canon_out.join(rest)
-            } else {
-                PathBuf::new()
-            };
-            if !candidate.as_os_str().is_empty() {
+        let canon_out = fs::canonicalize(&outputs_dir).ok();
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if let Some(rest) = trimmed.strip_prefix("outputs/") {
+            canon_out.as_deref().unwrap_or(&outputs_dir).join(rest)
+        } else {
+            PathBuf::new()
+        };
+        if !candidate.as_os_str().is_empty() {
+            if let Some(ref canon_out) = canon_out {
                 if let Ok(resolved) = fs::canonicalize(&candidate) {
-                    if resolved.starts_with(&canon_out) {
+                    if resolved.starts_with(canon_out) {
                         let label = resolved
-                            .strip_prefix(&canon_out)
+                            .strip_prefix(canon_out)
                             .map(|p| format!("outputs/{}", p.display()))
                             .unwrap_or_else(|_| trimmed.to_string());
                         return Ok((resolved, label));
+                    }
+                }
+            }
+            let missing = matches!(
+                fs::symlink_metadata(&candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if missing {
+                let rel_in_outputs = if let Some(rest) = trimmed.strip_prefix("outputs/") {
+                    Some(PathBuf::from(rest))
+                } else if let Some(ref canon_out) = canon_out {
+                    candidate
+                        .strip_prefix(canon_out)
+                        .ok()
+                        .map(Path::to_path_buf)
+                        .or_else(|| {
+                            candidate
+                                .strip_prefix(&outputs_dir)
+                                .ok()
+                                .map(Path::to_path_buf)
+                        })
+                        .or_else(|| {
+                            let parent = candidate.parent()?;
+                            let name = candidate.file_name()?;
+                            let canon_parent = fs::canonicalize(parent).ok()?;
+                            let rel_parent = canon_parent.strip_prefix(canon_out).ok()?;
+                            Some(rel_parent.join(name))
+                        })
+                } else {
+                    candidate
+                        .strip_prefix(&outputs_dir)
+                        .ok()
+                        .map(Path::to_path_buf)
+                };
+                if let Some(rel) = rel_in_outputs {
+                    if raw.is_absolute()
+                        || crate::agent::transcript::is_managed_output_file(&candidate)
+                    {
+                        expired_output_label = Some(format!("outputs/{}", rel.display()));
                     }
                 }
             }
@@ -170,12 +211,26 @@ fn resolve_read_path(
     let root = fs::canonicalize(workdir)
         .map_err(|e| format!("error: invalid workdir {}: {e}", workdir.display()))?;
     if raw.is_absolute() {
+        if let Some(label) = expired_output_label {
+            return Err(format!(
+                "error: saved session output expired (removed by output retention): {label}"
+            ));
+        }
         return Err(
             "error: path must be a workspace-relative path (or a saved session output path)".into(),
         );
     }
-    let resolved = fs::canonicalize(root.join(raw))
-        .map_err(|e| format!("error: path not found in workdir: {path}: {e}"))?;
+    let resolved = match fs::canonicalize(root.join(raw)) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(label) = expired_output_label {
+                return Err(format!(
+                    "error: saved session output expired (removed by output retention): {label}"
+                ));
+            }
+            return Err(format!("error: path not found in workdir: {path}: {e}"));
+        }
+    };
     if !resolved.starts_with(&root) {
         return Err("error: path escapes workdir".into());
     }
@@ -1063,6 +1118,37 @@ mod tests {
         );
         assert!(read_out.contains("rev:"), "missing rev token: {read_out}");
         assert!(read_out.contains("L2: line2"), "{read_out}");
+
+        // Expired/evicted session outputs report explicit expiration instead of a generic error.
+        let expired_abs = sd.join("outputs/t001_c01_999_12345_1.txt");
+        let expired_abs_err = read_workspace_range_with_session(
+            &dir,
+            Some(&sd),
+            &expired_abs.display().to_string(),
+            1,
+            10,
+        );
+        assert!(
+            expired_abs_err.contains("saved session output expired"),
+            "expected explicit expired error for absolute output path, got: {expired_abs_err}"
+        );
+        let expired_rel_err = read_workspace_range_with_session(
+            &dir,
+            Some(&sd),
+            "outputs/t001_c01_999_12345_1.txt",
+            1,
+            10,
+        );
+        assert!(
+            expired_rel_err.contains("saved session output expired"),
+            "expected explicit expired error for relative output path, got: {expired_rel_err}"
+        );
+        let outside_abs_err =
+            read_workspace_range_with_session(&dir, Some(&sd), "/tmp/not-a-session-output.txt", 1, 10);
+        assert!(
+            outside_abs_err.contains("workspace-relative path"),
+            "outside absolute path must still be rejected as non-session path: {outside_abs_err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

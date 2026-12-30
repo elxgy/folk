@@ -1,3 +1,5 @@
+mod context_regressions;
+
 use super::runner::{
     effective_turn_effort, is_readonly_inspection_cmd,
     is_transient_chat_err,
@@ -177,7 +179,84 @@ fn e2e_meter_spill_and_context_prune_loop() {
     assert!(reqs[1].contains("[harness: turn 1/"));
     assert!(reqs[3].contains("[Pruned earlier tool output]"));
     assert!(reqs[3].contains("saw START_M and END_M"));
-    assert!(session.join("outputs/t001_c01.txt").is_file());
+    let spill_path = reqs[1]
+        .split("full output saved to ")
+        .nth(1)
+        .expect("saved output path")
+        .split([']', ')', ' ', '\\', '\n'])
+        .next()
+        .unwrap();
+    assert!(std::path::Path::new(spill_path).is_file());
+    let _ = fs::remove_dir_all(&session);
+}
+
+#[test]
+fn e2e_multi_request_session_keeps_distinct_bash_spill_files() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let scripted = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"req1_c1","function":{"name":"bash","arguments":"{\"command\":\"printf FIRST_REQ_EVIDENCE\\\\n; printf '%0.sA' {1..3000}\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"delta":{"content":"first done"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"req2_c1","function":{"name":"bash","arguments":"{\"command\":\"printf SECOND_REQ_EVIDENCE\\\\n; printf '%0.sB' {1..3000}\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"delta":{"content":"second done"},"finish_reason":"stop"}]}"#,
+        ];
+        for reply in scripted {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_http_body(&mut s);
+            write_sse(&mut s, &[reply.to_string()]);
+        }
+    });
+    let session = std::env::temp_dir().join(format!(
+        "folk-e2e-multi-spill-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let cfg = Config {
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        workdir: std::env::temp_dir(),
+        context_window: 32768,
+        max_output_chars: 1200,
+        session_dir: Some(session.clone()),
+        ..Config::default()
+    };
+    let tx = session.join("transcript.json");
+
+    let first_msgs = load_or_init_messages(&tx, &cfg.workdir, "first request".into(), false);
+    run_agent(&cfg, first_msgs, &|_| {}).unwrap();
+
+    let second_msgs = load_or_init_messages(&tx, &cfg.workdir, "second request".into(), false);
+    run_agent(&cfg, second_msgs, &|_| {}).unwrap();
+
+    srv.join().unwrap();
+    let persisted = crate::agent::load_transcript_file(&tx);
+    let spill_paths: Vec<String> = persisted
+        .iter()
+        .filter(|m| m.get_str("role") == Some("tool"))
+        .filter_map(|m| m.get_str("content"))
+        .filter_map(|content| {
+            content
+                .split("full output saved to ")
+                .nth(1)
+                .map(|rest| {
+                    rest.split([']', ')', ' ', '\n'])
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+        })
+        .collect();
+    assert_eq!(spill_paths.len(), 2, "expected two saved spill paths: {spill_paths:?}");
+    assert_ne!(spill_paths[0], spill_paths[1], "second request overwrote first spill path");
+    assert!(fs::read_to_string(&spill_paths[0])
+        .unwrap()
+        .contains("FIRST_REQ_EVIDENCE"));
+    assert!(fs::read_to_string(&spill_paths[1])
+        .unwrap()
+        .contains("SECOND_REQ_EVIDENCE"));
     let _ = fs::remove_dir_all(&session);
 }
 
@@ -1039,7 +1118,7 @@ fn e2e_recovers_from_exact_basalt_http_400_context_overflow() {
         initial_messages("t.json", "Continue implementing feature".into()),
         &|ev| match ev {
             AgentEvent::Final { text } => *fr_cb.lock().unwrap() = text.clone(),
-            AgentEvent::Compaction { detail, .. } => n_cb.lock().unwrap().push(detail.clone()),
+            AgentEvent::Notice { detail } => n_cb.lock().unwrap().push(detail.clone()),
             _ => {}
         },
     )

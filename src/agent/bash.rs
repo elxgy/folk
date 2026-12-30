@@ -1634,44 +1634,131 @@ pub fn run_bash_streaming(
     }
     let is_error = was_cancelled || timed_out || code.map_or(true, |c| c != 0);
     let cleaned = sanitize_terminal_output(&result);
-    if let Some(p) = spill_path {
+    if let Some(preferred) = spill_path {
         let has_full_spill = stdout_capture.as_ref().is_some_and(|c| c.spill.is_some())
             || stderr_capture.as_ref().is_some_and(|c| c.spill.is_some());
-        if has_full_spill
-            && stdout_complete
-            && stderr_complete
-            && write_full_spill(p, &status_line, stdout_capture.as_ref(), stderr_capture.as_ref())
-        {
-            if cleaned.chars().count() > cfg.max_output_chars {
-                return (
-                    truncate_middle_with_existing_spill(&cleaned, cfg.max_output_chars, Some(p)),
-                    is_error,
-                );
+        if has_full_spill && stdout_complete && stderr_complete {
+            if let Some(p) = reserve_spill_path(preferred) {
+                if write_full_spill(
+                    &p,
+                    &status_line,
+                    stdout_capture.as_ref(),
+                    stderr_capture.as_ref(),
+                ) {
+                    prune_spill_directory(&p);
+                    if cleaned.chars().count() > cfg.max_output_chars {
+                        return (
+                            truncate_middle_with_existing_spill(
+                                &cleaned,
+                                cfg.max_output_chars,
+                                Some(&p),
+                            ),
+                            is_error,
+                        );
+                    }
+                    let cleaned = cleaned.replace(
+                        "[tool output truncated in memory]",
+                        &format!("[tool output truncated; full output saved to {}]", p.display()),
+                    );
+                    return (cleaned, is_error);
+                }
+                let _ = fs::remove_file(&p);
             }
-            let cleaned = cleaned.replace(
-                "[tool output truncated in memory]",
-                &format!("[tool output truncated; full output saved to {}]", p.display()),
-            );
-            return (cleaned, is_error);
         }
     }
-    cleanup_snapshot_spill(stdout_capture.as_ref());
-    cleanup_snapshot_spill(stderr_capture.as_ref());
     if cleaned.chars().count() > cfg.max_output_chars {
         let complete_in_memory = stdout_capture
             .as_ref()
             .map_or(true, |c| c.full.is_some())
             && stderr_capture.as_ref().map_or(true, |c| c.full.is_some());
-        return (
-            truncate_middle(
-                &cleaned,
-                cfg.max_output_chars,
-                complete_in_memory.then_some(spill_path).flatten(),
-            ),
-            is_error,
+        let saved = if complete_in_memory {
+            spill_path
+                .and_then(reserve_spill_path)
+                .filter(|path| write_reserved_spill(path, &cleaned))
+        } else {
+            None
+        };
+        if let Some(path) = saved.as_deref() {
+            prune_spill_directory(path);
+        }
+        let output = truncate_middle_with_existing_spill(
+            &cleaned,
+            cfg.max_output_chars,
+            saved.as_deref(),
+        );
+        cleanup_snapshot_spill(stdout_capture.as_ref());
+        cleanup_snapshot_spill(stderr_capture.as_ref());
+        return (output, is_error);
+    }
+    cleanup_snapshot_spill(stdout_capture.as_ref());
+    cleanup_snapshot_spill(stderr_capture.as_ref());
+    (cleaned, is_error)
+}
+
+/// Reserve a unique, non-overwriting destination for one command's archived
+/// output. Always appends a process/timestamp/sequence suffix and reserves the
+/// file with `create_new(true)` so paths are never reused across invocations or
+/// retention cycles.
+pub(crate) fn reserve_spill_path(preferred: &Path) -> Option<PathBuf> {
+    if let Some(parent) = preferred.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let parent = preferred.parent().unwrap_or_else(|| Path::new("."));
+    let stem = preferred.file_stem()?.to_string_lossy();
+    let ext = preferred.extension().map(|e| e.to_string_lossy());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..128 {
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = match ext.as_deref() {
+            Some(ext) => format!("{stem}_{}_{stamp}_{seq}.{ext}", std::process::id()),
+            None => format!("{stem}_{}_{stamp}_{seq}", std::process::id()),
+        };
+        let path = parent.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                return Some(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn write_reserved_spill(path: &Path, content: &str) -> bool {
+    match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        Ok(mut file) => {
+            if file.write_all(content.as_bytes()).is_ok() {
+                true
+            } else {
+                let _ = fs::remove_file(path);
+                false
+            }
+        }
+        _ => {
+            let _ = fs::remove_file(path);
+            false
+        }
+    }
+}
+
+pub(crate) fn prune_spill_directory(path: &Path) {
+    if let Some(parent) = path.parent() {
+        super::transcript::prune_output_files_keeping(
+            parent,
+            super::transcript::MAX_OUTPUT_ARCHIVES,
+            super::transcript::MAX_OUTPUT_ARCHIVE_BYTES,
+            Some(path),
         );
     }
-    (cleaned, is_error)
 }
 
 /// Strip ANSI CSI/OSC escape sequences and collapse `\r`-overwritten progress
@@ -1761,7 +1848,16 @@ pub(crate) fn truncate_middle(s: &str, max: usize, spill_path: Option<&Path>) ->
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(p, s).ok().map(|_| p.display().to_string())
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .ok()?;
+        if file.write_all(s.as_bytes()).is_err() {
+            let _ = fs::remove_file(p);
+            return None;
+        }
+        Some(p.display().to_string())
     });
     let head_len = max * 45 / 100;
     let tail_len = max * 45 / 100;
@@ -1833,6 +1929,20 @@ mod tests {
     }
 
     #[test]
+    fn truncate_middle_never_overwrites_an_existing_archive() {
+        let spill = std::env::temp_dir().join(format!(
+            "folk-spill-existing-{}-{}.txt",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&spill, "original archive").unwrap();
+        let out = truncate_middle("x".repeat(2000).as_str(), 200, Some(&spill));
+        assert!(!out.contains("full output saved to"));
+        assert_eq!(fs::read_to_string(&spill).unwrap(), "original archive");
+        let _ = fs::remove_file(&spill);
+    }
+
+    #[test]
     fn bash_capture_is_bounded_and_preserves_full_spill() {
         let dir = std::env::temp_dir().join(format!(
             "folk-bash-capture-{}-{}",
@@ -1855,9 +1965,104 @@ mod tests {
         assert!(output.contains("BEGIN"), "missing head: {output}");
         assert!(output.contains("END_MARKER"), "missing tail: {output}");
         assert!(output.contains("full output saved to"), "missing spill link: {output}");
-        let saved = fs::read_to_string(&spill).unwrap();
+        let saved_path = output
+            .split("full output saved to ")
+            .nth(1)
+            .expect("saved path")
+            .split([']', ')', ' ', '\n'])
+            .next()
+            .unwrap();
+        let saved = fs::read_to_string(saved_path).unwrap();
         assert!(saved.len() > 1_000_000, "spill was truncated to {} bytes", saved.len());
         assert!(saved.contains("BEGIN") && saved.contains("END_MARKER"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_bash_calls_keep_distinct_spill_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-bash-repeat-spill-{}-{}",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let preferred = dir.join("t001_c01.txt");
+        let mut config = cfg();
+        config.max_output_chars = 2048;
+        let (first, first_error) = run_bash_streaming(
+            &config,
+            "printf 'FIRST_ARCHIVE_MARKER\\n'; head -c 100000 /dev/zero | tr '\\000' x",
+            10,
+            None,
+            Some(&preferred),
+            None,
+        );
+        let (second, second_error) = run_bash_streaming(
+            &config,
+            "printf 'SECOND_ARCHIVE_MARKER\\n'; head -c 100000 /dev/zero | tr '\\000' y",
+            10,
+            None,
+            Some(&preferred),
+            None,
+        );
+        assert!(!first_error, "{first}");
+        assert!(!second_error, "{second}");
+        let saved_path = |output: &str| {
+            PathBuf::from(
+                output
+                    .split("full output saved to ")
+                    .nth(1)
+                    .expect("spill marker")
+                    .split([']', ')', ' '])
+                    .next()
+                    .unwrap(),
+            )
+        };
+        let first_path = saved_path(&first);
+        let second_path = saved_path(&second);
+        assert_ne!(first_path, second_path);
+        assert!(fs::read_to_string(first_path)
+            .unwrap()
+            .contains("FIRST_ARCHIVE_MARKER"));
+        assert!(fs::read_to_string(second_path)
+            .unwrap()
+            .contains("SECOND_ARCHIVE_MARKER"));
+
+        // In-memory truncation (above max_output_chars, below streaming cap) also allocates distinct paths.
+        let (third, third_error) = run_bash_streaming(
+            &config,
+            "printf 'THIRD_INMEM_MARKER\\n'; head -c 4096 /dev/zero | tr '\\000' a",
+            10,
+            None,
+            Some(&preferred),
+            None,
+        );
+        let (fourth, fourth_error) = run_bash_streaming(
+            &config,
+            "printf 'FOURTH_INMEM_MARKER\\n'; head -c 4096 /dev/zero | tr '\\000' b",
+            10,
+            None,
+            Some(&preferred),
+            None,
+        );
+        assert!(!third_error, "{third}");
+        assert!(!fourth_error, "{fourth}");
+        let third_path = saved_path(&third);
+        let fourth_path = saved_path(&fourth);
+        assert_ne!(third_path, fourth_path);
+        assert!(fs::read_to_string(third_path)
+            .unwrap()
+            .contains("THIRD_INMEM_MARKER"));
+        assert!(fs::read_to_string(fourth_path)
+            .unwrap()
+            .contains("FOURTH_INMEM_MARKER"));
+
+        // Short commands that do not spill must not create empty files in outputs/.
+        let count_before = fs::read_dir(&dir).unwrap().count();
+        let (short, short_error) =
+            run_bash_streaming(&config, "printf 'short\\n'", 10, None, Some(&preferred), None);
+        assert!(!short_error, "{short}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), count_before);
         let _ = fs::remove_dir_all(&dir);
     }
 

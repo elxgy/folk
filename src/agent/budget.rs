@@ -477,13 +477,7 @@ impl PromptAccounting {
         // Fast path: when prefix was not mutated, only inspect newly appended
         // messages (and any explicitly dirtied slots via `mark_dirty_at`).
         let mut any_prefix_changed = false;
-        let check_from = if self.prefix_mutated {
-            0
-        } else {
-            // Still verify any explicitly invalidated slots in O(n) via fingerprint == 0.
-            0
-        };
-        for (i, msg) in messages.iter().enumerate().skip(check_from) {
+        for (i, msg) in messages.iter().enumerate() {
             let role = msg.get_str("role").unwrap_or("");
             let keep_r = role != "assistant" || i >= layout.reasoning_cutoff;
             let expand_i = role != "user" || i >= layout.image_keep_from;
@@ -647,6 +641,10 @@ impl PromptAccounting {
         include_ask_user: bool,
         cancel: Option<&AtomicBool>,
     ) -> Option<usize> {
+        self.sync(messages, layout);
+        if self.last_measured_prompt > 0 && self.measured_prefix_len == messages.len() {
+            return Some(self.last_measured_prompt);
+        }
         if self.tokenizer_supported == Some(false) {
             return None;
         }

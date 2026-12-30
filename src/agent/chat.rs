@@ -277,21 +277,17 @@ impl WireLayout {
         let mut reasoning_cutoff = last_user.unwrap_or(0);
         let image_keep_from = prev_user.unwrap_or(0);
         if let Some(keep) = keep_recent_reasoning {
-            if keep == 0 {
-                reasoning_cutoff = messages.len();
-            } else {
-                let mut kept_seen = 0usize;
-                for i in (reasoning_cutoff..messages.len()).rev() {
-                    if messages[i].get_str("role") == Some("assistant")
+            // Canonicalize the cutoff to the last omitted thought. A change in
+            // policy that removes nothing must preserve the measured prompt.
+            if let Some(last_omitted) = (reasoning_cutoff..messages.len())
+                .rev()
+                .filter(|&i| {
+                    messages[i].get_str("role") == Some("assistant")
                         && reasoning_of(&messages[i]).is_some()
-                    {
-                        kept_seen += 1;
-                        if kept_seen == keep {
-                            reasoning_cutoff = i;
-                            break;
-                        }
-                    }
-                }
+                })
+                .nth(keep)
+            {
+                reasoning_cutoff = last_omitted + 1;
             }
         }
         Self {

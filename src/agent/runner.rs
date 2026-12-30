@@ -10,7 +10,7 @@ use crate::agent::tool_dispatch::{
 };
 use crate::agent::tools::{smart_prune_messages, PruneLevel};
 use crate::agent::transcript::{
-    compact, compact_messages, compact_messages_with_keep, fnv1a64, write_transcript,
+    compact, compact_messages_if_needed, compact_messages_with_keep, fnv1a64, write_transcript,
 };
 use crate::agent::{user_message, AgentEvent, AgentHooks, Config};
 use crate::http::{parse_base_url, Client, CANCELLED_ERR};
@@ -377,12 +377,30 @@ impl RunnerCtx<'_> {
         if report.pruned_count > 0 {
             st.accounting.mark_history_mutated();
             self.persist_transcript(st);
-            (self.on_event)(&AgentEvent::Compaction {
-                ok: true,
-                detail: format!("{prefix}{}", report.summary_line()),
-            });
+            if st.last_transcript_err.is_none() {
+                (self.on_event)(&AgentEvent::Pruned {
+                    detail: format!("{prefix}{}", report.summary_line()),
+                });
+            }
         }
         report.saved_tokens
+    }
+
+    fn save_checkpoint(&self, st: &mut RunnerState, detail: String) {
+        st.keep_reasoning_tail = None;
+        st.accounting.mark_history_mutated();
+        self.persist_transcript(st);
+        if st.last_transcript_err.is_none() {
+            (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
+        }
+    }
+
+    fn probe_prompt(&self, st: &mut RunnerState, cfg: &Config) -> Option<usize> {
+        let layout = st.wire_layout();
+        st.accounting.probe_exact_prompt_tokens(
+            &self.client, cfg, &st.messages, layout,
+            self.include_oracle, self.include_ask_user, self.cancel.as_deref(),
+        )
     }
 
     /// Adaptive tiered pre-flight context manager:
@@ -395,7 +413,7 @@ impl RunnerCtx<'_> {
     ///   plus emergency pruning/compaction before inference.
     ///
     /// Returns `Ok(safe_max_tokens)` or `Err(())` if cancelled.
-    fn prepare_turn_context(&self, st: &mut RunnerState) -> Result<usize, ()> {
+    fn prepare_turn_context(&self, st: &mut RunnerState, cfg: &Config) -> Result<usize, ()> {
         let budget = st.budget(self.cfg);
         let mut est = self.effective_context_tokens(st);
         // Hysteresis recovery: if self-pruning reclaimed context well below the
@@ -429,16 +447,7 @@ impl RunnerCtx<'_> {
         // so an overestimating heuristic never triggers unnecessary history reduction.
         let mut budget = st.budget(self.cfg);
         if self.cfg.compact && est >= budget.compact_at {
-            let layout = st.wire_layout();
-            if let Some(exact) = st.accounting.probe_exact_prompt_tokens(
-                &self.client,
-                self.cfg,
-                &st.messages,
-                layout,
-                self.include_oracle,
-                self.include_ask_user,
-                self.cancel.as_deref(),
-            ) {
+            if let Some(exact) = self.probe_prompt(st, cfg) {
                 est = exact;
                 budget = st.budget(self.cfg);
             }
@@ -452,12 +461,8 @@ impl RunnerCtx<'_> {
                 st.window,
                 self.cancel.as_deref(),
             ) {
-                Ok(detail) => {
-                    st.keep_reasoning_tail = None;
-                    st.accounting.mark_history_mutated();
-                    self.persist_transcript(st);
-                    (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
-                }
+                Ok(None) => {}
+                Ok(Some(detail)) => self.save_checkpoint(st, detail),
                 Err(e) if e == CANCELLED_ERR => return Err(()),
                 Err(e) => {
                     (self.on_event)(&AgentEvent::Compaction {
@@ -473,25 +478,21 @@ impl RunnerCtx<'_> {
         // >90% / >= input_limit: mandatory pre-flight budget validation.
         let mut budget = st.budget(self.cfg);
         if est >= budget.hard_validate_at || est >= budget.input_limit {
-            let layout = st.wire_layout();
-            if let Some(exact) = st.accounting.probe_exact_prompt_tokens(
-                &self.client,
-                self.cfg,
-                &st.messages,
-                layout,
-                self.include_oracle,
-                self.include_ask_user,
-                self.cancel.as_deref(),
-            ) {
+            if let Some(exact) = self.probe_prompt(st, cfg) {
                 est = exact;
                 budget = st.budget(self.cfg);
             }
             if est >= budget.input_limit {
-                if st.tighten_reasoning_tail(1) {
+                let trimmed = st.tighten_reasoning_tail(1);
+                if trimmed {
                     st.accounting.mark_history_mutated();
                 }
-                let _ = self.run_smart_prune(st, PruneLevel::Emergency, "emergency-");
+                let saved = self.run_smart_prune(st, PruneLevel::Emergency, "emergency-");
                 est = self.effective_context_tokens(st);
+                if (trimmed || saved > 0) && est >= budget.input_limit {
+                    est = self.probe_prompt(st, cfg).unwrap_or(est);
+                    budget = st.budget(self.cfg);
+                }
             }
             if self.cfg.compact && est >= budget.input_limit {
                 let tight_keep = (budget.input_limit / 6).clamp(1_024, 8_192);
@@ -504,12 +505,7 @@ impl RunnerCtx<'_> {
                     Some(tight_keep),
                     self.cancel.as_deref(),
                 ) {
-                    Ok(detail) if detail != "nothing older to compact" => {
-                        st.keep_reasoning_tail = None;
-                        st.accounting.mark_history_mutated();
-                        self.persist_transcript(st);
-                        (self.on_event)(&AgentEvent::Compaction { ok: true, detail });
-                    }
+                    Ok(Some(detail)) => self.save_checkpoint(st, detail),
                     Err(e) if e == CANCELLED_ERR => return Err(()),
                     _ => {
                         if st.tighten_reasoning_tail(0) {
@@ -518,6 +514,9 @@ impl RunnerCtx<'_> {
                     }
                 }
                 est = self.effective_context_tokens(st);
+                if est >= budget.input_limit {
+                    est = self.probe_prompt(st, cfg).unwrap_or(est);
+                }
             }
         }
 
@@ -555,8 +554,7 @@ impl RunnerCtx<'_> {
                         && is_transient_chat_err(e) =>
                 {
                     let delay_secs = if retry_attempt == 0 { 1 } else { 3 };
-                    (self.on_event)(&AgentEvent::Compaction {
-                        ok: true,
+                    (self.on_event)(&AgentEvent::Notice {
                         detail: format!(
                             "transient server error ({}); retrying in {delay_secs}s…",
                             one_line(e, 80)
@@ -654,8 +652,7 @@ impl RunnerCtx<'_> {
                                 && (new_est < p || new_max < prev_max)
                         });
                         if room_ok {
-                            (self.on_event)(&AgentEvent::Compaction {
-                                ok: true,
+                            (self.on_event)(&AgentEvent::Notice {
                                 detail: format!(
                                     "context overflow recovered: reclaimed ~{} tok, retrying with max_tokens={}",
                                     saved, turn_cfg.max_tokens
@@ -671,8 +668,7 @@ impl RunnerCtx<'_> {
                     if recovery == 0 {
                         if let Some(fitted) = ov.safe_fit_max_tokens(prev_max, min_useful_gen) {
                             turn_cfg.max_tokens = fitted;
-                            (self.on_event)(&AgentEvent::Compaction {
-                                ok: true,
+                            (self.on_event)(&AgentEvent::Notice {
                                 detail: format!(
                                     "context overflow recovered: adjusted max_tokens {} → {} to fit window ({})",
                                     prev_max, fitted, st.window
@@ -700,14 +696,8 @@ impl RunnerCtx<'_> {
                             Some(tight_keep),
                             self.cancel.as_deref(),
                         ) {
-                            Ok(detail) if detail != "nothing older to compact" => {
-                                st.keep_reasoning_tail = None;
-                                st.accounting.mark_history_mutated();
-                                self.persist_transcript(st);
-                                (self.on_event)(&AgentEvent::Compaction {
-                                    ok: true,
-                                    detail: format!("overflow recovery: {detail}"),
-                                });
+                            Ok(Some(detail)) => {
+                                self.save_checkpoint(st, format!("overflow recovery: {detail}"));
                                 compacted = true;
                             }
                             Err(e) if e == CANCELLED_ERR => return Err(CANCELLED_ERR.to_string()),
@@ -751,8 +741,7 @@ impl RunnerCtx<'_> {
             return None;
         }
         st.messages.pop();
-        (self.on_event)(&AgentEvent::Compaction {
-            ok: true,
+        (self.on_event)(&AgentEvent::Notice {
             detail: "model spent turn thinking; requesting final answer…".into(),
         });
         let mut finalize_cfg = self.cfg.clone();
@@ -816,6 +805,7 @@ impl RunnerCtx<'_> {
                         n: turn,
                         context_tokens: ctx_now,
                         context_measured: false,
+                        last_prompt_tokens: (r2.prompt_tokens > 0).then_some(r2.prompt_tokens),
                         breakdown: st.accounting.breakdown(&st.messages),
                         prompt_tokens: st.stats.total_in,
                         completion_tokens: st.stats.total_out,
@@ -945,29 +935,19 @@ fn detect_doom_loop(recent_calls: &mut Vec<(String, String, bool)>) -> Option<St
     }
 }
 
-/// Mid-run steering: inject queued user nudges right after tool results.
 fn drain_steering(
     steer_rx: &Option<Receiver<String>>,
     messages: &mut Vec<Value>,
-    on_event: &(dyn Fn(&AgentEvent) + Sync),
-) {
-    let Some(ref rx) = steer_rx else { return };
-    while let Ok(text) = rx.try_recv() {
-        let clean = text.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        on_event(&AgentEvent::Steer {
-            text: clean.to_string(),
-        });
-        messages.push(Value::obj(vec![
-            ("role".into(), Value::str("user")),
-            (
-                "content".into(),
-                Value::str(format!("[User steering]: {clean}")),
-            ),
-        ]));
+) -> Vec<String> {
+    let Some(rx) = steer_rx else { return Vec::new() };
+    let pending: Vec<_> = rx.try_iter()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if !pending.is_empty() {
+        messages.push(user_message(format!("[User steering]: {}", pending.join("\n\n"))));
     }
+    pending
 }
 
 pub fn run_agent(
@@ -1077,8 +1057,7 @@ pub fn run_agent_with_hooks(
                     st.messages = edited;
                     st.keep_reasoning_tail = None;
                     st.accounting.mark_history_mutated();
-                    on_event(&AgentEvent::Compaction {
-                        ok: true,
+                    on_event(&AgentEvent::Notice {
                         detail: "adopted edited transcript.json".into(),
                     });
                 }
@@ -1091,7 +1070,16 @@ pub fn run_agent_with_hooks(
                 None => {}
             }
         }
-        let turn_max_tokens = match ctx.prepare_turn_context(&mut st) {
+        // Keep messages[0] byte-identical across turns so local KV prefix caches
+        // stay warm; live plan status rides in the per-turn [harness: ...] trailer.
+        let mut turn_cfg = cfg.clone();
+        turn_cfg.reasoning_effort = effective_turn_effort(
+            &cfg.reasoning_effort,
+            turn,
+            st.prev_turn_readonly,
+            st.prev_turn_had_error,
+        );
+        turn_cfg.max_tokens = match ctx.prepare_turn_context(&mut st, &turn_cfg) {
             Ok(limit) => limit,
             Err(()) => {
                 st.stats.emit_metric(cfg, "cancelled", turn.saturating_sub(1));
@@ -1100,16 +1088,6 @@ pub fn run_agent_with_hooks(
             }
         };
 
-        // Keep messages[0] byte-identical across turns so local KV prefix caches
-        // stay warm; live plan status rides in the per-turn [harness: ...] trailer.
-        let mut turn_cfg = cfg.clone();
-        turn_cfg.max_tokens = turn_max_tokens;
-        turn_cfg.reasoning_effort = effective_turn_effort(
-            &cfg.reasoning_effort,
-            turn,
-            st.prev_turn_readonly,
-            st.prev_turn_had_error,
-        );
         let streamed_any = AtomicBool::new(false);
         let partial_stream = Mutex::new(String::new());
         let on_delta = |t: &str| {
@@ -1152,8 +1130,7 @@ pub fn run_agent_with_hooks(
                 if e.contains("repetition loop") && !st.retried_repetition && turn < max_turns =>
             {
                 st.retried_repetition = true;
-                on_event(&AgentEvent::Compaction {
-                    ok: true,
+                on_event(&AgentEvent::Notice {
                     detail: "repetition loop detected; nudging model to recover…".into(),
                 });
                 st.messages.push(user_message(
@@ -1229,6 +1206,11 @@ pub fn run_agent_with_hooks(
                 ctx.persist_transcript(&mut st);
                 return Err(msg);
             }
+            let pending = if turn < max_turns && !ctx.stopped() {
+                drain_steering(&hooks.steer_rx, &mut st.messages)
+            } else {
+                Vec::new()
+            };
             ctx.persist_transcript(&mut st);
             if let Some(err) = st.last_transcript_err.take() {
                 let msg = format!("Agent work could not be saved: {err}");
@@ -1240,12 +1222,20 @@ pub fn run_agent_with_hooks(
                 n: turn,
                 context_tokens: ctx_now,
                 context_measured: false,
+                last_prompt_tokens: (res.prompt_tokens > 0).then_some(res.prompt_tokens),
                 breakdown: st.accounting.breakdown(&st.messages),
                 prompt_tokens: st.stats.total_in,
                 completion_tokens: st.stats.total_out,
                 elapsed_secs: st.stats.started.elapsed().as_secs(),
                 timings: res.timings.clone(),
             });
+            if !pending.is_empty() {
+                for text in pending {
+                    on_event(&AgentEvent::Steer { text });
+                }
+                st.prev_turn_readonly = false;
+                continue;
+            }
             st.stats.emit_metric(cfg, "ok", turn);
             on_event(&AgentEvent::Final { text: final_text });
             return Ok(());
@@ -1299,7 +1289,7 @@ pub fn run_agent_with_hooks(
         }
         if let Some(focus) = checkpoint_focus {
             let focus_arg = (!focus.is_empty()).then_some(focus.as_str());
-            match compact_messages(
+            match compact_messages_if_needed(
                 cfg,
                 &ctx.client,
                 &mut st.messages,
@@ -1307,15 +1297,13 @@ pub fn run_agent_with_hooks(
                 focus_arg,
                 ctx.cancel.as_deref(),
             ) {
-                Ok(detail) if detail != "nothing older to compact" => {
-                    st.keep_reasoning_tail = None;
-                    st.accounting.mark_history_mutated();
+                Ok(Some(detail)) => {
                     last_tool_msg_idx = st
                         .messages
                         .iter()
                         .rposition(|m| m.get_str("role") == Some("tool"));
-                    ctx.persist_transcript(&mut st);
-                    on_event(&AgentEvent::Compaction { ok: true, detail });
+                    ctx.save_checkpoint(&mut st, detail);
+                    history_mutated = false;
                 }
                 Ok(_) => {}
                 Err(e) if e == CANCELLED_ERR => {
@@ -1370,8 +1358,7 @@ pub fn run_agent_with_hooks(
                     st.keep_reasoning_tail = None;
                     st.accounting.mark_history_mutated();
                     ctx.persist_transcript(&mut st);
-                    on_event(&AgentEvent::Compaction {
-                        ok: true,
+                    on_event(&AgentEvent::Notice {
                         detail: "adopted mid-turn transcript.json edit".into(),
                     });
                 }
@@ -1395,7 +1382,11 @@ pub fn run_agent_with_hooks(
             elapsed,
             loop_warning,
         );
-        drain_steering(&hooks.steer_rx, &mut st.messages, on_event);
+        let pending = if turn < max_turns && !ctx.stopped() {
+            drain_steering(&hooks.steer_rx, &mut st.messages)
+        } else {
+            Vec::new()
+        };
         let ctx_now = ctx.effective_context_tokens(&mut st);
 
         ctx.persist_transcript(&mut st);
@@ -1404,10 +1395,17 @@ pub fn run_agent_with_hooks(
             on_event(&AgentEvent::Error { message: msg.clone() });
             return Err(msg);
         }
+        for text in pending {
+            on_event(&AgentEvent::Steer { text });
+        }
+        if history_mutated {
+            on_event(&AgentEvent::Pruned { detail: "Pruned earlier tool outputs".into() });
+        }
         on_event(&AgentEvent::Turn {
             n: turn,
             context_tokens: ctx_now,
             context_measured: false,
+            last_prompt_tokens: (res.prompt_tokens > 0).then_some(res.prompt_tokens),
             breakdown: st.accounting.breakdown(&st.messages),
             prompt_tokens: st.stats.total_in,
             completion_tokens: st.stats.total_out,

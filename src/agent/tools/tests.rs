@@ -679,6 +679,390 @@ fn smart_prune_dedupes_reads_reduces_passing_tests_preserves_unresolved_errors_a
 }
 
 #[test]
+fn smart_prune_keeps_distinct_file_ranges_and_unresolved_package_failures() {
+    fn call(id: &str, command: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str(id)),
+                    ("type".into(), Value::str("function")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("bash")),
+                            (
+                                "arguments".into(),
+                                Value::str(
+                                    Value::obj(vec![(
+                                        "command".into(),
+                                        Value::str(command),
+                                    )])
+                                    .to_json(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ])
+    }
+    fn result(id: &str, content: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str(id)),
+            ("content".into(), Value::str(content)),
+        ])
+    }
+
+    let soft_failure = format!(
+        "exit code: 101\nPARSER_DIAGNOSTIC_WITHOUT_ERROR_KEYWORD\n{}",
+        "parser test output details\n".repeat(18)
+    );
+    let mut soft_messages = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("system")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("fix the parser test")),
+        ]),
+        call("soft_fail", "cargo test -p parser"),
+        result("soft_fail", &soft_failure),
+        call("soft_other", "cargo test -p gui"),
+        result("soft_other", "exit code: 0\ntest result: ok. 3 passed"),
+    ];
+    for i in 0..4 {
+        let id = format!("soft_later{i}");
+        soft_messages.push(call(&id, &format!("echo {i}")));
+        soft_messages.push(result(&id, &format!("exit code: 0\n{i}")));
+    }
+    smart_prune_messages(&mut soft_messages, PruneLevel::Soft, None);
+    assert_eq!(soft_messages[3].get_str("content"), Some(soft_failure.as_str()));
+
+    let mut messages = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("system")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("inspect the parser")),
+        ]),
+        call("r1", "sed -n '1,30p' src/parser.rs"),
+        result(
+            "r1",
+            &format!("exit code: 0\nFIRST_RANGE_MARKER\n{}", "first range\n".repeat(40)),
+        ),
+        call("r2", "sed -n '90,120p' src/parser.rs"),
+        result(
+            "r2",
+            &format!("exit code: 0\nSECOND_RANGE_MARKER\n{}", "second range\n".repeat(40)),
+        ),
+        call("fail", "cargo test -p parser"),
+        result(
+            "fail",
+            &format!(
+                "exit code: 101\nUNRESOLVED_PARSER_DIAGNOSTIC\n{}",
+                "parser test failed with assertion details\n".repeat(120)
+            ),
+        ),
+        call("other", "cargo test -p gui"),
+        result("other", "exit code: 0\ntest result: ok. 3 passed"),
+    ];
+    for i in 0..4 {
+        let id = format!("later{i}");
+        messages.push(call(&id, &format!("echo {i}")));
+        messages.push(result(&id, &format!("exit code: 0\n{i}")));
+    }
+
+    let report = smart_prune_messages(&mut messages, PruneLevel::Aggressive, None);
+    assert_eq!(report.repeated_reads, 0, "distinct sed slices are not duplicates");
+    assert!(messages[3]
+        .get_str("content")
+        .unwrap()
+        .contains("FIRST_RANGE_MARKER"));
+    assert!(messages[5]
+        .get_str("content")
+        .unwrap()
+        .contains("SECOND_RANGE_MARKER"));
+    let failed_parser = messages[7].get_str("content").unwrap();
+    assert!(failed_parser.starts_with(PRUNED_PREFIX));
+    assert!(failed_parser.contains("UNRESOLVED_PARSER_DIAGNOSTIC"));
+    assert!(!failed_parser.contains("Superseded"));
+}
+
+#[test]
+fn smart_prune_requires_matching_ranges_workdirs_targets_and_flags_and_supersedes_equivalent_passes() {
+    fn call(id: &str, command: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str(id)),
+                    ("type".into(), Value::str("function")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("bash")),
+                            (
+                                "arguments".into(),
+                                Value::str(
+                                    Value::obj(vec![("command".into(), Value::str(command))])
+                                        .to_json(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ])
+    }
+    fn result(id: &str, content: &str) -> Value {
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str(id)),
+            ("content".into(), Value::str(content)),
+        ])
+    }
+
+    let sd = std::env::temp_dir().join(format!(
+        "folk-finding4-scopes-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&sd);
+    std::fs::create_dir_all(&sd).unwrap();
+
+    let head_40 = format!("exit code: 0\nHEAD_40_MARKER\n{}", "head line\n".repeat(55));
+    let head_80 = format!("exit code: 0\nHEAD_80_MARKER\n{}", "head line\n".repeat(55));
+    let tail_40 = format!("exit code: 0\nTAIL_40_MARKER\n{}", "tail line\n".repeat(55));
+    let tail_plus = format!(
+        "exit code: 0\nTAIL_PLUS_MARKER\n{}",
+        "tail plus line\n".repeat(55)
+    );
+    let git_a = format!("exit code: 0\nREPO_A_STATUS\n{}", " M a.rs\n".repeat(70));
+    let git_b = format!("exit code: 0\nREPO_B_STATUS\n{}", " M b.rs\n".repeat(70));
+    let diff_staged = format!(
+        "exit code: 0\nSTAGED_DIFF_MARKER\n{}",
+        "+staged line\n".repeat(60)
+    );
+    let diff_wt = format!(
+        "exit code: 0\nWORKTREE_DIFF_MARKER\n{}",
+        "+wt line\n".repeat(60)
+    );
+    let find_files = format!(
+        "exit code: 0\nFIND_FILES_MARKER\n{}",
+        "src/file.rs\n".repeat(60)
+    );
+    let find_dirs = format!(
+        "exit code: 0\nFIND_DIRS_MARKER\n{}",
+        "src/subdir\n".repeat(60)
+    );
+    let cd_parser_fail = format!(
+        "exit code: 101\nCD_PARSER_FAIL_MARKER\n{}",
+        "assertion failed in parser\n".repeat(30)
+    );
+    let resolved_cargo_fail = format!(
+        "exit code: 101\nRESOLVED_CARGO_FAIL\n{}",
+        "older parser failure detail\n".repeat(30)
+    );
+    let resolved_script_fail = format!(
+        "exit code: 1\nRESOLVED_SCRIPT_FAIL\n{}",
+        "older custom check detail\n".repeat(30)
+    );
+    let dup_sed_1 = format!("exit code: 0\nDUP_SED_OLD\n{}", "sed line\n".repeat(50));
+    let dup_sed_2 = format!("exit code: 0\nDUP_SED_NEW\n{}", "sed line\n".repeat(50));
+
+    let mut msgs = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("verify scopes")),
+        ]),
+        call("h1", "head -n 40 src/a.rs"),
+        result("h1", &head_40),
+        call("h2", "head -n 80 src/a.rs"),
+        result("h2", &head_80),
+        call("t1", "tail -n 40 src/a.rs"),
+        result("t1", &tail_40),
+        call("t2", "tail -n +40 src/a.rs"),
+        result("t2", &tail_plus),
+        call("ga", "git -C repo_a status"),
+        result("ga", &git_a),
+        call("gb", "git -C repo_b status"),
+        result("gb", &git_b),
+        call("d1", "git diff --cached"),
+        result("d1", &diff_staged),
+        call("d2", "git diff"),
+        result("d2", &diff_wt),
+        call("f1", "find src -maxdepth 2 -type f"),
+        result("f1", &find_files),
+        call("f2", "find src -maxdepth 2 -type d"),
+        result("f2", &find_dirs),
+        call("cp1", "cd crates/parser && cargo test"),
+        result("cp1", &cd_parser_fail),
+        call("cg1", "cd crates/gui && cargo test"),
+        result("cg1", "exit code: 0\ntest result: ok. 5 passed"),
+        call("rf1", "cargo test -p parser --lib"),
+        result("rf1", &resolved_cargo_fail),
+        call("rf2", "cargo test -p parser --lib"),
+        result("rf2", "exit code: 0\ntest result: ok. 12 passed"),
+        call("sf1", "./scripts/check.sh --parser"),
+        result("sf1", &resolved_script_fail),
+        call("sf2", "./scripts/check.sh --parser"),
+        result("sf2", "exit code: 0\nall parser checks ok"),
+        call("s1", "sed -n '1,30p' src/parser.rs"),
+        result("s1", &dup_sed_1),
+        call("s2", "sed -n '1,30p' src/parser.rs"),
+        result("s2", &dup_sed_2),
+    ];
+    for i in 0..4 {
+        let id = format!("pad{i}");
+        msgs.push(call(&id, &format!("echo {i}")));
+        msgs.push(result(&id, &format!("exit code: 0\n{i}")));
+    }
+
+    let report = smart_prune_messages(&mut msgs, PruneLevel::Soft, Some(&sd));
+    assert_eq!(
+        report.repeated_reads, 1,
+        "only the exact repeated sed slice should dedupe: {report:?}"
+    );
+    assert_eq!(
+        report.superseded_terminal, 2,
+        "only the two resolved checks with matching invocation should supersede: {report:?}"
+    );
+
+    // Distinct ranges, workdirs, diff scopes, and find flags stay untouched in Soft.
+    assert_eq!(msgs[3].get_str("content"), Some(head_40.as_str()));
+    assert_eq!(msgs[5].get_str("content"), Some(head_80.as_str()));
+    assert_eq!(msgs[7].get_str("content"), Some(tail_40.as_str()));
+    assert_eq!(msgs[9].get_str("content"), Some(tail_plus.as_str()));
+    assert_eq!(msgs[11].get_str("content"), Some(git_a.as_str()));
+    assert_eq!(msgs[13].get_str("content"), Some(git_b.as_str()));
+    assert_eq!(msgs[15].get_str("content"), Some(diff_staged.as_str()));
+    assert_eq!(msgs[17].get_str("content"), Some(diff_wt.as_str()));
+    assert_eq!(msgs[19].get_str("content"), Some(find_files.as_str()));
+    assert_eq!(msgs[21].get_str("content"), Some(find_dirs.as_str()));
+    // Failure in crates/parser is NOT superseded by passing test in crates/gui.
+    assert_eq!(msgs[23].get_str("content"), Some(cd_parser_fail.as_str()));
+
+    // Equivalent passing invocations DO supersede their earlier failures (with archive links).
+    let rf1_after = msgs[27].get_str("content").unwrap();
+    assert!(rf1_after.starts_with(PRUNED_PREFIX), "{rf1_after}");
+    assert!(rf1_after.contains("Superseded `cargo test -p parser --lib`"), "{rf1_after}");
+    assert!(rf1_after.contains("full output saved to "), "{rf1_after}");
+
+    let sf1_after = msgs[31].get_str("content").unwrap();
+    assert!(sf1_after.starts_with(PRUNED_PREFIX), "{sf1_after}");
+    assert!(sf1_after.contains("Superseded `./scripts/check.sh --parser`"), "{sf1_after}");
+    assert!(sf1_after.contains("full output saved to "), "{sf1_after}");
+
+    // Exact repeated sed read (~475 chars) is deduped AND still archived on disk.
+    let s1_after = msgs[35].get_str("content").unwrap();
+    assert!(s1_after.starts_with(PRUNED_PREFIX), "{s1_after}");
+    assert!(s1_after.contains("full output saved to "), "{s1_after}");
+    let archived = s1_after
+        .split("full output saved to ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(')');
+    assert_eq!(std::fs::read_to_string(archived).unwrap(), dup_sed_1);
+
+    let _ = std::fs::remove_dir_all(&sd);
+}
+
+#[test]
+fn smart_prune_and_context_prune_mark_expired_session_outputs_explicitly() {
+    let sd = std::env::temp_dir().join(format!(
+        "folk-expired-prune-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let outputs = sd.join("outputs");
+    std::fs::create_dir_all(&outputs).unwrap();
+    let expired_bash = outputs.join("t001_c01_1_10_1.txt");
+    let expired_web = outputs.join("t001_c02_web_1_11_2.md");
+
+    let mut msgs = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("check outputs")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("c1")),
+            (
+                "content".into(),
+                Value::str(format!(
+                    "HEAD\n{}\n... [omitted 9000 chars; full output saved to {}] ...\nTAIL",
+                    "a".repeat(2000),
+                    expired_bash.display()
+                )),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("c2")),
+            (
+                "content".into(),
+                Value::str(format!(
+                    "WEB\n{}\n[full extracted content (5000 chars) saved to {}]",
+                    "b".repeat(2000),
+                    expired_web.display()
+                )),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("done")),
+        ]),
+    ];
+
+    // Manual context_prune must preserve an explicit expired marker instead of a dead saved-to link.
+    let args = crate::json::parse(
+        r#"{"replacements":[{"id":"obs-c2","summary":"Summarized web fetch."}]}"#,
+    )
+    .unwrap();
+    let (res, pruned) = handle_context_prune(&mut msgs, &args, 4, Some(&sd));
+    assert!(pruned, "{res}");
+    let c2_after = msgs[3].get_str("content").unwrap();
+    assert!(c2_after.starts_with(PRUNED_PREFIX), "{c2_after}");
+    assert!(
+        c2_after.contains("saved output expired (removed by retention):"),
+        "{c2_after}"
+    );
+    assert!(!c2_after.contains("full output saved to "), "{c2_after}");
+
+    // Expired bash link on c1 was also rewritten explicitly when context_prune ran,
+    // and remains marked expired after smart_prune_messages runs.
+    smart_prune_messages(&mut msgs, PruneLevel::Emergency, Some(&sd));
+    let c1_after = msgs[2].get_str("content").unwrap();
+    assert!(
+        c1_after.contains("saved output expired (removed by retention):"),
+        "{c1_after}"
+    );
+    assert!(!c1_after.contains("full output saved to "), "{c1_after}");
+    let _ = std::fs::remove_dir_all(&sd);
+}
+
+#[test]
 fn wire_context_breakdown_matches_wire_estimate_and_strips_old_reasoning() {
     let msgs = vec![
         Value::obj(vec![

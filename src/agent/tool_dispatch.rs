@@ -625,6 +625,13 @@ fn handle_web_fetch_call(
     if failed {
         *state.turn_had_error = true;
     }
+    if out.contains("saved to ") {
+        if let Some(sd) = ctx.cfg.session_dir.as_deref() {
+            if crate::agent::transcript::mark_expired_session_outputs(state.messages, sd) > 0 {
+                *state.history_mutated = true;
+            }
+        }
+    }
     (ctx.on_event)(&AgentEvent::ToolResult {
         n: ctx.turn,
         output: out.clone(),
@@ -834,10 +841,6 @@ fn handle_context_prune_call(
     );
     if pruned {
         *state.history_mutated = true;
-        (ctx.on_event)(&AgentEvent::Compaction {
-            ok: true,
-            detail: out.clone(),
-        });
     }
     let failed = out.starts_with("error:");
     if failed {
@@ -1381,6 +1384,13 @@ fn handle_bash(
     }
     if is_err {
         *state.turn_had_error = true;
+    }
+    if output.contains("saved to ") {
+        if let Some(sd) = ctx.cfg.session_dir.as_deref() {
+            if crate::agent::transcript::mark_expired_session_outputs(state.messages, sd) > 0 {
+                *state.history_mutated = true;
+            }
+        }
     }
     (ctx.on_event)(&AgentEvent::ToolResult {
         n: ctx.turn,

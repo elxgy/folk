@@ -163,12 +163,28 @@ pub fn load_or_init_messages_with_attachments(
         && attachments.is_empty()
         && messages
             .last()
-            .map(|m| m.get_str("role") == Some("user") && m.get_str("content") == Some(user.as_str()))
-            .unwrap_or(false);
+            .is_some_and(|m| matches_retry_user_message(m, &user));
     if !already_last {
         messages.push(crate::agent::build_user_message(&user, attachments));
     }
     messages
+}
+
+fn matches_retry_user_message(message: &Value, user: &str) -> bool {
+    if message.get_str("role") != Some("user") {
+        return false;
+    }
+    if message.get_str("content") == Some(user) {
+        return true;
+    }
+    if crate::agent::attachments::content_text_only(message) == user {
+        return true;
+    }
+    if crate::agent::attachments::message_display_line(message) == user {
+        return true;
+    }
+    let (badges, visible_text) = crate::agent::attachments::extract_display_parts(message);
+    !badges.is_empty() && visible_text == user.trim()
 }
 
 fn is_legacy_folk_prompt(content: &str) -> bool {
@@ -398,6 +414,42 @@ mod tests {
         let retried = load_or_init_messages(&tx, &dir, "second".into(), true);
         assert_eq!(retried.len(), with_user.len());
         with_user.clear();
+
+        // Multimodal trailing user prompt (text + image) must not duplicate on retry
+        // whether retried by plain text or by UI display line, while a different prompt still appends.
+        let multimodal = Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            (
+                "content".into(),
+                Value::arr(vec![
+                    Value::obj(vec![
+                        ("type".into(), Value::str("text")),
+                        ("text".into(), Value::str("describe photo")),
+                    ]),
+                    Value::obj(vec![
+                        ("type".into(), Value::str("folk_image")),
+                        ("name".into(), Value::str("photo.png")),
+                        ("mime".into(), Value::str("image/png")),
+                        ("path".into(), Value::str("/tmp/photo.png")),
+                    ]),
+                ]),
+            ),
+        ]);
+        let mm_rows = [m1[0].to_json(), multimodal.to_json()];
+        fs::write(&tx, mm_rows.join("\n")).unwrap();
+        let retried_mm = load_or_init_messages(&tx, &dir, "describe photo".into(), true);
+        assert_eq!(retried_mm.len(), 2);
+        assert_eq!(crate::agent::attachments::count_message_images(&retried_mm[1]), 1);
+        let retried_display = load_or_init_messages(
+            &tx,
+            &dir,
+            "[IMG photo.png]\ndescribe photo".into(),
+            true,
+        );
+        assert_eq!(retried_display.len(), 2);
+        assert_eq!(crate::agent::attachments::count_message_images(&retried_display[1]), 1);
+        let retried_different = load_or_init_messages(&tx, &dir, "another prompt".into(), true);
+        assert_eq!(retried_different.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

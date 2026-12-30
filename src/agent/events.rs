@@ -35,6 +35,12 @@ pub enum AgentEvent {
     Reasoning {
         text: String,
     },
+    Notice {
+        detail: String,
+    },
+    Pruned {
+        detail: String,
+    },
     Compaction {
         ok: bool,
         detail: String,
@@ -43,6 +49,7 @@ pub enum AgentEvent {
         n: usize,
         context_tokens: usize,
         context_measured: bool,
+        last_prompt_tokens: Option<usize>,
         breakdown: super::ContextBreakdown,
         prompt_tokens: usize,
         completion_tokens: usize,

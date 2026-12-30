@@ -120,6 +120,9 @@ fn parse_args() -> Result<(Config, Vec<String>, Option<PathBuf>, bool, bool, boo
 
 fn cli_events(ev: &agent::AgentEvent) {
     match ev {
+        agent::AgentEvent::Notice { detail } | agent::AgentEvent::Pruned { detail } => {
+            eprintln!("folk: {detail}");
+        }
         agent::AgentEvent::Compaction { ok, detail } => {
             if !*ok { eprintln!("folk: {}", detail); }
         }

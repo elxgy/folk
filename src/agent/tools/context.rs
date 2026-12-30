@@ -10,8 +10,6 @@ use std::path::Path;
 const PRUNE_MIN_CHARS: usize = 1500;
 const MANUAL_PRUNE_MIN_CHARS: usize = 400;
 const PRUNE_MAX_SUMMARY_CHARS: usize = 1200;
-const MAX_OUTPUT_ARCHIVES: usize = 128;
-const MAX_OUTPUT_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const PRUNED_PREFIX: &str = "[Pruned earlier tool output]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,16 +209,44 @@ fn conversation_ended_with_final_reply(messages: &[Value]) -> bool {
     !has_calls
 }
 
-fn extract_spill_hint(content: &str) -> Option<String> {
+fn extract_spill_hint(content: &str, session_dir: Option<&Path>) -> Option<String> {
+    for needle in [
+        "saved output expired (removed by retention): ",
+        "saved output expired: ",
+        "expired (removed by retention): ",
+    ] {
+        if let Some(idx) = content.find(needle) {
+            if needle == "expired (removed by retention): "
+                && !content[..idx].contains("full extracted content")
+            {
+                continue;
+            }
+            let rest = &content[idx + needle.len()..];
+            let end = rest.find([']', ')', '\n']).unwrap_or(rest.len());
+            let path = rest[..end].trim();
+            if !path.is_empty() {
+                return Some(format!(
+                    "(saved output expired (removed by retention): {path})"
+                ));
+            }
+        }
+    }
     for needle in ["full output saved to ", "saved to "] {
         if let Some(idx) = content.find(needle) {
             if needle == "saved to " && !content[..idx].contains("full extracted content") {
                 continue;
             }
             let rest = &content[idx + needle.len()..];
-            let end = rest.find([']', ')']).unwrap_or(rest.len());
+            let end = rest.find([']', ')', '\n']).unwrap_or(rest.len());
             let path = rest[..end].trim();
             if !path.is_empty() {
+                if let Some(sd) = session_dir {
+                    if crate::agent::transcript::is_expired_session_output(path, sd) {
+                        return Some(format!(
+                            "(saved output expired (removed by retention): {path})"
+                        ));
+                    }
+                }
                 return Some(format!("(full output saved to {path})"));
             }
         }
@@ -242,7 +268,7 @@ enum ReadTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TerminalFamily {
-    GitStatus,
+    GitStatus(String),
     GitDiff(String),
     DirList(String),
     BuildTest(String),
@@ -315,12 +341,10 @@ fn parse_bash_classification(raw_cmd: &str) -> (Option<ReadTarget>, TerminalFami
                     i += 1;
                 }
                 if paths.len() == 1 && !paths[0].is_empty() {
-                    let slice_key = if matches!(head, "cat" | "nl" | "bat") {
-                        paths[0].to_string()
-                    } else {
-                        format!("{head}:{}", paths[0])
-                    };
-                    read_target = Some(ReadTarget::File(slice_key));
+                    // Treat a read as superseded only when the complete command
+                    // is repeated. Different head/tail limits or numbered output
+                    // can expose different evidence from the same file.
+                    read_target = Some(ReadTarget::File(norm.clone()));
                 }
             }
             "sed" => {
@@ -329,19 +353,24 @@ fn parse_bash_classification(raw_cmd: &str) -> (Option<ReadTarget>, TerminalFami
                     .iter()
                     .skip(1)
                     .any(|t| *t == "-i" || t.starts_with("-i") || *t == "--in-place");
-                if !is_inplace && tokens.len() >= 3 {
-                    if let Some(last) = tokens.last() {
-                        if !last.starts_with('-') && !last.contains('\'') && !last.contains('"') {
-                            read_target = Some(ReadTarget::File(format!("sed:{last}")));
-                        }
-                    }
+                if !is_inplace
+                    && tokens.len() >= 3
+                    && tokens
+                        .last()
+                        .is_some_and(|last| {
+                            !last.starts_with('-') && !last.contains('\'') && !last.contains('"')
+                        })
+                {
+                    // Keep the sed expression and flags in the identity so
+                    // disjoint slices of one file remain independently useful.
+                    read_target = Some(ReadTarget::File(norm.clone()));
                 }
             }
             _ => {}
         }
     }
 
-    let family = if head == "git" {
+    let family = if head == "git" && !has_shell_ops && !cmd.contains('|') {
         let mut gi = 1usize;
         while gi < tokens.len() && tokens[gi].starts_with('-') {
             if matches!(tokens[gi], "-C" | "-c") {
@@ -351,29 +380,16 @@ fn parse_bash_classification(raw_cmd: &str) -> (Option<ReadTarget>, TerminalFami
             }
         }
         match tokens.get(gi).copied() {
-            Some("status") => TerminalFamily::GitStatus,
-            Some("diff") => {
-                let target = tokens[gi + 1..]
-                    .iter()
-                    .filter(|t| !t.starts_with('-'))
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                TerminalFamily::GitDiff(target)
-            }
+            Some("status") => TerminalFamily::GitStatus(norm),
+            Some("diff") => TerminalFamily::GitDiff(norm),
             _ => TerminalFamily::ExactCmd(norm),
         }
-    } else if matches!(head, "ls" | "tree" | "find") && !has_shell_ops {
-        let target = tokens[1..]
-            .iter()
-            .filter(|t| !t.starts_with('-'))
-            .take(2)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
-        TerminalFamily::DirList(format!("{head}:{target}"))
+    } else if matches!(head, "ls" | "tree" | "find") && !has_shell_ops && !cmd.contains('|') {
+        TerminalFamily::DirList(norm)
     } else if let Some(bt) = detect_build_test_family(&low, &tokens) {
-        TerminalFamily::BuildTest(bt)
+        // A successful check only resolves a prior failure when its full
+        // invocation matches. `cargo test -p parser` says nothing about `gui`.
+        TerminalFamily::BuildTest(format!("{bt}|{norm}"))
     } else {
         TerminalFamily::ExactCmd(norm)
     };
@@ -500,8 +516,13 @@ fn collect_tool_call_metas(messages: &[Value]) -> HashMap<String, ToolCallMeta> 
                         .and_then(|v| v.get_str("cursor"))
                         .unwrap_or("")
                         .trim();
+                    let max_f = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_num("max_files"))
+                        .map(|n| n as usize)
+                        .unwrap_or(0);
                     ToolKind::RepoMap {
-                        key: format!("{mode}|{p}|{q}|{start}|{max_l}|{cursor}"),
+                        key: format!("{mode}|{p}|{q}|{start}|{max_l}|{cursor}|{max_f}"),
                     }
                 }
                 "web_search" => ToolKind::WebSearch {
@@ -840,9 +861,18 @@ fn summarize_edit_diff(path: &str, body: &str) -> String {
 fn summarize_unresolved_error(body: &str, max_chars: usize) -> String {
     let mut err_lines: Vec<String> = Vec::new();
     let mut used = 0usize;
+    let first_detail = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("exit code:"));
+    if let Some(line) = first_detail {
+        let clipped = short_cmd(line, 180);
+        used = clipped.chars().count() + 1;
+        err_lines.push(clipped);
+    }
     for line in body.lines() {
         let t = line.trim();
-        if t.is_empty() {
+        if t.is_empty() || first_detail == Some(t) {
             continue;
         }
         let low = t.to_ascii_lowercase();
@@ -912,8 +942,9 @@ fn archive_full_output(
         .take(40)
         .collect();
     let revision = crate::agent::transcript::fnv1a64(orig.as_bytes());
-    let path = outputs_dir.join(format!("pruned_{safe_id}_{idx}_{revision:016x}.txt"));
-    match fs::File::create_new(&path) {
+    let preferred = outputs_dir.join(format!("pruned_{safe_id}_{idx}_{revision:016x}.txt"));
+    let path = crate::agent::bash::reserve_spill_path(&preferred)?;
+    match fs::OpenOptions::new().write(true).truncate(true).open(&path) {
         Ok(mut file) => {
             use std::io::Write;
             if file
@@ -925,17 +956,16 @@ fn archive_full_output(
                 return None;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::read(&path).ok()? != orig.as_bytes() {
-                return None;
-            }
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return None;
         }
-        Err(_) => return None,
     }
-    crate::agent::transcript::prune_old_dir_files(
+    crate::agent::transcript::prune_output_files_keeping(
         &outputs_dir,
-        MAX_OUTPUT_ARCHIVES,
-        MAX_OUTPUT_ARCHIVE_BYTES,
+        crate::agent::transcript::MAX_OUTPUT_ARCHIVES,
+        crate::agent::transcript::MAX_OUTPUT_ARCHIVE_BYTES,
+        Some(&path),
     );
     Some(format!("(full output saved to {})", path.display()))
 }
@@ -1004,10 +1034,10 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                         latest_read.insert(format!("f:{p}"), i);
                     }
                 }
-                let fkey = family_key(family);
-                latest_family.insert(fkey.clone(), i);
-                if let TerminalFamily::BuildTest(bt) = family {
-                    if !is_err {
+                if !is_err {
+                    let fkey = family_key(family);
+                    latest_family.insert(fkey, i);
+                    if let TerminalFamily::BuildTest(bt) = family {
                         latest_passing_build.insert(bt.clone(), i);
                     }
                 }
@@ -1049,7 +1079,7 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let meta = call_id.as_deref().and_then(|cid| metas.get(cid));
-        let spill_hint = extract_spill_hint(orig_raw);
+        let spill_hint = extract_spill_hint(orig_raw, None);
         let is_older = idx < cutoff;
 
         let decision: Option<(String, PruneCategory)> = match meta.map(|x| &x.kind) {
@@ -1082,7 +1112,7 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                             .is_some_and(|&latest| latest > idx),
                         _ => latest_family
                             .get(&family_key(family))
-                            .is_some_and(|&latest| latest > idx && !is_err),
+                            .is_some_and(|&latest| latest > idx),
                     };
                     let superseded_by_newer = latest_family
                         .get(&family_key(family))
@@ -1292,7 +1322,7 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                 replacement.push('\n');
                 replacement.push_str(&hint);
             }
-        } else if orig_chars >= 600 {
+        } else if orig_chars >= 400 {
             needs_archive = true;
         }
 
@@ -1316,7 +1346,7 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
 
 fn family_key(f: &TerminalFamily) -> String {
     match f {
-        TerminalFamily::GitStatus => "git:status".into(),
+        TerminalFamily::GitStatus(s) => format!("git:status:{s}"),
         TerminalFamily::GitDiff(t) => format!("git:diff:{t}"),
         TerminalFamily::DirList(t) => format!("dir:{t}"),
         TerminalFamily::BuildTest(t) => format!("bt:{t}"),
@@ -1340,6 +1370,9 @@ pub fn smart_prune_messages(
     level: PruneLevel,
     session_dir: Option<&Path>,
 ) -> PruneReport {
+    if let Some(sd) = session_dir {
+        crate::agent::transcript::mark_expired_session_outputs(messages, sd);
+    }
     let plan = plan_smart_prunes(messages, level);
     let mut report = PruneReport::default();
     for item in plan {
@@ -1383,6 +1416,9 @@ pub fn smart_prune_messages(
                 }
             }
         }
+    }
+    if let Some(sd) = session_dir {
+        crate::agent::transcript::mark_expired_session_outputs(messages, sd);
     }
     report
 }
@@ -1524,7 +1560,7 @@ pub(crate) fn auto_prune_stale_tool_outputs(
             continue;
         }
         let mut replacement = summarize_generic_bulky(&orig, 320, 240);
-        if let Some(hint) = extract_spill_hint(&orig) {
+        if let Some(hint) = extract_spill_hint(&orig, None) {
             if !replacement.contains(&hint) {
                 replacement.push('\n');
                 replacement.push_str(&hint);
@@ -1662,7 +1698,7 @@ pub(crate) fn handle_context_prune(
         }
         let mut summary: String = summary_raw.chars().take(PRUNE_MAX_SUMMARY_CHARS).collect();
         let original = messages[obs.idx].get_str("content").unwrap_or("");
-        if let Some(hint) = extract_spill_hint(original) {
+        if let Some(hint) = extract_spill_hint(original, session_dir) {
             if !summary.contains(&hint) {
                 summary.push('\n');
                 summary.push_str(&hint);
@@ -1707,6 +1743,9 @@ pub(crate) fn handle_context_prune(
             format!("error: no observations pruned ({})", notes.join("; "))
         };
         return (msg, false);
+    }
+    if let Some(sd) = session_dir {
+        crate::agent::transcript::mark_expired_session_outputs(messages, sd);
     }
     let mut out = format!("pruned {applied} tool output(s), saved ~{saved} tokens");
     if !notes.is_empty() {

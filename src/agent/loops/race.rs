@@ -805,6 +805,7 @@ pub(super) fn run_race_loop(
         n: 1,
         context_tokens: ctx_now,
         context_measured: false,
+        last_prompt_tokens: None,
         breakdown,
         prompt_tokens: total_in,
         completion_tokens: total_out,

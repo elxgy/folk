@@ -98,5 +98,5 @@ pub use tools::{
     write_searxng_settings, ContextBreakdown, PruneLevel, PruneReport, SearchResult,
     SearxngStatus, DEFAULT_SEARXNG_PORT, DEFAULT_SEARXNG_URL,
 };
-pub use transcript::compact_messages;
+pub use transcript::{compact_messages, compact_messages_if_needed};
 pub use transcript::write_transcript;

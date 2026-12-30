@@ -29,7 +29,7 @@ use analyst::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1057,6 +1057,17 @@ pub fn run_goal_loop(
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
         let briefing = build_iteration_briefing(&state, cfg, &change_summary, &pending_steers);
+        let briefing_accepted = AtomicBool::new(false);
+        let pass_event = |event: &AgentEvent| {
+            if matches!(event, AgentEvent::Turn { .. })
+                && !briefing_accepted.swap(true, Ordering::Relaxed)
+            {
+                for text in &pending_steers {
+                    on_event(&AgentEvent::Steer { text: text.clone() });
+                }
+            }
+            on_event(event);
+        };
         // Clear one-shot Oracle unblock advice once handed to the builder.
         state.oracle_advice = None;
 
@@ -1096,7 +1107,7 @@ pub fn run_goal_loop(
             let (res, _tools, ans) = run_pass_with_stats_opts(
                 &pass_cfg,
                 pass_initial.clone(),
-                on_event,
+                &pass_event,
                 pass_hooks,
                 true,
             );

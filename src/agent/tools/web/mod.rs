@@ -374,8 +374,12 @@ fn spill_web_output(
 ) -> Option<String> {
     let dir = session_dir?.join("outputs");
     fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("t{:03}_c{:02}_web.md", turn, call_idx + 1));
-    fs::write(&path, content).ok()?;
+    let preferred = dir.join(format!("t{:03}_c{:02}_web.md", turn, call_idx + 1));
+    let path = crate::agent::bash::reserve_spill_path(&preferred)?;
+    if !crate::agent::bash::write_reserved_spill(&path, content) {
+        return None;
+    }
+    crate::agent::bash::prune_spill_directory(&path);
     Some(path.display().to_string())
 }
 
@@ -900,6 +904,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn validate_web_url_enforces_http_https_and_blocks_metadata() {
@@ -970,6 +975,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_web_spills_keep_distinct_saved_results() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let session = std::env::temp_dir().join(format!(
+            "folk-webspill-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let first = spill_web_output(Some(&session), 1, 0, "FIRST_WEB_ARCHIVE_MARKER")
+            .expect("first archive path");
+        let second = spill_web_output(Some(&session), 1, 0, "SECOND_WEB_ARCHIVE_MARKER")
+            .expect("second archive path");
+
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "FIRST_WEB_ARCHIVE_MARKER");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "SECOND_WEB_ARCHIVE_MARKER");
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
     fn web_fetch_reads_local_http_html_and_spills_when_truncated() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1006,8 +1032,16 @@ mod tests {
         assert!(out.contains("<untrusted_web_content url="));
         assert!(out.contains("</untrusted_web_content>"));
         assert!(out.contains("Needle value 42."));
-        assert!(out.contains("t001_c01_web.md"));
-        assert!(session.join("outputs/t001_c01_web.md").is_file());
+        let saved_path = out
+            .split("saved to ")
+            .nth(1)
+            .expect("web archive path")
+            .split(']')
+            .next()
+            .unwrap()
+            .trim();
+        assert!(saved_path.contains("t001_c01_web_"));
+        assert!(Path::new(saved_path).is_file());
         let _ = fs::remove_dir_all(&session);
     }
 

@@ -17,14 +17,48 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_HISTORY_ARCHIVES: usize = 32;
 const MAX_HISTORY_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT_ARCHIVES: usize = 128;
+pub(crate) const MAX_OUTPUT_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn prune_old_dir_files(dir: &std::path::Path, max_files: usize, max_bytes: u64) {
+    let _ = prune_dir_files_matching(dir, max_files, max_bytes, None, |_| true);
+}
+
+#[cfg(test)]
+pub(crate) fn prune_output_files(
+    dir: &std::path::Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Vec<std::path::PathBuf> {
+    prune_output_files_keeping(dir, max_files, max_bytes, None)
+}
+
+pub(crate) fn prune_output_files_keeping(
+    dir: &std::path::Path,
+    max_files: usize,
+    max_bytes: u64,
+    keep: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    prune_dir_files_matching(dir, max_files, max_bytes, keep, is_managed_output_file)
+}
+
+pub(crate) fn prune_dir_files_matching(
+    dir: &std::path::Path,
+    max_files: usize,
+    max_bytes: u64,
+    keep: Option<&std::path::Path>,
+    should_prune: impl Fn(&std::path::Path) -> bool,
+) -> Vec<std::path::PathBuf> {
     let Ok(rd) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
     let mut total_bytes = 0u64;
     for entry in rd.flatten() {
+        let path = entry.path();
+        if !should_prune(&path) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -34,22 +68,201 @@ pub(crate) fn prune_old_dir_files(dir: &std::path::Path, max_files: usize, max_b
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         let len = meta.len();
         total_bytes = total_bytes.saturating_add(len);
-        entries.push((mtime, len, entry.path()));
+        entries.push((mtime, len, path));
     }
     if entries.len() <= max_files && total_bytes <= max_bytes {
-        return;
+        return Vec::new();
     }
-    entries.sort_by_key(|(mtime, _, _)| *mtime);
+    entries.sort_by(|(mt_a, _, p_a), (mt_b, _, p_b)| mt_a.cmp(mt_b).then_with(|| p_a.cmp(p_b)));
+    let keep_name = keep.and_then(|p| p.file_name());
     let mut remaining = entries.len();
+    let mut removed = Vec::new();
     for (_, len, path) in entries {
         if remaining <= max_files && total_bytes <= max_bytes {
             break;
         }
+        if keep_name.is_some() && path.file_name() == keep_name {
+            continue;
+        }
         if fs::remove_file(&path).is_ok() {
             remaining = remaining.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(len);
+            removed.push(path);
         }
     }
+    removed
+}
+
+pub(crate) fn is_managed_output_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    if ext == "txt" && stem.starts_with("pruned_") {
+        return true;
+    }
+    if !matches!(ext, "txt" | "md") {
+        return false;
+    }
+    let Some(turn_and_call) = stem.strip_prefix('t') else {
+        return false;
+    };
+    let Some((turn, call)) = turn_and_call.split_once("_c") else {
+        return false;
+    };
+    let call_digits = call.chars().take_while(char::is_ascii_digit).count();
+    !turn.is_empty()
+        && turn.chars().all(|ch| ch.is_ascii_digit())
+        && call_digits > 0
+        && (call_digits == call.len() || call.as_bytes().get(call_digits) == Some(&b'_'))
+}
+
+fn is_expired_session_output_in(
+    raw_path: &str,
+    outputs_dir: &std::path::Path,
+    canon_out: Option<&std::path::Path>,
+) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("outputs/") {
+        outputs_dir.join(rest)
+    } else if path.is_absolute() {
+        let in_outputs = path.starts_with(outputs_dir)
+            || canon_out.is_some_and(|co| path.starts_with(co))
+            || canon_out.is_some_and(|co| {
+                path.parent()
+                    .and_then(|par| fs::canonicalize(par).ok())
+                    .is_some_and(|cp| cp.starts_with(co))
+            });
+        if !in_outputs {
+            return false;
+        }
+        path.to_path_buf()
+    } else {
+        return false;
+    };
+    is_managed_output_file(&candidate) && !candidate.is_file()
+}
+
+pub(crate) fn is_expired_session_output(raw_path: &str, session_dir: &std::path::Path) -> bool {
+    let outputs_dir = session_dir.join("outputs");
+    let canon_out = fs::canonicalize(&outputs_dir).ok();
+    is_expired_session_output_in(raw_path, &outputs_dir, canon_out.as_deref())
+}
+
+fn rewrite_expired_output_refs_in(
+    content: &str,
+    outputs_dir: &std::path::Path,
+    canon_out: Option<&std::path::Path>,
+) -> Option<String> {
+    if !content.contains("saved to ") {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while cursor < content.len() {
+        let rest = &content[cursor..];
+        let next_full = rest.find("full output saved to ");
+        let next_web = rest.find("[full extracted content (");
+        let pick = match (next_full, next_web) {
+            (Some(a), Some(b)) if a <= b => Some((a, false)),
+            (Some(_), Some(b)) => Some((b, true)),
+            (Some(a), None) => Some((a, false)),
+            (None, Some(b)) => Some((b, true)),
+            (None, None) => None,
+        };
+        let Some((rel_pos, is_web)) = pick else {
+            out.push_str(rest);
+            break;
+        };
+        let abs_pos = cursor + rel_pos;
+        out.push_str(&content[cursor..abs_pos]);
+        if !is_web {
+            let needle = "full output saved to ";
+            let path_start = abs_pos + needle.len();
+            let tail = &content[path_start..];
+            let end_rel = tail.find([']', ')', '\n']).unwrap_or(tail.len());
+            let trimmed = tail[..end_rel].trim();
+            if is_expired_session_output_in(trimmed, outputs_dir, canon_out) {
+                out.push_str("saved output expired (removed by retention): ");
+                out.push_str(trimmed);
+                changed = true;
+            } else {
+                out.push_str(&content[abs_pos..path_start + end_rel]);
+            }
+            cursor = path_start + end_rel;
+        } else {
+            let prefix = "[full extracted content (";
+            let tail = &content[abs_pos..];
+            if let Some(close_rel) = tail.find([']', '\n']) {
+                if tail.as_bytes()[close_rel] == b']' {
+                    let bracket_inner = &tail[..close_rel];
+                    if let Some(saved_rel) = bracket_inner.find(" saved to ") {
+                        let trimmed = bracket_inner[saved_rel + " saved to ".len()..].trim();
+                        if is_expired_session_output_in(trimmed, outputs_dir, canon_out) {
+                            out.push_str(&bracket_inner[..saved_rel]);
+                            out.push_str(" expired (removed by retention): ");
+                            out.push_str(trimmed);
+                            out.push(']');
+                            changed = true;
+                            cursor = abs_pos + close_rel + 1;
+                            continue;
+                        }
+                    }
+                    out.push_str(&tail[..close_rel + 1]);
+                    cursor = abs_pos + close_rel + 1;
+                    continue;
+                }
+            }
+            out.push_str(prefix);
+            cursor = abs_pos + prefix.len();
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Mark any transcript references to managed session output files that have
+/// already been removed by retention so the model sees explicit expiration
+/// notices rather than stale links.
+pub(crate) fn mark_expired_session_outputs(
+    messages: &mut [Value],
+    session_dir: &std::path::Path,
+) -> usize {
+    let outputs_dir = session_dir.join("outputs");
+    let canon_out = fs::canonicalize(&outputs_dir).ok();
+    let mut updated = 0usize;
+    for msg in messages.iter_mut() {
+        if msg.get_str("role") != Some("tool") {
+            continue;
+        }
+        let Some(content) = msg.get_str("content") else {
+            continue;
+        };
+        let Some(rewritten) =
+            rewrite_expired_output_refs_in(content, &outputs_dir, canon_out.as_deref())
+        else {
+            continue;
+        };
+        if let Value::Obj(ref mut pairs) = msg {
+            if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
+                *val = Value::str(rewritten);
+                updated += 1;
+            }
+        }
+    }
+    updated
 }
 
 fn persist_messages(
@@ -404,6 +617,18 @@ pub fn compact_messages(
     instructions: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    compact_messages_if_needed(cfg, client, messages, window, instructions, cancel)
+        .map(|detail| detail.unwrap_or_else(|| "nothing older to compact".into()))
+}
+
+pub fn compact_messages_if_needed(
+    cfg: &Config,
+    client: &Client,
+    messages: &mut Vec<Value>,
+    window: usize,
+    instructions: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<String>, String> {
     compact_messages_with_keep(cfg, client, messages, window, instructions, None, cancel)
 }
 
@@ -415,9 +640,9 @@ pub(crate) fn compact_messages_with_keep(
     instructions: Option<&str>,
     keep_override: Option<usize>,
     cancel: Option<&AtomicBool>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if messages.len() <= 2 {
-        return Ok("nothing older to compact".into());
+        return Ok(None);
     }
     let budget = ContextBudget::new(cfg, window);
     let keep_tokens = if let Some(k) = keep_override {
@@ -429,7 +654,7 @@ pub(crate) fn compact_messages_with_keep(
     };
     let groups = partition_groups(messages);
     if groups.len() <= 1 {
-        return Ok("nothing older to compact".into());
+        return Ok(None);
     }
 
     let layout = WireLayout::for_messages(messages);
@@ -451,11 +676,11 @@ pub(crate) fn compact_messages_with_keep(
         split_group_idx = gi;
     }
     if split_group_idx == 0 {
-        return Ok("nothing older to compact".into());
+        return Ok(None);
     }
     let split_idx = groups[split_group_idx].0;
     if split_idx <= 1 {
-        return Ok("nothing older to compact".into());
+        return Ok(None);
     }
 
     let before_tokens: usize = (0..messages.len())
@@ -624,7 +849,7 @@ pub(crate) fn compact_messages_with_keep(
     eprintln!("folk: {}", detail);
 
     *messages = new_messages;
-    Ok(detail)
+    Ok(Some(detail))
 }
 
 pub(crate) fn compact(
@@ -633,8 +858,8 @@ pub(crate) fn compact(
     messages: &mut Vec<Value>,
     window: usize,
     cancel: Option<&AtomicBool>,
-) -> Result<String, String> {
-    compact_messages(cfg, client, messages, window, None, cancel)
+) -> Result<Option<String>, String> {
+    compact_messages_if_needed(cfg, client, messages, window, None, cancel)
 }
 
 #[cfg(test)]
@@ -644,6 +869,142 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn output_retention_ignores_unmanaged_and_temporary_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-output-retention-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let managed_a = dir.join("t001_c01_1_10_1.txt");
+        let managed_b = dir.join("pruned_call_2_deadbeef.txt");
+        let unrelated = dir.join("notes.txt");
+        let temporary = dir.join("t001_c02_1_11_2.folk-123-4.tmp");
+        for path in [&managed_a, &managed_b, &unrelated, &temporary] {
+            fs::write(path, "retention fixture").unwrap();
+        }
+
+        prune_output_files(&dir, 1, u64::MAX);
+
+        let managed_count = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| is_managed_output_file(&entry.path()))
+            .count();
+        assert_eq!(managed_count, 1);
+        assert!(unrelated.exists());
+        assert!(temporary.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_retention_never_evicts_kept_file_and_returns_removed_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-output-retention-keep-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("t001_c01_1_10_1.txt");
+        let newest = dir.join("t001_c01_1_10_2.txt");
+        fs::write(&older, "x".repeat(64)).unwrap();
+        fs::write(&newest, "y".repeat(256)).unwrap();
+
+        let removed = prune_output_files_keeping(&dir, 1, 100, Some(&newest));
+        assert_eq!(removed, vec![older.clone()]);
+        assert!(!older.exists());
+        assert!(newest.exists(), "kept newest spill must not be immediately evicted");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_expired_session_outputs_rewrites_only_missing_managed_links() {
+        let session = std::env::temp_dir().join(format!(
+            "folk-expired-mark-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outputs = session.join("outputs");
+        fs::create_dir_all(&outputs).unwrap();
+        let live_bash = outputs.join("t002_c01_1_20_2.txt");
+        let gone_bash = outputs.join("t001_c01_1_10_1.txt");
+        let gone_web = outputs.join("t001_c01_web_1_11_2.md");
+        let gone_pruned = outputs.join("pruned_c1_3_0123456789abcdef_1_12_3.txt");
+        fs::write(&live_bash, "still present").unwrap();
+
+        let mut messages = vec![
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("c1")),
+                (
+                    "content".into(),
+                    Value::str(format!(
+                        "head\n... [omitted 5000 chars; full output saved to {}] ...\ntail",
+                        gone_bash.display()
+                    )),
+                ),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("c2")),
+                (
+                    "content".into(),
+                    Value::str(format!(
+                        "body\n[full extracted content (5000 chars) saved to {}]\n---\n[tool output truncated; full output saved to {}]",
+                        gone_web.display(),
+                        live_bash.display()
+                    )),
+                ),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("c3")),
+                (
+                    "content".into(),
+                    Value::str(format!(
+                        "[Pruned earlier tool output]\nsummary\n(full output saved to {})",
+                        gone_pruned.display()
+                    )),
+                ),
+            ]),
+            Value::obj(vec![
+                ("role".into(), Value::str("tool")),
+                ("tool_call_id".into(), Value::str("c4")),
+                (
+                    "content".into(),
+                    Value::str("literal source line: full output saved to /tmp/unrelated.txt]"),
+                ),
+            ]),
+        ];
+
+        assert_eq!(mark_expired_session_outputs(&mut messages, &session), 3);
+        let c1 = messages[0].get_str("content").unwrap();
+        assert!(c1.contains("saved output expired (removed by retention):"));
+        assert!(c1.contains(&gone_bash.display().to_string()));
+        assert!(!c1.contains("full output saved to "));
+
+        let c2 = messages[1].get_str("content").unwrap();
+        assert!(c2.contains("expired (removed by retention):"));
+        assert!(c2.contains(&gone_web.display().to_string()));
+        assert!(
+            c2.contains(&format!("full output saved to {}", live_bash.display())),
+            "still-existing file must keep its live link: {c2}"
+        );
+
+        let c3 = messages[2].get_str("content").unwrap();
+        assert!(c3.contains("(saved output expired (removed by retention):"));
+        assert!(c3.contains(&gone_pruned.display().to_string()));
+
+        assert_eq!(
+            messages[3].get_str("content"),
+            Some("literal source line: full output saved to /tmp/unrelated.txt]")
+        );
+        // Second pass is idempotent.
+        assert_eq!(mark_expired_session_outputs(&mut messages, &session), 0);
+        let _ = fs::remove_dir_all(session);
+    }
 
     fn mock_summary_server(summary: &'static str) -> (Client, Arc<Mutex<String>>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
