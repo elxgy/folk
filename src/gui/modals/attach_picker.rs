@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_WORKSPACE_RESULTS: usize = 120;
-const MAX_DIR_ENTRIES: usize = 400;
+const MAX_DIR_ENTRIES: usize = 2_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AttachRow {
@@ -73,48 +73,42 @@ fn file_badge(path: &Path, size: Option<u64>) -> String {
     }
 }
 
-fn read_dir_entries(dir: &Path) -> Vec<AttachDirEntry> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
+fn dir_entry_matches(name: &str, query_lower: &str, show_hidden: bool) -> bool {
+    (show_hidden || !name.starts_with('.'))
+        && (query_lower.is_empty() || name.to_lowercase().contains(query_lower))
+}
+
+fn collect_dir_entries<I>(
+    entries: I,
+    query: &str,
+    show_hidden: bool,
+) -> (Vec<AttachDirEntry>, bool)
+where
+    I: IntoIterator<Item = AttachDirEntry>,
+{
+    let query = query.to_lowercase();
     let mut vis_dirs: Vec<AttachDirEntry> = Vec::new();
     let mut vis_files: Vec<AttachDirEntry> = Vec::new();
     let mut hid_dirs: Vec<AttachDirEntry> = Vec::new();
     let mut hid_files: Vec<AttachDirEntry> = Vec::new();
-    for entry in rd.flatten().take(2000) {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_hidden = name.starts_with('.');
-        let path = entry.path();
-        let meta = fs::metadata(&path).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size = (!is_dir).then(|| meta.as_ref().map(|m| m.len()).unwrap_or(0));
-        let item = AttachDirEntry {
-            name,
-            path,
-            is_dir,
-            size,
-        };
+    let mut matched = 0;
+    let mut truncated = false;
+    for item in entries {
+        if !dir_entry_matches(&item.name, &query, show_hidden) {
+            continue;
+        }
+        if matched == MAX_DIR_ENTRIES {
+            truncated = true;
+            break;
+        }
+        matched += 1;
+        let is_hidden = item.name.starts_with('.');
+        let is_dir = item.is_dir;
         match (is_hidden, is_dir) {
-            (false, true) => {
-                if vis_dirs.len() < MAX_DIR_ENTRIES {
-                    vis_dirs.push(item);
-                }
-            }
-            (false, false) => {
-                if vis_files.len() < MAX_DIR_ENTRIES {
-                    vis_files.push(item);
-                }
-            }
-            (true, true) => {
-                if hid_dirs.len() < 200 {
-                    hid_dirs.push(item);
-                }
-            }
-            (true, false) => {
-                if hid_files.len() < 200 {
-                    hid_files.push(item);
-                }
-            }
+            (false, true) => vis_dirs.push(item),
+            (false, false) => vis_files.push(item),
+            (true, true) => hid_dirs.push(item),
+            (true, false) => hid_files.push(item),
         }
     }
     let cmp = |a: &AttachDirEntry, b: &AttachDirEntry| {
@@ -131,7 +125,41 @@ fn read_dir_entries(dir: &Path) -> Vec<AttachDirEntry> {
     out.extend(hid_dirs);
     out.extend(vis_files);
     out.extend(hid_files);
-    out
+    (out, truncated)
+}
+
+fn read_dir_entries(
+    dir: &Path,
+    query: &str,
+    show_hidden: bool,
+) -> (Vec<AttachDirEntry>, bool) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (Vec::new(), false);
+    };
+    let query = query.to_lowercase();
+    let entries = rd.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !dir_entry_matches(&name, &query, show_hidden) {
+            return None;
+        }
+        let path = entry.path();
+        let meta = fs::metadata(&path).ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = (!is_dir).then(|| meta.as_ref().map(|m| m.len()).unwrap_or(0));
+        Some(AttachDirEntry {
+            name,
+            path,
+            is_dir,
+            size,
+        })
+    });
+    collect_dir_entries(entries, "", true)
+}
+
+fn ensure_selected_path(selected: &mut Vec<PathBuf>, path: &Path) {
+    if !selected.iter().any(|selected_path| selected_path == path) {
+        selected.push(path.to_path_buf());
+    }
 }
 
 fn short_path_label(path: &Path) -> String {
@@ -205,6 +233,7 @@ impl FolkApp {
         };
         self.attach_picker.dir_cache_key = None;
         self.attach_picker.dir_cache.clear();
+        self.attach_picker.dir_cache_truncated = false;
         self.any_modal_open = true;
     }
 
@@ -213,6 +242,7 @@ impl FolkApp {
         self.attach_picker.query.clear();
         self.attach_picker.selected.clear();
         self.attach_picker.sel = 0;
+        self.attach_picker.dir_cache_truncated = false;
         self.composer.want_focus = true;
         self.any_modal_open = self.has_any_modal();
     }
@@ -226,6 +256,7 @@ impl FolkApp {
         self.attach_picker.query.clear();
         self.attach_picker.sel = 0;
         self.attach_picker.dir_cache_key = None;
+        self.attach_picker.dir_cache_truncated = false;
     }
 
     pub(crate) fn attach_picker_toggle_path(&mut self, path: PathBuf) {
@@ -253,12 +284,30 @@ impl FolkApp {
         count
     }
 
-    fn ensure_attach_dir_cache(&mut self, dir: &Path) {
-        if self.attach_picker.dir_cache_key.as_deref() == Some(dir) {
+    fn ensure_attach_dir_cache(&mut self, dir: &Path, query: &str, show_hidden: bool) {
+        let key = (dir.to_path_buf(), query.to_string(), show_hidden);
+        if self.attach_picker.dir_cache_key.as_ref() == Some(&key) {
             return;
         }
-        self.attach_picker.dir_cache = read_dir_entries(dir);
-        self.attach_picker.dir_cache_key = Some(dir.to_path_buf());
+        let (entries, truncated) = read_dir_entries(dir, query, show_hidden);
+        self.attach_picker.dir_cache = entries;
+        self.attach_picker.dir_cache_truncated = truncated;
+        self.attach_picker.dir_cache_key = Some(key);
+    }
+
+    pub(crate) fn attach_picker_limit_notice(&self, rows_len: usize) -> Option<String> {
+        let has_project = !self.no_project_active && self.cfg.workdir.is_dir();
+        let browse_mode = self.attach_picker.browse_mode || !has_project;
+        let folder_view = browse_mode
+            || expand_user_path(&self.attach_picker.query, &self.cfg.workdir).is_some();
+        if self.attach_picker.dir_cache_truncated && rows_len >= MAX_DIR_ENTRIES && folder_view {
+            Some(format!(
+                "Showing up to {} entries. Search or refine the path to find others.",
+                crate::gui::theme::fmt_k(MAX_DIR_ENTRIES)
+            ))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn attach_picker_rows(&mut self) -> Vec<AttachRow> {
@@ -289,13 +338,12 @@ impl FolkApp {
                 }];
             }
             if direct.is_dir() {
-                self.ensure_attach_dir_cache(&direct);
                 let show_hidden = self.attach_picker.show_hidden;
+                self.ensure_attach_dir_cache(&direct, "", show_hidden);
                 return self
                     .attach_picker
                     .dir_cache
                     .iter()
-                    .filter(|e| show_hidden || !e.name.starts_with('.'))
                     .map(|e| AttachRow {
                         meta: if e.is_dir {
                             String::new()
@@ -315,13 +363,11 @@ impl FolkApp {
                 if parent.is_dir() {
                     let stem_low = stem.to_string_lossy().to_lowercase();
                     let want_dot = self.attach_picker.show_hidden || stem_low.starts_with('.');
-                    self.ensure_attach_dir_cache(parent);
+                    self.ensure_attach_dir_cache(parent, &stem_low, want_dot);
                     return self
                         .attach_picker
                         .dir_cache
                         .iter()
-                        .filter(|e| want_dot || !e.name.starts_with('.'))
-                        .filter(|e| e.name.to_lowercase().contains(&stem_low))
                         .map(|e| AttachRow {
                             meta: if e.is_dir {
                                 String::new()
@@ -341,8 +387,8 @@ impl FolkApp {
 
         if self.attach_picker.browse_mode || self.no_project_active {
             let cur = self.attach_picker.current_dir.clone();
-            self.ensure_attach_dir_cache(&cur);
             let show_hidden = self.attach_picker.show_hidden || q_low.starts_with('.');
+            self.ensure_attach_dir_cache(&cur, &q_low, show_hidden);
             let mut rows = Vec::new();
             if q_low.is_empty() {
                 if let Some(parent) = cur.parent() {
@@ -357,12 +403,6 @@ impl FolkApp {
                 }
             }
             for e in &self.attach_picker.dir_cache {
-                if !show_hidden && e.name.starts_with('.') {
-                    continue;
-                }
-                if !q_low.is_empty() && !e.name.to_lowercase().contains(&q_low) {
-                    continue;
-                }
                 rows.push(AttachRow {
                     meta: if e.is_dir {
                         String::new()
@@ -452,7 +492,7 @@ impl FolkRoot {
 
     pub(crate) fn scroll_attach_picker_to_sel(&self) {
         let row_h = f32::from(px(36.0));
-        let vp_h = f32::from(px(296.0));
+        let vp_h = f32::from(px((self.last_vh - 240.0).clamp(64.0, 296.0)));
         let sel = self.app.attach_picker.sel as f32;
         let top = sel * row_h;
         let bot = top + row_h;
@@ -674,17 +714,29 @@ impl FolkRoot {
             );
         }
 
-        // Scrollable result rows
-        let mut list = div().w_full().flex().flex_col().gap(px(2.0));
+        let limit_notice = self.app.attach_picker_limit_notice(rows.len());
+
+        // Scrollable result rows (direct children of `att-picker-scroll` so ScrollHandle
+        // tracks exact window-space bounds per row).
+        let mut scroller = div()
+            .id("att-picker-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_attach_picker)
+            .pr(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
         if rows.is_empty() {
             let empty_msg = if self.app.rp.file_index_pending && !browse_mode {
                 "Indexing workspace files…"
             } else {
                 "No matching files. Try another filter or switch to Folders."
             };
-            list = list.child(
+            scroller = scroller.child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .py(px(36.0))
                     .flex()
                     .items_center()
@@ -699,6 +751,7 @@ impl FolkRoot {
                 let is_checked =
                     !row.is_dir && self.app.attach_picker.selected.iter().any(|p| p == &row.path);
                 let is_attached = !row.is_dir
+                    && !already_attached_paths.is_empty()
                     && (already_attached_paths.contains(&row.path)
                         || fs::canonicalize(&row.path)
                             .ok()
@@ -710,6 +763,7 @@ impl FolkRoot {
                     .id(SharedString::from(format!("att-row-{ri}")))
                     .w_full()
                     .h(px(34.0))
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .rounded(px(t.r_ctrl))
                     .bg(if is_hi {
@@ -730,6 +784,7 @@ impl FolkRoot {
                             if is_dir {
                                 this.app.attach_picker_navigate(row_path.clone());
                             } else if ev.click_count >= 2 {
+                                ensure_selected_path(&mut this.app.attach_picker.selected, &row_path);
                                 this.app.attach_picker_commit_selected(Some(row_path.clone()));
                             } else {
                                 this.app.attach_picker_toggle_path(row_path.clone());
@@ -834,7 +889,7 @@ impl FolkRoot {
                     );
                 }
 
-                list = list.child(item);
+                scroller = scroller.child(item);
             }
         }
 
@@ -846,19 +901,13 @@ impl FolkRoot {
             "Attach".to_string()
         };
 
+        let body_h = (self.last_vh - if limit_notice.is_some() { 270.0 } else { 240.0 })
+            .clamp(64.0, 296.0);
         let body_scroll = div()
             .relative()
             .w_full()
-            .h(px(296.0))
-            .child(
-                div()
-                    .id("att-picker-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_attach_picker)
-                    .pr(px(6.0))
-                    .child(list),
-            )
+            .h(px(body_h))
+            .child(scroller)
             .when_some(
                 self.render_vscrollbar(ScrollbarTarget::AttachPicker, t, cx),
                 |d, sb| d.child(sb),
@@ -868,6 +917,7 @@ impl FolkRoot {
             .w_full()
             .pt(px(2.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -923,10 +973,350 @@ impl FolkRoot {
         if let Some(qb) = quick_bar {
             modal = modal.child(qb);
         }
+        if let Some(notice) = limit_notice {
+            modal = modal.child(
+                div()
+                    .id("att-limit-notice")
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(t.r_ctrl))
+                    .bg(with_alpha(t.warn, if t.is_light { 24 } else { 28 }))
+                    .text_size(px(T_CAPTION))
+                    .text_color(t.warn)
+                    .child(SharedString::from(notice)),
+            );
+        }
         modal
             .child(body_scroll)
             .child(hairline_h(t))
             .child(footer)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        collect_dir_entries, dir_entry_matches, ensure_selected_path, AttachDirEntry,
+        MAX_DIR_ENTRIES,
+    };
+    use crate::gui::app::FolkApp;
+    use crate::gui::persistence::TEST_SETTINGS_LOCK;
+    use crate::gui::root::{register_folk_keybindings, FolkRoot};
+    use crate::gui::theme::FolkAssets;
+    use folk::agent::Config;
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestApp};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn entry(name: impl Into<String>) -> AttachDirEntry {
+        let name = name.into();
+        AttachDirEntry {
+            path: PathBuf::from(&name),
+            name,
+            is_dir: false,
+            size: None,
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("folk-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn folder_filter_applies_before_result_cap() {
+        let entries = (0..MAX_DIR_ENTRIES)
+            .map(|i| entry(format!("unrelated-{i}")))
+            .chain(std::iter::once(entry("needle-after-cap")));
+
+        let matching_entries = entries
+            .filter(|item| dir_entry_matches(&item.name, "needle", false));
+        let (matches, truncated) = collect_dir_entries(matching_entries, "", true);
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "needle-after-cap");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn hidden_entries_do_not_consume_visible_cap() {
+        let entries = (0..MAX_DIR_ENTRIES)
+            .map(|i| entry(format!(".hidden-{i}")))
+            .chain(std::iter::once(entry("visible.txt")));
+
+        let (matches, truncated) = collect_dir_entries(entries, "", false);
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "visible.txt");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn folder_results_report_when_matching_entries_are_capped() {
+        let entries = (0..=MAX_DIR_ENTRIES).map(|i| entry(format!("match-{i}")));
+
+        let (matches, truncated) = collect_dir_entries(entries, "match", false);
+
+        assert_eq!(matches.len(), MAX_DIR_ENTRIES);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn double_click_selection_is_idempotent() {
+        let path = PathBuf::from("file.rs");
+        let mut selected = vec![path.clone()];
+
+        ensure_selected_path(&mut selected, &path);
+
+        assert_eq!(selected, vec![path]);
+    }
+
+    #[test]
+    fn attach_picker_double_click_with_multi_select_attaches_both_files() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_test_dir("att-dblclick");
+        let files_dir = base.join("files");
+        let sd = base.join("sess");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        let file_a = files_dir.join("alpha.rs");
+        let file_b = files_dir.join("beta.md");
+        fs::write(&file_a, "fn alpha() {}\n").unwrap();
+        fs::write(&file_b, "# Beta\n").unwrap();
+
+        let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+        let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+        cx.update(register_folk_keybindings);
+
+        let files_dir_open = files_dir.clone();
+        let mut window = cx.open_window(|_, cx| {
+            let mut app = FolkApp::new(Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                workdir: base.clone(),
+                session_dir: Some(sd.clone()),
+                ..Config::default()
+            });
+            app.demo.mode = true;
+            app.no_project_active = false;
+            app.open_attach_picker();
+            app.attach_picker_navigate(files_dir_open);
+            FolkRoot::from_app(app, cx)
+        });
+        window.draw();
+
+        // Rows in Folders mode: [0]="..", [1]="alpha.rs", [2]="beta.md".
+        let (pt_a, pt_b) = window.update(|root, _, _| {
+            let rows = root.app.attach_picker_rows();
+            let idx_a = rows.iter().position(|r| r.path == file_a).expect("row A");
+            let idx_b = rows.iter().position(|r| r.path == file_b).expect("row B");
+            let ba = root
+                .scroll_attach_picker
+                .bounds_for_item(idx_a)
+                .expect("bounds for row A");
+            let bb = root
+                .scroll_attach_picker
+                .bounds_for_item(idx_b)
+                .expect("bounds for row B");
+            (ba.center(), bb.center())
+        });
+
+        // Single-click A then single-click B so both A and B are checked.
+        window.simulate_click(pt_a, MouseButton::Left);
+        window.draw();
+        window.simulate_click(pt_b, MouseButton::Left);
+        window.draw();
+        window.update(|root, _, _| {
+            assert_eq!(root.app.attach_picker.selected, vec![file_a.clone(), file_b.clone()]);
+        });
+
+        // Double-click B (real 2-click sequence: click_count 1 then click_count 2).
+        // Even though click 1 fires first, click 2 must explicitly include B and attach BOTH A and B.
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: pt_b,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: pt_b,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        window.draw();
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: pt_b,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: pt_b,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        window.draw();
+
+        let a_canon = fs::canonicalize(&file_a).unwrap();
+        let b_canon = fs::canonicalize(&file_b).unwrap();
+        window.update(|root, _, _| {
+            assert!(
+                !root.app.attach_picker.open,
+                "double-click must commit and close picker"
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && root.app.composer.pending_attachments.len() < 2 {
+                root.app.poll_background();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                root.app.composer.pending_attachments.len(),
+                2,
+                "both checked files A and B must be attached"
+            );
+            let sources: Vec<PathBuf> = root
+                .app
+                .composer
+                .pending_attachment_sources
+                .values()
+                .cloned()
+                .collect();
+            assert!(sources.contains(&a_canon), "missing A in {sources:?}");
+            assert!(sources.contains(&b_canon), "missing B in {sources:?}");
+        });
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attach_picker_large_dir_filters_before_cap_and_surfaces_limit_notice() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = unique_test_dir("att-largedir");
+        let big_dir = base.join("many");
+        let sd = base.join("sess");
+        fs::create_dir_all(&big_dir).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        for i in 0..(MAX_DIR_ENTRIES + 4) {
+            fs::File::create(big_dir.join(format!("item-{i:04}.txt"))).unwrap();
+        }
+        let needle = big_dir.join("zzz-needle.txt");
+        fs::write(&needle, "found after cap\n").unwrap();
+
+        let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+        let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+        cx.update(register_folk_keybindings);
+
+        let big_dir_open = big_dir.clone();
+        let mut window = cx.open_window(|_, cx| {
+            let mut app = FolkApp::new(Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                workdir: base.clone(),
+                session_dir: Some(sd.clone()),
+                ..Config::default()
+            });
+            app.demo.mode = true;
+            app.no_project_active = false;
+            app.open_attach_picker();
+            app.attach_picker_navigate(big_dir_open);
+            FolkRoot::from_app(app, cx)
+        });
+        window.draw();
+
+        let truncated_scroll_top = window.update(|root, _, _| {
+            assert!(root.app.attach_picker.dir_cache_truncated);
+            assert_eq!(root.app.attach_picker.dir_cache.len(), MAX_DIR_ENTRIES);
+            let rows_len = root.scroll_attach_picker.children_count();
+            assert!(rows_len >= MAX_DIR_ENTRIES);
+            let notice = root
+                .app
+                .attach_picker_limit_notice(rows_len)
+                .expect("limit notice must be active when directory exceeds cap");
+            assert!(notice.contains("2,000"));
+            root.scroll_attach_picker.bounds().top()
+        });
+
+        // Filtering must scan all directory entries before hitting MAX_DIR_ENTRIES,
+        // find `zzz-needle.txt`, and clear the truncation notice banner.
+        window.update(|root, _, cx| {
+            root.app.attach_picker.query = "zzz-needle".into();
+            root.app.attach_picker.sel = 0;
+            cx.notify();
+        });
+        window.draw();
+
+        let needle_pt = window.update(|root, _, _| {
+            assert!(!root.app.attach_picker.dir_cache_truncated);
+            assert_eq!(root.app.attach_picker.dir_cache.len(), 1);
+            assert_eq!(root.app.attach_picker.dir_cache[0].name, "zzz-needle.txt");
+            assert_eq!(root.scroll_attach_picker.children_count(), 1);
+            assert!(root.app.attach_picker_limit_notice(1).is_none());
+            assert!(
+                root.scroll_attach_picker.bounds().top() < truncated_scroll_top,
+                "removing the truncation banner must shift the scroll viewport upward"
+            );
+            root.scroll_attach_picker
+                .bounds_for_item(0)
+                .expect("bounds for filtered needle row")
+                .center()
+        });
+
+        // Double-click the filtered match to verify end-to-end attachment.
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: needle_pt,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: needle_pt,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        window.draw();
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: needle_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: needle_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        window.draw();
+
+        let needle_canon = fs::canonicalize(&needle).unwrap();
+        window.update(|root, _, _| {
+            assert!(!root.app.attach_picker.open);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && root.app.composer.pending_attachments.is_empty() {
+                root.app.poll_background();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(root.app.composer.pending_attachments.len(), 1);
+            assert!(root
+                .app
+                .composer
+                .pending_attachment_sources
+                .values()
+                .any(|p| p == &needle_canon));
+        });
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

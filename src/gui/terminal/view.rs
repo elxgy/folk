@@ -459,7 +459,15 @@ impl FolkRoot {
             ))
             .shadow(popup_shadows(t))
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.app.close_inline_popups() {
+                        cx.notify();
+                    }
+                }),
+            );
 
         let mut need_sep = false;
         if let TerminalStatus::Exited(code) = status {
@@ -764,6 +772,7 @@ impl FolkRoot {
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        this.app.close_inline_popups();
                         window.focus(&this.terminal_focus_handle, cx);
                         let k = this.app.active_terminal_key();
                         let Some(bounds) = this.terminal_grid_bounds.get() else {

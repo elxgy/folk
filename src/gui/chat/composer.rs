@@ -388,8 +388,12 @@ impl FolkRoot {
             }
         } else if is_running && !self.app.composer.input.trim_start().starts_with('/') {
             let text = self.app.composer.input.trim_end().to_string();
+            if !self.app.composer.pending_attachments.is_empty()
+                || !self.app.steer_active_run(text.clone())
+            {
+                self.app.queue_followup(text);
+            }
             self.app.composer.input.clear();
-            self.app.steer_active_run(text);
             self.app.composer.want_focus = true;
         } else {
             self.app.submit();
@@ -472,6 +476,7 @@ impl FolkRoot {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 let next = !this.app.picker.open;
                                 this.app.close_all_popups();
                                 this.app.picker.open = next;
@@ -582,6 +587,7 @@ impl FolkRoot {
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
                                                 let next = !this.app.picker.open;
                                                 this.app.close_all_popups();
                                                 this.app.picker.open = next;
@@ -644,6 +650,7 @@ impl FolkRoot {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 let next = !this.app.picker.open;
                                 this.app.close_all_popups();
                                 this.app.picker.open = next;
@@ -1343,6 +1350,7 @@ impl FolkRoot {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             let next = !this.app.composer.stash_popup_open;
                             this.app.close_all_popups();
                             this.app.composer.stash_popup_open = next;
@@ -1376,7 +1384,8 @@ impl FolkRoot {
                 .p(px(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0));
+                .gap(px(2.0))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for (idx, txt) in self.app.composer.stashed_prompts.iter().enumerate() {
                 tray = tray.child(
                     div()
@@ -1427,6 +1436,9 @@ impl FolkRoot {
                                         cx.stop_propagation();
                                         if idx < this.app.composer.stashed_prompts.len() {
                                             this.app.composer.stashed_prompts.remove(idx);
+                                            if this.app.composer.stashed_prompts.is_empty() {
+                                                this.app.composer.stash_popup_open = false;
+                                            }
                                             let _ = save_settings(&this.app.settings_snapshot());
                                             cx.notify();
                                         }
@@ -1445,11 +1457,44 @@ impl FolkRoot {
     fn render_queued_chips(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sd = self.app.cfg.session_dir.as_ref()?;
         let run = self.app.runs.get(sd)?;
-        if run.queued.is_empty() {
+        if run.queued.is_empty() && run.pending_steers.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_wrap().gap(px(6.0));
-        for (qi, (txt, _)) in run.queued.iter().enumerate() {
+        for text in &run.pending_steers {
+            row = row.child(
+                div()
+                    .h(px(24.0))
+                    .max_w(px(280.0))
+                    .px(px(8.0))
+                    .rounded(px(t.r_chip))
+                    .bg(t.raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(T_CAPTION))
+                            .text_color(t.muted)
+                            .child("Pending"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(T_CAPTION))
+                            .text_color(t.soft)
+                            .child(collapse_ws(text)),
+                    ),
+            );
+        }
+        for (qi, (txt, attachments)) in run.queued.iter().enumerate() {
+            let label = if txt.trim().is_empty() {
+                format!("{} attached", attachments.len())
+            } else {
+                collapse_ws(txt)
+            };
             row = row.child(
                 div()
                     .h(px(24.0))
@@ -1473,7 +1518,7 @@ impl FolkRoot {
                             .truncate()
                             .text_size(px(T_CAPTION))
                             .text_color(t.soft)
-                            .child(SharedString::from(collapse_ws(txt))),
+                            .child(SharedString::from(label)),
                     )
                     .child(
                         div()
@@ -1915,6 +1960,7 @@ impl FolkRoot {
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let next = !this.app.composer.loop_menu_open;
                                         this.app.close_all_popups();
                                         this.app.composer.loop_menu_open = next;

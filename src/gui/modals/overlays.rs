@@ -64,12 +64,14 @@ impl FolkRoot {
                     ))
                     .shadow(popup_shadows(t))
                     .cursor_pointer()
+                    .occlude()
                     .flex()
                     .items_start()
                     .gap(px(8.0))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             if i < this.app.toasts.len() {
                                 this.app.toasts.remove(i);
                                 cx.notify();
@@ -114,6 +116,7 @@ impl FolkRoot {
             .id("modal-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(t.scrim)
             .flex()
             .items_center()
@@ -122,6 +125,7 @@ impl FolkRoot {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.dismiss_top_modal();
                     cx.notify();
                 }),

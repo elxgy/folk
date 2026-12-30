@@ -150,16 +150,19 @@ impl FolkApp {
                             bd.total()
                         };
                         run.ctx_breakdown = bd;
+                        run.last_prompt_tokens = None;
                         run.ctx_measured = false;
                         if is_active {
                             self.rp.ctx_tokens = run.ctx_tokens;
                             self.rp.ctx_breakdown = bd;
+                            self.rp.last_prompt_tokens = None;
                             self.rp.ctx_measured = false;
                         }
                     }
                     GuiEvent::Agent(AgentEvent::Turn {
                         context_tokens,
                         context_measured,
+                        last_prompt_tokens,
                         breakdown: bd,
                         completion_tokens,
                         elapsed_secs,
@@ -168,6 +171,7 @@ impl FolkApp {
                     }) => {
                         run.ctx_tokens = context_tokens;
                         run.ctx_measured = context_measured;
+                        run.last_prompt_tokens = last_prompt_tokens;
                         if bd.total() > 0 {
                             run.ctx_breakdown = bd;
                         }
@@ -187,6 +191,7 @@ impl FolkApp {
                         if is_active {
                             self.rp.ctx_tokens = run.ctx_tokens;
                             self.rp.ctx_measured = run.ctx_measured;
+                            self.rp.last_prompt_tokens = last_prompt_tokens;
                             self.rp.ctx_breakdown = run.ctx_breakdown;
                             if timings.has_data() {
                                 self.last_timings = timings;
@@ -194,6 +199,19 @@ impl FolkApp {
                         }
                     }
                     GuiEvent::Agent(AgentEvent::Steer { text }) => {
+                        if let Some(pos) = run.pending_steers.iter().position(|s| s == &text) {
+                            run.pending_steers.remove(pos);
+                        }
+                        for draft in [&mut run.reasoning, &mut run.partial] {
+                            if !draft.trim().is_empty() {
+                                let line = format!("thinking: {}", draft.trim());
+                                run.lines_cache.push(line.clone());
+                                if is_active {
+                                    self.lines.push(line);
+                                }
+                            }
+                            draft.clear();
+                        }
                         let line = format!("@steer {text}");
                         run.lines_cache.push(line.clone());
                         if is_active {
@@ -381,32 +399,20 @@ impl FolkApp {
                         }
                         run.live_status = None;
                     }
-                    GuiEvent::Agent(AgentEvent::Compaction { ok, detail }) => {
-                        let line = if ok { format!("[compacted: {detail}]") } else { format!("@note {detail}") };
+                    GuiEvent::Agent(AgentEvent::Notice { detail }
+                        | AgentEvent::Pruned { detail }
+                        | AgentEvent::Compaction { ok: true, detail }) => {
+                        let line = format!("@step {detail}");
                         run.lines_cache.push(line.clone());
-                        if ok {
-                            let bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
-                            if bd.total() > 0 {
-                                run.ctx_tokens = bd.total();
-                                run.ctx_measured = false;
-                                run.ctx_breakdown = bd;
-                                run.last_timings = TurnTimings::default();
-                                persist_ctx_queue.push((
-                                    sd.clone(),
-                                    run.ctx_tokens,
-                                    false,
-                                    TurnTimings::default(),
-                                ));
-                            }
-                        }
                         if is_active {
                             self.lines.push(line);
-                            if ok && run.ctx_breakdown.total() > 0 {
-                                self.rp.ctx_tokens = run.ctx_tokens;
-                                self.rp.ctx_measured = run.ctx_measured;
-                                self.rp.ctx_breakdown = run.ctx_breakdown;
-                                self.last_timings = TurnTimings::default();
-                            }
+                        }
+                    }
+                    GuiEvent::Agent(AgentEvent::Compaction { ok: false, detail }) => {
+                        let line = format!("@note {detail}");
+                        run.lines_cache.push(line.clone());
+                        if is_active {
+                            self.lines.push(line);
                         }
                     }
                     GuiEvent::Agent(AgentEvent::ToolCall { name, command, .. }) => {
@@ -465,7 +471,7 @@ impl FolkApp {
                             run.live_subagents.clear();
                             format!("@subagent {hdr}\n{}", truncate(&output, 6000))
                         } else {
-                            format!("> {}", truncate(&output, 2000))
+                            format!("> {}", crate::gui::theme::tool_preview(&output))
                         };
                         run.lines_cache.push(line.clone());
                         if is_active {
@@ -511,7 +517,18 @@ impl FolkApp {
                             self.lines.push(summary_line);
                             self.follow = true;
                         }
-                        append_session_turn_summary(&sd, &TurnSummary { tools, secs, tok_s });
+                        let reply_id = append_session_turn_summary(
+                            &sd,
+                            &TurnSummary { tools, secs, tok_s },
+                        )
+                        .unwrap_or_default();
+                        self.run_reply_ids
+                            .entry(sd.clone())
+                            .or_default()
+                            .push(reply_id.clone());
+                        if is_active {
+                            self.final_reply_ids.push(reply_id);
+                        }
                         run.started = Instant::now();
                         run.turn_count = 0;
                         run.tok_chars = 0;
@@ -545,24 +562,51 @@ impl FolkApp {
                         }
                         server_error = true;
                     }
-                    GuiEvent::ContextUpdated { detail, breakdown, compacted } => {
-                        let tokens = breakdown.total();
-                        run.ctx_tokens = tokens;
+                    GuiEvent::TranscriptRewound { lines, reply_ids } => {
+                        run.lines_cache = lines;
+                        run.partial.clear();
+                        run.reasoning.clear();
+                        run.ctx_tokens = 0;
+                        run.ctx_breakdown = agent::ContextBreakdown::default();
+                        self.run_reply_ids.insert(sd.clone(), reply_ids.clone());
+                        if is_active {
+                            self.lines.clone_from(&run.lines_cache);
+                            self.final_reply_ids = reply_ids;
+                            self.expanded_tools.clear();
+                            self.auto_expanded_tools.clear();
+                        }
+                    }
+                    GuiEvent::ContextUpdated {
+                        detail,
+                        breakdown,
+                        lines,
+                        reply_ids,
+                    } => {
+                        if is_active {
+                            toast_msg = Some((detail, false));
+                        }
+                        let Some(lines) = lines else { continue };
+                        run.lines_cache = lines;
+                        run.ctx_tokens = breakdown.total();
                         run.ctx_measured = false;
+                        run.last_prompt_tokens = None;
                         run.ctx_breakdown = breakdown;
                         run.last_timings = TurnTimings::default();
-                        if compacted {
-                            let line = format!("[compacted: {detail}]");
-                            run.lines_cache.push(line.clone());
-                            if is_active { self.lines.push(line); }
+                        if let Some(ids) = reply_ids {
+                            self.run_reply_ids.insert(sd.clone(), ids.clone());
+                            if is_active {
+                                self.final_reply_ids = ids;
+                            }
                         }
-                        persist_ctx_queue.push((sd.clone(), tokens, false, TurnTimings::default()));
                         if is_active {
-                            self.rp.ctx_tokens = tokens;
+                            self.lines.clone_from(&run.lines_cache);
+                            self.expanded_tools.clear();
+                            self.auto_expanded_tools.clear();
+                            self.rp.ctx_tokens = run.ctx_tokens;
                             self.rp.ctx_measured = false;
+                            self.rp.last_prompt_tokens = None;
                             self.rp.ctx_breakdown = breakdown;
                             self.last_timings = TurnTimings::default();
-                            toast_msg = Some((detail, false));
                         }
                     }
                     GuiEvent::Done | GuiEvent::Failed(_) => {
@@ -578,7 +622,7 @@ impl FolkApp {
                                 run.reasoning.clear();
                             }
                             if !run.partial.trim().is_empty() {
-                                let tail = format!("--- final ---\n{}", run.partial.trim_end());
+                                let tail = format!("@partial {}", run.partial.trim_end());
                                 run.lines_cache.push(tail.clone());
                                 if is_active {
                                     self.lines.push(tail);
@@ -605,6 +649,9 @@ impl FolkApp {
                             {
                                 server_error = true;
                             }
+                        }
+                        if !run.pending_steers.is_empty() {
+                            run.queued.insert(0, (run.pending_steers.join("\n\n"), Vec::new()));
                         }
                         let next_queued = if !failed && !was_stopped && !run.queued.is_empty() {
                             Some(run.queued.remove(0))
@@ -645,14 +692,16 @@ impl FolkApp {
                     self.rp.plan_cache = None;
                 }
                 let removed = self.runs.remove(&sd);
+                self.run_reply_ids.remove(&sd);
                 if let Some(ref r) = removed {
-                    let is_goal_run = r
-                        .lines_cache
-                        .iter()
-                        .rev()
-                        .take(8)
-                        .any(|l| l.starts_with("@goal "));
-                    let (bd, final_tokens, final_measured) = if is_goal_run {
+                    let is_goal_run = r.is_goal;
+                    let (bd, final_tokens, final_measured) = if was_stopped || was_failed {
+                        let saved = self.read_session_context_state(&sd);
+                        if is_active {
+                            self.last_timings = saved.timings;
+                        }
+                        (saved.breakdown, saved.tokens, saved.measured)
+                    } else if is_goal_run {
                         // Goal passes run in `goal-pass-N`; recompute root session transcript context
                         // cleanly instead of overwriting root `meta.json` with a pass's token count.
                         let root_bd = Self::read_session_wire_breakdown(&sd, oracle_enabled);
@@ -672,16 +721,21 @@ impl FolkApp {
                         };
                         (bd, tok, meas)
                     };
-                    if final_tokens > 0 {
+                    if final_tokens > 0 && !was_stopped && !was_failed {
                         self.persist_session_context(&sd, final_tokens, final_measured, &r.last_timings);
                     }
                     if is_active {
                         self.rp.ctx_tokens = final_tokens;
+                        self.rp.last_prompt_tokens = if is_goal_run || was_stopped || was_failed {
+                            None
+                        } else {
+                            r.last_prompt_tokens
+                        };
                         self.rp.ctx_measured = final_measured;
                         if bd.total() > 0 || final_tokens == 0 {
                             self.rp.ctx_breakdown = bd;
                         }
-                        if r.last_timings.has_data() {
+                        if !was_stopped && !was_failed && r.last_timings.has_data() {
                             self.last_timings = r.last_timings.clone();
                         }
                     }

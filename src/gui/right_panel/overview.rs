@@ -20,6 +20,104 @@ use folk::json::{self, Value};
 use gpui::{div, point, prelude::*, AnyElement, Context, FontWeight, SharedString};
 use std::thread;
 
+pub(crate) fn format_free_slots_label(busy: usize, total: usize) -> String {
+    let avail = total.saturating_sub(busy);
+    format!("{avail}/{total} slots free")
+}
+
+pub(crate) fn format_context_tooltip(
+    used: usize,
+    win: usize,
+    measured: bool,
+    last_prompt_tokens: Option<usize>,
+    breakdown: agent::ContextBreakdown,
+    budget: Option<agent::ContextBudget>,
+    compact_enabled: bool,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if used == 0 {
+        if win > 0 {
+            lines.push(format!(
+                "Context usage: 0 / {} (not measured yet)",
+                fmt_tokens_compact(win)
+            ));
+        } else {
+            lines.push("Context usage is not available yet.".to_string());
+        }
+    } else if measured {
+        if win > 0 {
+            lines.push(format!(
+                "Total: {} / {} (measured from server prompt usage)",
+                fmt_tokens_compact(used),
+                fmt_tokens_compact(win)
+            ));
+        } else {
+            lines.push(format!(
+                "Total: {} tokens (measured from server prompt usage)",
+                fmt_tokens_compact(used)
+            ));
+        }
+    } else if win > 0 {
+        lines.push(format!(
+            "Total: ~{} / {} (estimated locally)",
+            fmt_tokens_compact(used),
+            fmt_tokens_compact(win)
+        ));
+    } else {
+        lines.push(format!(
+            "Total: ~{} tokens (estimated locally)",
+            fmt_tokens_compact(used)
+        ));
+    }
+
+    if let Some(last_prompt) = last_prompt_tokens {
+        lines.push(format!(
+            "Last server prompt: {} tokens (measured)",
+            fmt_tokens_compact(last_prompt)
+        ));
+    }
+
+    if used > 0 {
+        let (sys_t, chat_t, tool_t, reasoning_t) = breakdown.scaled_to_4(used);
+        let fmt_cat = |n: usize| {
+            if n > 0 {
+                format!("~{}", fmt_tokens_compact(n))
+            } else {
+                "0".to_string()
+            }
+        };
+        lines.push("Category breakdown (proportional estimates):".to_string());
+        lines.push(format!(
+            "  Instructions {} · Conversation {}",
+            fmt_cat(sys_t),
+            fmt_cat(chat_t),
+        ));
+        lines.push(format!(
+            "  Tool outputs {} · Reasoning {}",
+            fmt_cat(tool_t),
+            fmt_cat(reasoning_t),
+        ));
+    }
+
+    if let Some(b) = budget {
+        let compact_pct = (b.compact_at as f32 * 100.0 / b.window as f32).round() as u32;
+        if compact_enabled {
+            lines.push(format!(
+                "Output reserve: {} · Auto-compact near {} ({compact_pct}%)",
+                fmt_tokens_compact(b.reserved_output),
+                fmt_tokens_compact(b.compact_at),
+            ));
+        } else {
+            lines.push(format!(
+                "Output reserve: {} · Automatic compaction disabled",
+                fmt_tokens_compact(b.reserved_output),
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
 impl FolkRoot {
     pub(crate) fn dispatch_native_widget_action(&mut self, action: NativeAction) {
         match action {
@@ -140,6 +238,15 @@ impl FolkRoot {
         };
 
         let budget = (win > 0).then(|| agent::ContextBudget::new(&self.app.cfg, win));
+        let context_help = format_context_tooltip(
+            used,
+            win,
+            measured,
+            self.app.rp.last_prompt_tokens,
+            self.app.rp.ctx_breakdown,
+            budget,
+            self.app.cfg.compact,
+        );
         let reserved_ratio = budget
             .map(|b| (b.reserved_output as f32 / win as f32).clamp(0.0, 0.5))
             .unwrap_or(0.0);
@@ -159,13 +266,7 @@ impl FolkRoot {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .tooltip(folk_tooltip(if used == 0 {
-                        "Context budget"
-                    } else if measured {
-                        "Measured from server prompt usage"
-                    } else {
-                        "Estimated locally; calibrates to server usage on next turn"
-                    }))
+                    .tooltip(folk_tooltip(context_help))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -362,6 +463,13 @@ impl FolkRoot {
                     )
             };
 
+            let fmt_est = |n: usize| {
+                if n > 0 {
+                    format!("~{}", fmt_tokens_compact(n))
+                } else {
+                    "0".to_string()
+                }
+            };
             let breakdown_list = div()
                 .w_full()
                 .flex()
@@ -369,30 +477,26 @@ impl FolkRoot {
                 .gap(px(1.0))
                 .child(flat_row(
                     "Instructions",
-                    fmt_tokens_compact(sys_t),
+                    fmt_est(sys_t),
                     if sys_t > 0 { t.soft } else { t.faint },
                 ))
                 .child(flat_row(
                     "Conversation",
-                    fmt_tokens_compact(chat_t),
+                    fmt_est(chat_t),
                     if chat_t > 0 { t.soft } else { t.faint },
                 ))
                 .child(flat_row(
                     "Tool outputs",
-                    fmt_tokens_compact(tool_t),
+                    fmt_est(tool_t),
                     if tool_t > 0 { t.soft } else { t.faint },
                 ))
                 .child(flat_row(
                     "Reasoning",
-                    fmt_tokens_compact(reasoning_t),
+                    fmt_est(reasoning_t),
                     if reasoning_t > 0 { t.soft } else { t.faint },
                 ));
 
-            let reclaim_txt = if reclaimable > 0 {
-                format!("~{}", fmt_tokens_compact(reclaimable))
-            } else {
-                "0".to_string()
-            };
+            let reclaim_txt = fmt_est(reclaimable);
             let mut meta_list = div()
                 .w_full()
                 .flex()
@@ -413,23 +517,24 @@ impl FolkRoot {
                     && self.app.server.probed_once);
             if show_slots_row || kv_hit.is_some() || tps.is_some() {
                 let mut parts: Vec<String> = Vec::new();
+                let mut tip_parts: Vec<String> = Vec::new();
                 let mut status_col = t.soft;
                 if show_slots_row {
-                    let (slot_txt, col) = if is_loading {
+                    let (slot_txt, slot_tip, col) = if is_loading {
                         let lbl = match h_opt.and_then(|h| h.percent) {
                             Some(p) => format!("Loading {p}%"),
                             None => "Loading…".to_string(),
                         };
-                        (lbl, t.warn)
+                        (lbl.clone(), lbl, t.warn)
                     } else if is_asleep {
-                        ("Asleep".to_string(), t.warn)
+                        ("Asleep".to_string(), "Asleep".to_string(), t.warn)
                     } else if is_unloaded {
-                        ("Unloaded".to_string(), t.muted)
+                        ("Unloaded".to_string(), "Unloaded".to_string(), t.muted)
                     } else if !self.app.server.ok {
                         if self.app.server.probed_once {
-                            ("Offline".to_string(), t.red)
+                            ("Offline".to_string(), "Offline".to_string(), t.red)
                         } else {
-                            ("Checking…".to_string(), t.muted)
+                            ("Checking…".to_string(), "Checking…".to_string(), t.muted)
                         }
                     } else {
                         let (busy, total) = self.app.live_slot_usage();
@@ -441,19 +546,26 @@ impl FolkRoot {
                         } else {
                             t.ok
                         };
-                        (format!("{avail}/{total} slots"), col)
+                        let lbl = format_free_slots_label(busy, total);
+                        let tip = format!("{lbl} ({busy} busy)");
+                        (lbl, tip, col)
                     };
                     status_col = col;
                     parts.push(slot_txt);
+                    tip_parts.push(slot_tip);
                 }
                 if let Some(hit) = kv_hit {
-                    parts.push(format!("KV {hit}"));
+                    let kv = format!("KV {hit}");
+                    parts.push(kv.clone());
+                    tip_parts.push(kv);
                 }
                 if let Some(speed) = tps {
-                    parts.push(speed);
+                    parts.push(speed.clone());
+                    tip_parts.push(speed);
                 }
                 if !parts.is_empty() {
                     let server_val = parts.join(" · ");
+                    let server_tip = tip_parts.join(" · ");
                     meta_list = meta_list.child(
                         div()
                             .id("rp-ctx-server")
@@ -463,7 +575,7 @@ impl FolkRoot {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .tooltip(folk_tooltip(server_val.clone()))
+                            .tooltip(folk_tooltip(server_tip))
                             .child(
                                 div()
                                     .text_size(px(T_CAPTION))
@@ -1307,5 +1419,74 @@ impl FolkRoot {
             }
         }
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_context_tooltip, format_free_slots_label};
+    use folk::agent::{Config, ContextBreakdown, ContextBudget};
+
+    #[test]
+    fn context_tooltip_reports_source_last_prompt_breakdown_and_threshold() {
+        let cfg = Config {
+            max_tokens: 16_384,
+            compact: true,
+            compact_threshold: 0,
+            ..Config::default()
+        };
+        let budget = ContextBudget::new(&cfg, 262_144);
+        let bd = ContextBreakdown {
+            system_tokens: 2_400,
+            chat_tokens: 14_000,
+            tool_tokens: 24_000,
+            reasoning_tokens: 4_400,
+            prunable_tokens: 0,
+            prunable_count: 0,
+        };
+
+        let est_tip = format_context_tooltip(
+            44_800,
+            262_144,
+            false,
+            Some(41_200),
+            bd,
+            Some(budget),
+            true,
+        );
+        assert!(est_tip.contains("estimated locally"));
+        assert!(est_tip.contains("Last server prompt: 41.2k tokens (measured)"));
+        assert!(est_tip.contains("Category breakdown (proportional estimates):"));
+        assert!(est_tip.contains("Instructions ~2.4k"));
+        assert!(est_tip.contains("Conversation ~14k"));
+        assert!(est_tip.contains("Tool outputs ~24k"));
+        assert!(est_tip.contains("Reasoning ~4.4k"));
+        assert!(est_tip.contains("Output reserve: 16.4k"));
+        assert!(est_tip.contains("Auto-compact near 223k (85%)"));
+
+        let meas_tip = format_context_tooltip(
+            41_200,
+            262_144,
+            true,
+            Some(41_200),
+            bd,
+            Some(budget),
+            false,
+        );
+        assert!(meas_tip.contains("measured from server prompt usage"));
+        assert!(meas_tip.contains("Automatic compaction disabled"));
+
+        let empty_tip = format_context_tooltip(0, 32_768, false, None, ContextBreakdown::default(), Some(ContextBudget::new(&cfg, 32_768)), true);
+        assert!(empty_tip.contains("not measured yet"));
+        assert!(!empty_tip.contains("Category breakdown"));
+        // 32k window with 16k output reserve clamps compact_at to input_limit (< 85%).
+        assert!(empty_tip.contains("Auto-compact near 15.4k (47%)"));
+    }
+
+    #[test]
+    fn free_slots_label_is_explicit() {
+        assert_eq!(format_free_slots_label(0, 4), "4/4 slots free");
+        assert_eq!(format_free_slots_label(2, 4), "2/4 slots free");
+        assert_eq!(format_free_slots_label(5, 4), "0/4 slots free");
     }
 }

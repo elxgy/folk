@@ -429,10 +429,12 @@ impl FolkRoot {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .occlude()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    this.app.close_inline_popups();
                     this.app.bring_widget_to_front(&wid_front);
                     cx.notify();
                 }),

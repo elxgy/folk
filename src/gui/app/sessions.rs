@@ -44,20 +44,30 @@ impl FolkApp {
         dir: &Path,
         oracle_enabled: bool,
     ) -> LoadedSessionContext {
-        let saved = read_session_context(dir);
-        let saved_window = saved.as_ref().map(|s| s.window).unwrap_or(0);
         let Ok(raw) = fs::read_to_string(dir.join("transcript.json")) else {
+            let saved_window = read_session_context(dir).map(|s| s.window).unwrap_or(0);
             return LoadedSessionContext {
                 window: saved_window,
                 ..LoadedSessionContext::default()
             };
         };
-        let sig = transcript_signature(&raw);
         let msgs: Vec<Value> = raw
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| json::parse(l).ok())
             .collect();
+        Self::read_session_context_state_from_messages(dir, oracle_enabled, &raw, &msgs)
+    }
+
+    pub(crate) fn read_session_context_state_from_messages(
+        dir: &Path,
+        oracle_enabled: bool,
+        raw: &str,
+        msgs: &[Value],
+    ) -> LoadedSessionContext {
+        let saved = read_session_context(dir);
+        let saved_window = saved.as_ref().map(|s| s.window).unwrap_or(0);
+        let sig = transcript_signature(raw);
         if msgs.is_empty() {
             return LoadedSessionContext {
                 window: saved_window,
@@ -212,6 +222,22 @@ impl FolkApp {
         self.rp.open_widget_menu = None;
     }
 
+    pub(crate) fn close_inline_popups(&mut self) -> bool {
+        let mut changed = false;
+        if self.composer.stash_popup_open {
+            self.composer.stash_popup_open = false;
+            changed = true;
+        }
+        if self.rp.add_widget_menu_open {
+            self.rp.add_widget_menu_open = false;
+            changed = true;
+        }
+        if self.rp.open_widget_menu.take().is_some() {
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn close_settings(&mut self) {
         self.commit_settings_fields();
         self.oracle.picker_open = false;
@@ -239,6 +265,7 @@ impl FolkApp {
     }
 
     pub(crate) fn reset_view_state(&mut self) {
+        self.final_reply_ids.clear();
         self.rp.goal_cache = None;
         self.rp.plan_cache = None;
         self.close_all_popups();
@@ -247,6 +274,7 @@ impl FolkApp {
         self.thread_find.query.clear();
         self.composer.last_prompt = None;
         self.last_timings = TurnTimings::default();
+        self.rp.last_prompt_tokens = None;
         self.composer.pending_attachments.clear();
         self.composer.pending_attachment_sources.clear();
         self.composer.popup_dismissed_for = None;
@@ -628,8 +656,14 @@ impl FolkApp {
         let oracle_enabled = self.cfg.oracle.is_enabled();
         if let Some(run) = self.runs.get(dir) {
             self.lines = run.lines_cache.clone();
+            self.final_reply_ids = self
+                .run_reply_ids
+                .get(dir)
+                .cloned()
+                .unwrap_or_else(|| session_final_reply_ids(dir));
             self.rp.ctx_tokens = run.ctx_tokens;
             self.rp.ctx_measured = run.ctx_measured;
+            self.rp.last_prompt_tokens = run.last_prompt_tokens;
             self.rp.ctx_breakdown = if run.ctx_breakdown.total() > 0 {
                 run.ctx_breakdown
             } else {
@@ -638,7 +672,28 @@ impl FolkApp {
             self.last_timings = run.last_timings.clone();
             self.composer.last_prompt = Some(run.last_prompt.clone());
         } else {
-            self.lines = session_lines(dir);
+            let tx_path = dir.join("transcript.json");
+            let raw = fs::read_to_string(&tx_path).unwrap_or_default();
+            let mut parsed = Vec::new();
+            let mut parse_ok = !raw.is_empty();
+            if parse_ok {
+                for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                    match json::parse(line) {
+                        Ok(v) => parsed.push(v),
+                        Err(_) => {
+                            parse_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let messages = if parse_ok && !parsed.is_empty() {
+                parsed
+            } else {
+                agent::load_transcript_file(&tx_path)
+            };
+            self.lines = session_lines_from_messages(dir, &messages);
+            self.final_reply_ids = session_final_reply_ids_from_messages(&messages);
             if session_title(dir).is_none() {
                 if let Some(first) = self
                     .lines
@@ -655,9 +710,15 @@ impl FolkApp {
                     }
                 }
             }
-            let loaded = self.read_session_context_state(dir);
+            let loaded = Self::read_session_context_state_from_messages(
+                dir,
+                oracle_enabled,
+                &raw,
+                &messages,
+            );
             self.rp.ctx_tokens = loaded.tokens;
             self.rp.ctx_measured = loaded.measured;
+            self.rp.last_prompt_tokens = None;
             self.rp.ctx_breakdown = loaded.breakdown;
             self.last_timings = loaded.timings;
             if self.server.ctx_window == 0 && loaded.window > 0 {

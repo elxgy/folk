@@ -555,13 +555,15 @@ fn active_run_queues_followups_and_allows_switching() {
     cfg.workdir = std::env::temp_dir().join("folk-gui-test-workdir");
     let mut app = FolkApp::new(cfg);
     let sd = std::env::temp_dir().join("folk-fake-run-session");
-    let (_tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     let (stx, _srx) = std::sync::mpsc::channel();
     app.runs.insert(
         sd.clone(),
         ActiveRun {
             rx,
             steer_tx: stx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -577,6 +579,7 @@ fn active_run_queues_followups_and_allows_switching() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: vec!["You: running task".into()],
@@ -612,6 +615,15 @@ fn active_run_queues_followups_and_allows_switching() {
     assert!(app.activate_draft(0));
     assert!(!app.active_is_running());
     assert!(app.runs.contains_key(&sd));
+    app.demo.mode = true;
+    let run = app.runs.get_mut(&sd).unwrap();
+    run.pending_steers.push("late instruction".into());
+    run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    tx.send(GuiEvent::Done).unwrap();
+    assert!(app.drain_events());
+    assert!(!app.runs.contains_key(&sd));
+    assert_eq!(app.composer.stashed_prompts[0], "late instruction");
+    assert!(app.composer.stashed_prompts[1].contains("shot.png"));
 }
 
 #[test]
@@ -1012,6 +1024,8 @@ fn context_persists_across_thread_switch_and_app_reopen() {
         ActiveRun {
             rx,
             steer_tx: stx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -1027,6 +1041,7 @@ fn context_persists_across_thread_switch_and_app_reopen() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: app.lines.clone(),
@@ -1046,6 +1061,7 @@ fn context_persists_across_thread_switch_and_app_reopen() {
     };
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
         context_measured: true,
+        last_prompt_tokens: Some(47_500),
         breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 1,
         context_tokens: 48_200,
@@ -1059,6 +1075,7 @@ fn context_persists_across_thread_switch_and_app_reopen() {
     app.drain_events();
 
     assert_eq!(app.rp.ctx_tokens, 48_200);
+    assert_eq!(app.rp.last_prompt_tokens, Some(47_500));
     assert!(app.rp.ctx_measured);
     assert_eq!(app.last_timings.cache_n, 46_000);
     assert_eq!(app.rp.ctx_breakdown.prunable_count, 1);
@@ -1158,6 +1175,8 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
         ActiveRun {
             rx,
             steer_tx: stx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -1173,6 +1192,7 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: app.lines.clone(),
@@ -1186,6 +1206,7 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
 
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
         context_measured: true,
+        last_prompt_tokens: None,
         breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 1,
         context_tokens: 33_400,
@@ -1215,6 +1236,7 @@ fn background_run_persists_context_and_preserves_live_timings_on_switch() {
     app.open_session(&sd_b);
     tx.send(GuiEvent::Agent(agent::AgentEvent::Turn {
         context_measured: true,
+        last_prompt_tokens: None,
         breakdown: FolkApp::read_session_wire_breakdown(&sd_a, false),
         n: 2,
         context_tokens: 39_100,
@@ -1554,6 +1576,8 @@ fn markdown_links_file_tree_thread_find_and_local_prune_work() {
     assert!(app.rp.ctx_tokens < before_tokens);
     let after_raw = fs::read_to_string(sd.join("transcript.json")).unwrap();
     assert!(after_raw.contains("[Pruned earlier tool output]"));
+    assert_eq!(app.lines, crate::gui::persistence::session_lines(&sd));
+    assert!(!app.lines.iter().any(|line| line.starts_with("[compacted:")));
     assert!(after_raw.contains("(full output saved to /tmp/spill.log)"));
     let _ = fs::remove_dir_all(&base);
 }
@@ -1747,6 +1771,8 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
         ActiveRun {
             rx: rx1,
             steer_tx: stx1,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -1762,6 +1788,7 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
             last_tok_s: None,
             ctx_tokens: 50_000,
             ctx_measured: true,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: vec![],
@@ -1779,6 +1806,8 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
         ActiveRun {
             rx: rx2,
             steer_tx: stx2,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -1817,6 +1846,7 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: vec![],
@@ -1837,7 +1867,7 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
         ]),
         Value::obj(vec![
             ("role".into(), Value::str("user")),
-            ("content".into(), Value::str("short summary")),
+            ("content".into(), Value::str("<context_summary>short summary</context_summary>")),
         ]),
     ]
     .iter()
@@ -1847,15 +1877,27 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
     fs::write(sd1.join("transcript.json"), &compact_tx).unwrap();
     app.rp.ctx_tokens = 50_000;
     app.rp.ctx_measured = true;
-    tx1.send(GuiEvent::Agent(agent::AgentEvent::Compaction {
+    app.rp.last_prompt_tokens = Some(49_000);
+    app.lines = vec!["You: archived".into()];
+    tx1.send(GuiEvent::Agent(agent::AgentEvent::Notice {
+        detail: "Retry with fewer output tokens".into(),
+    })).unwrap();
+    assert!(app.drain_events());
+    assert_eq!(app.rp.ctx_tokens, 50_000);
+    assert_eq!(app.rp.last_prompt_tokens, Some(49_000));
+    assert!(!app.lines.iter().any(|line| line.starts_with("[compacted:")));
+    tx1.send(GuiEvent::from_agent(&agent::AgentEvent::Compaction {
         ok: true,
         detail: "compacted 20 -> 2 msgs".into(),
-    }))
-    .unwrap();
+    }, &sd1.join("transcript.json"), false)).unwrap();
     assert!(app.drain_events());
     assert!(app.rp.ctx_tokens < 50_000 && app.rp.ctx_tokens > 0);
     assert!(!app.rp.ctx_measured);
+    assert_eq!(app.rp.last_prompt_tokens, None);
+    assert_eq!(app.lines, ["[compacted: prior context summarized]"]);
+    assert_eq!(app.lines, app.runs[&sd1].lines_cache);
 
+    app.cfg.context_window = 96_000;
     // 4. Switching to a remote endpoint clears stale local slots
     app.apply_probe(ProbeDone {
         base: "https://api.example.com/v1".into(),
@@ -1879,6 +1921,8 @@ fn live_slot_usage_and_compaction_context_reflect_reality() {
     });
     assert_eq!(app.server.slots, 0);
     assert_eq!(app.server.slots_busy, None);
+
+    assert_eq!(app.server.ctx_window, 96_000);
 
     // 5. Offline probe clears server.ok and slots_busy
     app.apply_probe(ProbeDone {
@@ -2105,6 +2149,8 @@ fn overview_subagents_collect_live_and_historical_entries() {
         ActiveRun {
             rx,
             steer_tx: stx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -2154,6 +2200,7 @@ fn overview_subagents_collect_live_and_historical_entries() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: vec![],
@@ -2339,6 +2386,8 @@ fn pending_question_select_custom_submit_and_dismiss() {
         ActiveRun {
             rx: ev_rx,
             steer_tx: st_tx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -2354,6 +2403,7 @@ fn pending_question_select_custom_submit_and_dismiss() {
             last_tok_s: None,
             ctx_tokens: 0,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: Vec::new(),
@@ -2453,12 +2503,14 @@ fn failed_run_pauses_queue_and_slot_telemetry_separates_sources() {
     app.server.slots_busy = Some(2);
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let (steer_tx, _) = std::sync::mpsc::channel();
+    let (steer_tx, _steer_rx) = std::sync::mpsc::channel();
     app.runs.insert(
         sd.clone(),
         ActiveRun {
             rx,
             steer_tx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
             partial: String::new(),
@@ -2474,6 +2526,7 @@ fn failed_run_pauses_queue_and_slot_telemetry_separates_sources() {
             last_tok_s: None,
             ctx_tokens: 1000,
             ctx_measured: false,
+            last_prompt_tokens: None,
             ctx_breakdown: agent::ContextBreakdown::default(),
             last_timings: agent::TurnTimings::default(),
             lines_cache: Vec::new(),
@@ -2486,12 +2539,20 @@ fn failed_run_pauses_queue_and_slot_telemetry_separates_sources() {
     );
     assert_eq!(app.slot_telemetry(), (Some(2), 1, 4));
 
+    assert!(app.steer_active_run("one".into()));
+    assert!(app.steer_active_run("two".into()));
+    app.runs.get_mut(&sd).unwrap().partial = "discarded draft".into();
+    tx.send(GuiEvent::Agent(agent::AgentEvent::Steer { text: "one".into() })).unwrap();
+    assert!(app.drain_events());
+    assert_eq!(app.runs[&sd].pending_steers, ["two"]);
+    assert!(app.runs[&sd].partial.is_empty());
+    assert_eq!(app.lines.last().unwrap(), "@steer one");
     tx.send(GuiEvent::Failed("Auto verification failed".into())).unwrap();
     app.drain_events();
     assert!(!app.runs.contains_key(&sd), "failed run must NOT auto-start queued follow-up");
     assert_eq!(
-        app.composer.stashed_prompts.first().map(String::as_str),
-        Some("Follow-up after check")
+        &app.composer.stashed_prompts[..2],
+        ["two", "Follow-up after check"]
     );
     assert!(app.lines.iter().any(|l| l.contains("Auto verification failed")));
     let _ = fs::remove_dir_all(&base);
@@ -2752,5 +2813,523 @@ fn attach_picker_filters_workspace_multi_selects_and_browses_folders() {
     assert!(app.handle_escape());
     assert!(!app.attach_picker.open);
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn popover_triggers_toggle_cleanly_and_scrims_occlude_underlying_controls() {
+    use crate::gui::theme::FolkAssets;
+    use gpui::{point, px, MouseButton, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "Qwen4-35B-A3B".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        app.server.model = "Qwen4-35B-A3B".into();
+        app.server.ok = true;
+        app.server.basalt_bin_present = true;
+        app.lines.clear();
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.draw();
+
+    // 1. Top Basalt / Model pill opens on click 1, stays open on card click, closes on click 2
+    //    (must NOT double-toggle back open via backdrop -> trigger click-through), and re-opens on click 3.
+    let model_pt = window.update(|root, _, _| {
+        let b = root.model_btn_bounds.get().expect("model trigger bounds");
+        point(b.center().x, b.center().y)
+    });
+    window.simulate_click(model_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            root.app.composer.model_menu_open,
+            "clicking Basalt/Model pill must open the model popover"
+        );
+    });
+
+    // Clicking inside the open model popover card (below the trigger pill) keeps it open.
+    let inside_model_card = window.update(|root, _, _| {
+        let b = root.model_btn_bounds.get().unwrap();
+        point(b.right() - px(40.0), b.bottom() + px(36.0))
+    });
+    window.simulate_click(inside_model_card, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            root.app.composer.model_menu_open,
+            "clicking inside the model popover must keep it open"
+        );
+    });
+
+    // Clicking the Basalt/Model pill again closes it cleanly on a single click.
+    window.simulate_click(model_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            !root.app.composer.model_menu_open,
+            "clicking Basalt/Model pill while open must close it without re-opening"
+        );
+    });
+
+    // Clicking it a 3rd time opens it again, and clicking over the loop button behind the
+    // backdrop must close the model popover WITHOUT also opening the loop popover.
+    window.simulate_click(model_pt, MouseButton::Left);
+    window.draw();
+    let loop_pt = window.update(|root, _, _| {
+        assert!(root.app.composer.model_menu_open);
+        let b = root.loop_btn_bounds.get().expect("loop trigger bounds");
+        point(b.center().x, b.center().y)
+    });
+    window.simulate_click(loop_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(!root.app.composer.model_menu_open);
+        assert!(
+            !root.app.composer.loop_menu_open,
+            "dismissing model popover over another trigger must not click through"
+        );
+    });
+
+    // 2. Loop mode popover opens on click 1 and closes cleanly on click 2.
+    window.simulate_click(loop_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| assert!(root.app.composer.loop_menu_open));
+    window.simulate_click(loop_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            !root.app.composer.loop_menu_open,
+            "clicking loop trigger while open must close it cleanly"
+        );
+    });
+
+    // 3. Project picker popover opens on click 1 and closes cleanly on click 2.
+    let picker_pt = window.update(|root, _, _| {
+        let b = root.picker_btn_bounds.get().expect("picker trigger bounds");
+        point(b.center().x, b.center().y)
+    });
+    window.simulate_click(picker_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| assert!(root.app.picker.open));
+    window.simulate_click(picker_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            !root.app.picker.open,
+            "clicking project picker trigger while open must close it cleanly"
+        );
+    });
+
+    // 4. Oracle picker inside Settings opens on click 1, closes ONLY the dropdown on click 2
+    //    (keeping Settings open), and modal scrim occludes underlying triggers.
+    window.update(|root, _, cx| {
+        root.app.cfg.oracle.mode = "auto".into();
+        root.app.oracle.probed_once = true;
+        root.app.open_settings();
+        root.app.settings.tab = 0;
+        root.app.settings.oracle_revealed = true;
+        cx.notify();
+    });
+    window.draw();
+    window.update(|root, _, cx| {
+        let max_y = root.scroll_settings.max_offset().y;
+        root.scroll_settings.set_offset(point(px(0.0), -max_y));
+        cx.notify();
+    });
+    window.draw();
+    window.draw();
+    let oracle_pt = window.update(|root, _, _| {
+        let b = root.oracle_btn_bounds.get().expect("oracle trigger bounds");
+        let sb = root.scroll_settings.bounds();
+        assert!(
+            sb.contains(&b.center()),
+            "oracle trigger {b:?} should be scrolled into settings viewport {sb:?}"
+        );
+        point(b.center().x, b.center().y)
+    });
+    window.simulate_click(oracle_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(root.app.settings.open);
+        assert!(root.app.oracle.picker_open);
+    });
+    window.simulate_click(oracle_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            root.app.settings.open,
+            "closing Oracle dropdown must keep Settings modal open"
+        );
+        assert!(
+            !root.app.oracle.picker_open,
+            "clicking Oracle trigger while open must close dropdown cleanly"
+        );
+    });
+
+    // Clicking modal scrim over model pill closes Settings without opening model popover.
+    window.update(|root, _, _| assert!(root.app.settings.open));
+    window.simulate_click(model_pt, MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(!root.app.settings.open, "clicking modal scrim must dismiss Settings");
+        assert!(
+            !root.app.composer.model_menu_open,
+            "modal scrim must not leak click through to top header buttons"
+        );
+    });
+
+    // 5. Inline stash popup closes cleanly when clicking outside.
+    window.update(|root, _, cx| {
+        root.app.composer.stashed_prompts.push("draft note".into());
+        root.app.composer.stash_popup_open = true;
+        cx.notify();
+    });
+    window.draw();
+    window.simulate_click(point(px(400.0), px(120.0)), MouseButton::Left);
+    window.draw();
+    window.update(|root, _, _| {
+        assert!(
+            !root.app.composer.stash_popup_open,
+            "clicking outside must close stash tray"
+        );
+    });
+}
+
+#[test]
+fn floating_widget_drag_still_tracks_smoothly_with_occlude() {
+    use crate::gui::theme::FolkAssets;
+    use folk::json;
+    use gpui::{point, px, MouseButton, TestApp};
+
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text_system = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    let mut cx = TestApp::with_text_system_and_assets(text_system, Arc::new(FolkAssets));
+    cx.update(register_folk_keybindings);
+
+    let mut window = cx.open_window(|_, cx| {
+        let mut app = FolkApp::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Config::default()
+        });
+        app.demo.mode = true;
+        let w = json::parse(
+            r#"{"id":"drag-w","name":"Drag Card","kind":"text","project":"","content":"hello"}"#,
+        )
+        .unwrap();
+        app.rp.custom = vec![w];
+        app.rp.floating_widgets.insert(
+            "drag-w".into(),
+            crate::gui::persistence::FloatingWidgetLayout {
+                x: 360.0,
+                y: 120.0,
+                w: 300.0,
+                h: 160.0,
+                z: 1,
+            },
+        );
+        FolkRoot::from_app(app, cx)
+    });
+    window.draw();
+    window.draw();
+
+    // Drag the floating widget titlebar via window-level capture-phase drag handling.
+    let start = point(px(460.0), px(136.0));
+    let dest = point(px(540.0), px(200.0));
+    window.simulate_mouse_down(start, MouseButton::Left);
+    window.draw();
+    window.simulate_mouse_move(dest);
+    window.draw();
+    window.simulate_mouse_up(dest, MouseButton::Left);
+    window.draw();
+
+    window.update(|root, _, _| {
+        let lay = root.app.rp.floating_widgets.get("drag-w").unwrap();
+        assert!(
+            (lay.x - 440.0).abs() < 4.0 && (lay.y - 184.0).abs() < 4.0,
+            "floating widget drag must track through .occlude(); got ({}, {})",
+            lay.x,
+            lay.y
+        );
+        assert!(root.dragging_widget.is_none());
+    });
+}
+
+#[test]
+fn regenerate_preserves_transcript_and_metadata_when_locked_or_startup_fails() {
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("folk-gui-regenerate-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tx = dir.join("transcript.json");
+    let meta = dir.join("meta.json");
+    let original = r#"{"role":"system","content":"system"}
+{"role":"user","content":"question"}
+{"role":"assistant","content":"original reply"}"#;
+    fs::write(&tx, original).unwrap();
+    fs::write(&meta, r#"{"turns":[{"tools":3,"secs":15}],"title":"Original"}"#).unwrap();
+    let mut app = FolkApp::new(Config {
+        workdir: dir.clone(),
+        session_dir: Some(dir.clone()),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        context_window: 32_768,
+        ..Config::default()
+    });
+    app.cfg.base_url = "invalid-url".into();
+    let original_meta = fs::read(&meta).unwrap();
+    for locked in [true, false] {
+        let _lock = locked.then(|| agent::session_writer(&app.cfg).unwrap());
+        app.regenerate_last();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.active_is_running() {
+            app.drain_events();
+            assert!(Instant::now() < deadline, "regenerate timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fs::read_to_string(&tx).unwrap(), original);
+        assert_eq!(fs::read(&meta).unwrap(), original_meta);
+        assert!(app.lines.iter().any(|line| line.ends_with("original reply")));
+        assert!(app.lines.last().unwrap().starts_with("ERROR: "));
+        if locked {
+            assert!(app.lines.last().unwrap().contains("active run"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unacknowledged_steer_runs_on_completion_preserving_queued_attachments() {
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("folk-gui-steer-done-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("shot.png");
+    fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let mut app = FolkApp::new(Config {
+        workdir: dir.clone(),
+        session_dir: Some(dir.clone()),
+        base_url: "invalid-url".into(),
+        context_window: 32_768,
+        ..Config::default()
+    });
+    app.demo.mode = true;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (steer_tx, _steer_rx) = std::sync::mpsc::channel();
+    let att = agent::Attachment {
+        name: "shot.png".to_string(),
+        saved_path: img.clone(),
+        bytes: 8,
+        kind: agent::AttachmentKind::Image {
+            mime: "image/png".to_string(),
+            width: Some(1),
+            height: Some(1),
+        },
+        inline_text: None,
+    };
+    app.runs.insert(
+        dir.clone(),
+        ActiveRun {
+            rx,
+            steer_tx,
+            pending_steers: Vec::new(),
+            is_goal: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            partial: String::new(),
+            reasoning: String::new(),
+            live_tool_cmd: None,
+            live_tool_out: String::new(),
+            live_status: None,
+            live_subagents: Vec::new(),
+            active_delegate_header: None,
+            turn_count: 1,
+            tok_chars: 0,
+            first_tok_at: None,
+            last_tok_s: None,
+            ctx_tokens: 0,
+            ctx_measured: false,
+            last_prompt_tokens: None,
+            ctx_breakdown: agent::ContextBreakdown::default(),
+            last_timings: agent::TurnTimings::default(),
+            lines_cache: vec!["You: initial".into()],
+            queued: vec![("after steer".to_string(), vec![att])],
+            last_prompt: "initial".to_string(),
+            pending_question: None,
+            pending_oracle: None,
+            pending_bash: None,
+        },
+    );
+
+    assert!(app.steer_active_run("acked steer".into()));
+    assert!(app.steer_active_run("late steer".into()));
+    tx.send(GuiEvent::Agent(agent::AgentEvent::Steer {
+        text: "acked steer".into(),
+    }))
+    .unwrap();
+    tx.send(GuiEvent::Agent(agent::AgentEvent::Final {
+        text: "done".into(),
+    }))
+    .unwrap();
+    tx.send(GuiEvent::Done).unwrap();
+    assert!(app.drain_events());
+
+    // Only the unacknowledged steer launches as the next run (zero duplicates);
+    // the queued follow-up and its attachment remain intact on the replacement run.
+    let next = app
+        .runs
+        .get(&dir)
+        .expect("unacknowledged steer should start follow-up run on normal completion");
+    assert_eq!(next.last_prompt, "late steer");
+    assert_eq!(next.queued.len(), 1);
+    assert_eq!(next.queued[0].0, "after steer");
+    assert_eq!(next.queued[0].1.len(), 1);
+    assert_eq!(next.queued[0].1[0].name, "shot.png");
+
+    // Let the replacement run settle cleanly before removing the temp directory.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.active_is_running() {
+        app.drain_events();
+        assert!(Instant::now() < deadline, "follow-up run timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        app.composer
+            .stashed_prompts
+            .iter()
+            .any(|p| p.contains("after steer") && p.contains("shot.png")),
+        "queued attachment should remain recoverable if the follow-up run fails"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gui_branch_by_stable_reply_id_survives_compaction_and_rejects_removed_reply() {
+    let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("folk-gui-branch-id-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("sess");
+    let wd = base.join("repo");
+    fs::create_dir_all(&sd).unwrap();
+    fs::create_dir_all(&wd).unwrap();
+
+    let full_tx = [
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("prompt A")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("reply A")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("prompt B")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("reply B")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("prompt C")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("reply C")),
+        ]),
+    ]
+    .iter()
+    .map(Value::to_json)
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(sd.join("transcript.json"), &full_tx).unwrap();
+    persistence::write_session_meta_title(&sd, &wd, "Compaction Branch Test");
+
+    let mut app = FolkApp::new(Config {
+        workdir: wd.clone(),
+        session_dir: Some(sd.clone()),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        context_window: 32_768,
+        ..Config::default()
+    });
+    assert_eq!(app.final_reply_ids.len(), 3);
+    let id_a = app.final_reply_ids[0].clone();
+    let id_b = app.final_reply_ids[1].clone();
+    let id_c = app.final_reply_ids[2].clone();
+
+    // Compact reply A out of transcript.json while UI still holds stale [id_a, id_b, id_c].
+    let compacted_tx = [
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("<context_summary>summary of A</context_summary>")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str(agent::COMPACTION_BRIDGE_ACK)),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("prompt B")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("reply B")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("prompt C")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            ("content".into(), Value::str("reply C")),
+        ]),
+    ]
+    .iter()
+    .map(Value::to_json)
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(sd.join("transcript.json"), &compacted_tx).unwrap();
+
+    // Attempting to branch at compacted-away reply A rejects cleanly without switching sessions.
+    app.branch_current_session_at_reply(&id_a);
+    assert_eq!(app.cfg.session_dir.as_deref(), Some(sd.as_path()));
+    assert!(
+        app.toasts
+            .back()
+            .is_some_and(|t| t.is_error && t.msg.contains("no longer available"))
+    );
+
+    // Branching at reply B using its pre-compaction stable reply_id stops cleanly after B (NO C).
+    app.branch_current_session_at_reply(&id_b);
+    let branched_dir = app.cfg.session_dir.clone().unwrap();
+    assert_ne!(branched_dir, sd);
+    assert!(app.lines.iter().any(|l| l.contains("reply B")));
+    assert!(!app.lines.iter().any(|l| l.contains("reply C")));
+    assert_eq!(app.final_reply_ids, vec![id_b.clone()]);
+
+    // Reopening the compacted original session refreshes final_reply_ids to [id_b, id_c].
+    app.open_session(&sd);
+    assert_eq!(app.final_reply_ids, vec![id_b, id_c]);
+
+    let _ = fs::remove_dir_all(&branched_dir);
     let _ = fs::remove_dir_all(&base);
 }

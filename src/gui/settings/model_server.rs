@@ -833,6 +833,7 @@ impl FolkRoot {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
                         let next = !this.app.oracle.picker_open;
                         this.app.oracle.picker_open = next;
                         this.app.oracle.filter.clear();

@@ -114,6 +114,8 @@ impl FolkApp {
                     ActiveRun {
                         rx,
                         steer_tx,
+                        pending_steers: Vec::new(),
+                        is_goal: false,
                         cancel: cancel.clone(),
                         started: Instant::now(),
                         partial: String::new(),
@@ -129,6 +131,7 @@ impl FolkApp {
                         last_tok_s: None,
                         ctx_tokens: self.rp.ctx_tokens,
                         ctx_measured: self.rp.ctx_measured,
+                        last_prompt_tokens: None,
                         ctx_breakdown: self.rp.ctx_breakdown,
                         last_timings: self.last_timings.clone(),
                         lines_cache: self.lines.clone(),
@@ -206,6 +209,8 @@ impl FolkApp {
                     ActiveRun {
                         rx,
                         steer_tx,
+                        pending_steers: Vec::new(),
+                        is_goal: false,
                         cancel: cancel.clone(),
                         started: Instant::now(),
                         partial: String::new(),
@@ -221,6 +226,7 @@ impl FolkApp {
                         last_tok_s: None,
                         ctx_tokens: self.rp.ctx_tokens,
                         ctx_measured: self.rp.ctx_measured,
+                        last_prompt_tokens: None,
                         ctx_breakdown: self.rp.ctx_breakdown,
                         last_timings: self.last_timings.clone(),
                         lines_cache: self.lines.clone(),

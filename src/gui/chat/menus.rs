@@ -21,6 +21,17 @@ pub(crate) enum PickerEntry {
     Project(String),
 }
 
+pub(crate) fn format_popover_slot_detail(
+    obs_busy: Option<usize>,
+    local_busy: usize,
+    total_slots: usize,
+) -> String {
+    match obs_busy {
+        Some(sb) => format!("{sb}/{total_slots} server busy · {local_busy} local busy"),
+        None => format!("{local_busy} local busy · {total_slots} total"),
+    }
+}
+
 impl FolkRoot {
     pub(crate) fn render_floating_popovers(
         &mut self,
@@ -41,9 +52,11 @@ impl FolkRoot {
             .id("popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.app.close_all_popups();
                     cx.notify();
                 }),
@@ -336,15 +349,10 @@ impl FolkRoot {
             } else if self.app.server.ok {
                 let (busy, total) = self.app.live_slot_usage();
                 let slots_s = if total > 0 {
-                    if busy > 0 {
-                        let avail = total.saturating_sub(busy);
-                        format!(" · {avail}/{total} slots free")
-                    } else {
-                        format!(
-                            " · {total} slot{}",
-                            if total == 1 { "" } else { "s" }
-                        )
-                    }
+                    format!(
+                        " · {}",
+                        crate::gui::right_panel::overview::format_free_slots_label(busy, total)
+                    )
                 } else {
                     String::new()
                 };
@@ -492,10 +500,7 @@ impl FolkRoot {
         if total_slots > 0 || kv_hit.is_some() || speed.is_some() {
             let mut diag = div().flex().flex_col().gap(px(2.5));
             if total_slots > 0 {
-                let slot_detail = match obs_busy {
-                    Some(sb) => format!("{sb}/{total_slots} server · {local_busy} local"),
-                    None => format!("{local_busy}/{total_slots} local"),
-                };
+                let slot_detail = format_popover_slot_detail(obs_busy, local_busy, total_slots);
                 diag = diag.child(
                     div()
                         .flex()
@@ -1097,5 +1102,22 @@ impl FolkRoot {
             .justify_center()
             .child(card)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_popover_slot_detail;
+
+    #[test]
+    fn popover_slot_details_explicitly_label_busy_slots() {
+        assert_eq!(
+            format_popover_slot_detail(Some(2), 1, 4),
+            "2/4 server busy · 1 local busy"
+        );
+        assert_eq!(
+            format_popover_slot_detail(None, 1, 4),
+            "1 local busy · 4 total"
+        );
     }
 }

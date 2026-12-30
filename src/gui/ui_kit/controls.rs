@@ -223,17 +223,18 @@ pub(crate) fn input_box(focused: bool, t: Theme) -> Div {
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(t.r_ctrl))
-        .bg(if focused {
-            with_alpha(t.link, if t.is_light { 16 } else { 22 })
-        } else {
-            t.surface_ctrl
-        })
+        .bg(t.bg)
         .border_1()
-        .border_color(if focused {
-            with_alpha(t.link, 96)
-        } else {
-            gpui::transparent_black()
-        })
+        .border_color(with_alpha(
+            t.input_border,
+            if focused {
+                if t.is_light { 155 } else { 115 }
+            } else if t.is_light {
+                135
+            } else {
+                90
+            },
+        ))
 }
 
 pub(crate) fn hairline_h(t: Theme) -> Div {

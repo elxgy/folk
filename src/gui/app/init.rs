@@ -285,15 +285,40 @@ impl FolkApp {
             next_draft_id += 1;
         }
         let active_draft = if has_session { None } else { Some(0) };
-        let initial_lines = cfg
-            .session_dir
-            .as_ref()
-            .map(|d| session_lines(d))
-            .unwrap_or_default();
-        let initial_ctx = cfg
+        let (initial_lines, initial_reply_ids, initial_ctx) = cfg
             .session_dir
             .as_deref()
-            .map(|d| Self::read_session_context_state_for(d, cfg.oracle.is_enabled()))
+            .map(|d| {
+                let tx_path = d.join("transcript.json");
+                let raw = fs::read_to_string(&tx_path).unwrap_or_default();
+                let mut parsed = Vec::new();
+                let mut parse_ok = !raw.is_empty();
+                if parse_ok {
+                    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                        match folk::json::parse(line) {
+                            Ok(v) => parsed.push(v),
+                            Err(_) => {
+                                parse_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let messages = if parse_ok && !parsed.is_empty() {
+                    parsed
+                } else {
+                    agent::load_transcript_file(&tx_path)
+                };
+                let lines = session_lines_from_messages(d, &messages);
+                let reply_ids = session_final_reply_ids_from_messages(&messages);
+                let ctx = Self::read_session_context_state_from_messages(
+                    d,
+                    cfg.oracle.is_enabled(),
+                    &raw,
+                    &messages,
+                );
+                (lines, reply_ids, ctx)
+            })
             .unwrap_or_default();
         let ctx_window = if cfg.context_window > 0 {
             cfg.context_window
@@ -321,6 +346,7 @@ impl FolkApp {
             .map(|t| t.min(4));
         let mut app = FolkApp {
             lines: initial_lines,
+            final_reply_ids: initial_reply_ids,
             follow: demo_env("NOSCROLL").is_none(),
             scroll_to_bottom_now: demo_env("NOSCROLL").is_none(),
             live_thinking_open: demo_env("THINKING_OPEN").map(|v| v == "1").unwrap_or(false),
@@ -336,6 +362,7 @@ impl FolkApp {
             sessions,
             unread_sessions: HashSet::new(),
             runs: HashMap::new(),
+            run_reply_ids: HashMap::new(),
             wake: RepaintWake::new(),
             any_modal_open: false,
             was_focused: true,
@@ -412,6 +439,7 @@ impl FolkApp {
                 expanded_subagent_rows: HashSet::new(),
                 ctx_tokens: initial_ctx.tokens,
                 ctx_measured: initial_ctx.measured,
+                last_prompt_tokens: None,
                 ctx_breakdown: initial_ctx.breakdown,
                 ctx_expanded: demo_env("CTX_OPEN").is_none_or(|value| value == "1"),
                 overview_scroll_to_top: false,
@@ -587,6 +615,7 @@ impl FolkApp {
                 sel: 0,
                 dir_cache_key: None,
                 dir_cache: Vec::new(),
+                dir_cache_truncated: false,
             },
             palette: PaletteState {
                 open: false,

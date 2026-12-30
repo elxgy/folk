@@ -12,18 +12,16 @@ use std::thread;
 use std::time::Instant;
 
 impl FolkApp {
-    pub(crate) fn steer_active_run(&mut self, text: String) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
+    pub(crate) fn steer_active_run(&mut self, text: String) -> bool {
+        let Some(run) = self.cfg.session_dir.as_ref().and_then(|dir| self.runs.get_mut(dir)) else {
+            return false;
+        };
+        let text = text.trim();
+        if text.is_empty() || run.steer_tx.send(text.to_owned()).is_err() {
+            return false;
         }
-        if let Some(sd) = &self.cfg.session_dir {
-            if let Some(run) = self.runs.get(sd) {
-                if run.steer_tx.send(trimmed.to_string()).is_ok() {
-                    self.toast("Steering injected for next turn", false);
-                }
-            }
-        }
+        run.pending_steers.push(text.to_owned());
+        true
     }
 
     pub(crate) fn queue_followup(&mut self, task: String) {
@@ -66,6 +64,25 @@ impl FolkApp {
         }
     }
 
+    pub(crate) fn branch_current_session_at_reply(&mut self, reply_id: &str) {
+        let Some(src) = self.cfg.session_dir.clone() else {
+            self.toast("Nothing to branch yet.", true);
+            return;
+        };
+        if self.runs.contains_key(&src) {
+            self.toast("Wait for the current turn to finish before branching.", true);
+            return;
+        }
+        match branch_session_at_reply(&src, reply_id, &self.cfg.workdir) {
+            Ok(new_dir) => {
+                self.sessions = load_sessions(Some(&new_dir));
+                self.open_session(&new_dir);
+                self.toast("Branched into a new thread", false);
+            }
+            Err(e) => self.toast(&e, true),
+        }
+    }
+
     pub(crate) fn active_is_running(&self) -> bool {
         self.cfg
             .session_dir
@@ -90,6 +107,18 @@ impl FolkApp {
         echo_user: bool,
         sync_active_ui: bool,
         queued_attachments: Vec<agent::Attachment>,
+    ) {
+        self.start_run_for_session_inner(sd, task, echo_user, sync_active_ui, queued_attachments, false);
+    }
+
+    fn start_run_for_session_inner(
+        &mut self,
+        sd: &Path,
+        task: String,
+        echo_user: bool,
+        sync_active_ui: bool,
+        queued_attachments: Vec<agent::Attachment>,
+        regenerate_last: bool,
     ) {
         let mut cfg = self.cfg.clone();
         if cfg.context_window == 0 && self.server.ctx_window > 0 {
@@ -129,11 +158,16 @@ impl FolkApp {
                 cfg.loop_cfg.verify_cmd = vc;
             }
         }
-        let mut lines_cache = if sync_active_ui {
-            self.lines.clone()
+        let (mut lines_cache, initial_reply_ids) = if sync_active_ui {
+            (self.lines.clone(), self.final_reply_ids.clone())
         } else {
-            session_lines(sd)
+            let msgs = agent::load_transcript_file(&sd.join("transcript.json"));
+            (
+                session_lines_from_messages(sd, &msgs),
+                session_final_reply_ids_from_messages(&msgs),
+            )
         };
+        self.run_reply_ids.insert(sd.to_path_buf(), initial_reply_ids);
         // Drain pending composer attachments ONLY for interactive foreground sends
         // so background queued follow-ups never steal attachments from another thread.
         let mut attachments = queued_attachments;
@@ -170,8 +204,8 @@ impl FolkApp {
         }
         // Ensure CLI / `--demo --session` runs always persist canonical `cwd` (or `no_project`)
         // and a clean title in meta.json so the sidebar groups them properly.
-        let need_cwd = !is_no_proj && session_cwd(sd).is_none();
-        let need_title = session_title(sd).is_none();
+        let need_cwd = !regenerate_last && !is_no_proj && session_cwd(sd).is_none();
+        let need_title = !regenerate_last && session_title(sd).is_none();
         if need_cwd || need_title {
             let title_seed = if need_title {
                 let title_src = format_widget_request_display(&task);
@@ -221,6 +255,8 @@ impl FolkApp {
         let run = ActiveRun {
             rx,
             steer_tx,
+            pending_steers: Vec::new(),
+            is_goal: false,
             cancel: cancel.clone(),
             started: Instant::now(),
             partial: String::new(),
@@ -236,6 +272,7 @@ impl FolkApp {
             last_tok_s: None,
             ctx_tokens: seed_ctx.tokens,
             ctx_measured: seed_ctx.measured,
+            last_prompt_tokens: None,
             ctx_breakdown: seed_ctx.breakdown,
             last_timings: seed_ctx.timings,
             lines_cache,
@@ -317,39 +354,124 @@ impl FolkApp {
                 }
             });
         let wake_bg = self.wake.clone();
+        let run_session_dir = sd.to_path_buf();
         thread::spawn(move || {
-            let outcome = agent::session_writer(&cfg).and_then(|_guard| {
-                let initial = agent::load_or_init_messages_with_attachments(
-                    &transcript_path,
-                    &cfg.workdir,
-                    task,
-                    &attachments,
-                    !echo_user,
-                    cfg.oracle.is_enabled(),
-                    true,
-                );
+            let outcome = agent::session_writer(&cfg).and_then(|guard| {
+                let guard = guard.ok_or_else(|| "Cannot lock session for a safe run.".to_string())?;
+                let mut cfg = cfg;
+                let mut rewind = None;
+                let initial = if regenerate_last {
+                    let mut prepared = prepare_rewind_transcript_locked(&run_session_dir, &guard)?
+                        .ok_or_else(|| "Nothing to regenerate yet.".to_string())?;
+                    if is_widget_agent_request(&prepared.prompt) {
+                        cfg.loop_cfg.mode = agent::LoopMode::Off;
+                    }
+                    let mut initial = std::mem::take(&mut prepared.messages);
+                    if initial.first().and_then(|m| m.get_str("role")) != Some("system") {
+                        initial.insert(
+                            0,
+                            agent::system_message_with_options(
+                                &transcript_path.to_string_lossy(),
+                                &cfg.workdir,
+                                cfg.oracle.is_enabled(),
+                                true,
+                            ),
+                        );
+                    }
+                    let tools = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+                    let bd = agent::wire_context_breakdown(&initial, tools);
+                    let lines = session_lines_from_messages(&run_session_dir, &initial);
+                    let reply_ids = session_final_reply_ids_from_messages(&initial);
+                    let _ = tx_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send(GuiEvent::TranscriptRewound { lines, reply_ids });
+                    let _ = tx_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send(GuiEvent::InitialContext(bd));
+                    wake_bg.notify();
+                    rewind = Some(prepared);
+                    initial
+                } else {
+                    agent::load_or_init_messages_with_attachments(
+                        &transcript_path,
+                        &cfg.workdir,
+                        task,
+                        &attachments,
+                        !echo_user,
+                        cfg.oracle.is_enabled(),
+                        true,
+                    )
+                };
                 let tools = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
-                let bd = agent::wire_context_breakdown(&initial, tools);
-                let _ = tx_sync.lock().unwrap_or_else(|e| e.into_inner()).send(GuiEvent::InitialContext(bd));
-                wake_bg.notify();
-                agent::run_agent_with_loop(
+                if !regenerate_last {
+                    let bd = agent::wire_context_breakdown(&initial, tools);
+                    let _ = tx_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send(GuiEvent::InitialContext(bd));
+                    wake_bg.notify();
+                }
+                let committed_work = AtomicBool::new(false);
+                let run_result = agent::run_agent_with_loop(
                     &cfg,
                     initial,
                     &|e: &AgentEvent| {
+                        if matches!(
+                            e,
+                            AgentEvent::ToolCall { .. }
+                                | AgentEvent::Steer { .. }
+                                | AgentEvent::Final { .. }
+                        ) {
+                            committed_work.store(true, Ordering::Relaxed);
+                        }
                         let _ = tx_sync
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .send(GuiEvent::Agent(e.clone()));
+                            .send(GuiEvent::from_agent(e, &transcript_path, cfg.oracle.is_enabled()));
                         wake_bg.notify();
                     },
                     AgentHooks {
-                        cancel: Some(cancel),
+                        cancel: Some(cancel.clone()),
                         steer_rx: Some(steer_rx),
                         confirm_oracle: Some(confirm_oracle_hook),
                         confirm_bash: Some(confirm_bash_hook),
                         ask_user: Some(ask_user_hook),
                     },
-                )
+                );
+                if let Some(prepared) = rewind {
+                    if (run_result.is_err() || cancel.load(Ordering::Relaxed))
+                        && !committed_work.load(Ordering::Relaxed)
+                    {
+                        let rollback =
+                            restore_prepared_rewind_locked(&run_session_dir, &prepared, &guard);
+                        let original_messages = agent::load_transcript_file(&transcript_path);
+                        let lines = session_lines_from_messages(&run_session_dir, &original_messages);
+                        let reply_ids = session_final_reply_ids_from_messages(&original_messages);
+                        let tools = agent::active_tool_schema_tokens(0, cfg.oracle.is_enabled(), true);
+                        let bd = agent::wire_context_breakdown(&original_messages, tools);
+                        let _ = tx_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .send(GuiEvent::TranscriptRewound { lines, reply_ids });
+                        let _ = tx_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .send(GuiEvent::InitialContext(bd));
+                        if let Err(error) = rollback {
+                            return Err(match run_result {
+                                Err(run_err) => {
+                                    format!("{run_err}; history restore also failed: {error}")
+                                }
+                                Ok(()) => {
+                                    format!("regeneration stopped and history restore failed: {error}")
+                                }
+                            });
+                        }
+                    }
+                }
+                run_result
             });
             let _ = tx_sync
                 .lock()
@@ -439,6 +561,8 @@ impl FolkApp {
         let line = format!("You: {user_prompt}");
         self.lines.push(line);
         let lines_cache = self.lines.clone();
+        self.run_reply_ids
+            .insert(sd.clone(), self.final_reply_ids.clone());
         self.composer.last_prompt = Some(user_prompt.clone());
         self.follow = true;
         self.scroll_to_bottom_now = true;
@@ -481,6 +605,8 @@ impl FolkApp {
         let run = ActiveRun {
             rx,
             steer_tx,
+            pending_steers: Vec::new(),
+            is_goal: true,
             cancel: cancel.clone(),
             started: Instant::now(),
             partial: String::new(),
@@ -496,6 +622,7 @@ impl FolkApp {
             last_tok_s: None,
             ctx_tokens: self.rp.ctx_tokens,
             ctx_measured: self.rp.ctx_measured,
+            last_prompt_tokens: None,
             ctx_breakdown: self.rp.ctx_breakdown,
             last_timings: self.last_timings.clone(),
             lines_cache,
@@ -652,19 +779,10 @@ impl FolkApp {
         let Some(sd) = self.cfg.session_dir.clone() else {
             return;
         };
-        let Some(prompt) = rewind_transcript_to_last_user(&sd) else {
-            self.toast("Nothing to regenerate yet.", true);
-            return;
-        };
-        self.lines = session_lines(&sd);
-        let loaded = self.read_session_context_state(&sd);
-        self.rp.ctx_tokens = loaded.tokens;
-        self.rp.ctx_measured = loaded.measured;
-        self.rp.ctx_breakdown = loaded.breakdown;
-        self.last_timings = loaded.timings;
+        let prompt = self.composer.last_prompt.clone().unwrap_or_default();
         self.follow = true;
         self.scroll_to_bottom_now = true;
-        self.start_run_for_session(&sd, prompt, false, true, Vec::new());
+        self.start_run_for_session_inner(&sd, prompt, false, true, Vec::new(), true);
     }
 
     pub(crate) fn run_task_inner(&mut self, task: String, echo_user: bool) {

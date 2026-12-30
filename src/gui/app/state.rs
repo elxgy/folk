@@ -74,6 +74,7 @@ pub(crate) struct RightPanelState {
     pub(crate) expanded_subagent_rows: HashSet<String>,
     pub(crate) ctx_tokens: usize,
     pub(crate) ctx_measured: bool,
+    pub(crate) last_prompt_tokens: Option<usize>,
     pub(crate) ctx_breakdown: agent::ContextBreakdown,
     pub(crate) ctx_expanded: bool,
     pub(crate) overview_scroll_to_top: bool,
@@ -285,8 +286,9 @@ pub(crate) struct AttachPickerState {
     pub(crate) current_dir: PathBuf,
     pub(crate) selected: Vec<PathBuf>,
     pub(crate) sel: usize,
-    pub(crate) dir_cache_key: Option<PathBuf>,
+    pub(crate) dir_cache_key: Option<(PathBuf, String, bool)>,
     pub(crate) dir_cache: Vec<AttachDirEntry>,
+    pub(crate) dir_cache_truncated: bool,
 }
 
 pub(crate) struct ThreadFindState {

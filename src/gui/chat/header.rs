@@ -94,13 +94,13 @@ impl FolkRoot {
             )
         };
 
-        let ctx_chip: Option<(String, gpui::Hsla)> = if self.app.server.ctx_window > 0 && !rp_shown {
+        let ctx_chip: Option<(String, gpui::Hsla, String)> = if self.app.server.ctx_window > 0 && !rp_shown {
             let ratio = (self.app.rp.ctx_tokens as f32 / self.app.server.ctx_window as f32)
                 .clamp(0.0, 1.0);
             let pct = (ratio * 100.0).round() as u32;
             let col = if ratio >= 0.90 {
                 t.red
-            } else if ratio >= 0.80 {
+            } else if ratio >= 0.75 {
                 t.warn
             } else {
                 t.muted
@@ -115,7 +115,20 @@ impl FolkRoot {
             } else {
                 format!("{est}{pct}%")
             };
-            Some((lbl, col))
+            let budget = folk::agent::ContextBudget::new(
+                &self.app.cfg,
+                self.app.server.ctx_window,
+            );
+            let tooltip = crate::gui::right_panel::overview::format_context_tooltip(
+                self.app.rp.ctx_tokens,
+                self.app.server.ctx_window,
+                self.app.rp.ctx_measured,
+                self.app.rp.last_prompt_tokens,
+                self.app.rp.ctx_breakdown,
+                Some(budget),
+                self.app.cfg.compact,
+            );
+            Some((lbl, col, tooltip))
         } else {
             None
         };
@@ -227,7 +240,7 @@ impl FolkRoot {
             .items_center()
             .gap(px(6.0));
 
-        if let Some((lbl, col)) = ctx_chip {
+        if let Some((lbl, col, tooltip)) = ctx_chip {
             right = right.child(
                 div()
                     .id("hdr-ctx-chip")
@@ -236,6 +249,7 @@ impl FolkRoot {
                     .rounded(px(t.r_ctrl))
                     .bg(t.raised)
                     .cursor_pointer()
+                    .tooltip(folk_tooltip(tooltip))
                     .hover(|s| s.bg(t.hover_side))
                     .flex()
                     .items_center()
@@ -279,6 +293,7 @@ impl FolkRoot {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             let next = !this.app.composer.model_menu_open;
                             this.app.close_all_popups();
                             this.app.composer.model_menu_open = next;

@@ -606,6 +606,7 @@ impl FolkRoot {
                 .id("oracle-picker-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

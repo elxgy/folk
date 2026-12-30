@@ -237,6 +237,12 @@ impl FolkRoot {
                 continue;
             }
             line_to_item.push((i, items.len()));
+            if let Some(rest) = line.strip_prefix("@partial ") {
+                let salt = hash_str("partial", rest).wrapping_add(i as u64);
+                items.push(render_markdown(rest, salt, false, t, &sel_ctx).into_any_element());
+                i += 1;
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("@steer ") {
                 items.push(
                     div()
@@ -536,6 +542,62 @@ impl FolkRoot {
                 .child(icon(ico, 14.0, t.muted))
         };
 
+        let branch_btn = if self.app.final_reply_ids.is_empty() && self.app.cfg.session_dir.is_none() {
+            action_btn(
+                format!("msg-branch-{idx}"),
+                Ico::GitFork,
+                "Branch thread from here",
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.app.branch_current_session(Some(final_ordinal));
+                    cx.notify();
+                }),
+            )
+        } else {
+            let unique_reply_id = self
+                .app
+                .final_reply_ids
+                .get(final_ordinal)
+                .filter(|id| {
+                    !id.is_empty()
+                        && self
+                            .app
+                            .final_reply_ids
+                            .iter()
+                            .filter(|other| other.as_str() == id.as_str())
+                            .count()
+                            == 1
+                })
+                .cloned();
+            if let Some(reply_id) = unique_reply_id {
+                action_btn(
+                    format!("msg-branch-{idx}"),
+                    Ico::GitFork,
+                    "Branch thread from here",
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.app.branch_current_session_at_reply(&reply_id);
+                        cx.notify();
+                    }),
+                )
+            } else {
+                div()
+                    .id(SharedString::from(format!("msg-branch-{idx}")))
+                    .size(px(26.0))
+                    .rounded(px(t.r_chip))
+                    .opacity(0.35)
+                    .tooltip(folk_tooltip("Branch unavailable for this reply"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Ico::GitFork, 14.0, t.muted))
+            }
+        };
+
         let msg_grp = SharedString::from(format!("msg-final-grp-{idx}"));
         let mut bar = div()
             .pt(px(6.0))
@@ -556,16 +618,7 @@ impl FolkRoot {
                     }),
                 ),
             )
-            .child(
-                action_btn(format!("msg-branch-{idx}"), Ico::GitFork, "Branch thread from here")
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.app.branch_current_session(Some(final_ordinal));
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .child(branch_btn)
             .child(
                 action_btn(format!("msg-quote-{idx}"), Ico::Reply, "Quote in composer")
                     .on_mouse_down(
@@ -1169,7 +1222,10 @@ impl FolkRoot {
                     .truncate()
                     .text_size(px(T_CAPTION))
                     .text_color(t.faint)
-                    .child(SharedString::from(format!("Compacted · {}", rest.trim()))),
+                    .child(SharedString::from(match rest.trim() {
+                        "prior context summarized" | "" => "Context compacted".to_string(),
+                        detail => format!("Compacted · {detail}"),
+                    })),
             )
             .child(div().flex_1().h(gpui::px(1.0)).bg(t.hair))
             .into_any_element()

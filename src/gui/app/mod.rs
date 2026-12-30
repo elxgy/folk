@@ -139,10 +139,15 @@ pub(crate) enum ProjectPathState {
 pub(crate) enum GuiEvent {
     Agent(AgentEvent),
     InitialContext(agent::ContextBreakdown),
+    TranscriptRewound {
+        lines: Vec<String>,
+        reply_ids: Vec<String>,
+    },
     ContextUpdated {
         detail: String,
         breakdown: agent::ContextBreakdown,
-        compacted: bool,
+        lines: Option<Vec<String>>,
+        reply_ids: Option<Vec<String>>,
     },
     AskUser {
         req: UserQuestionRequest,
@@ -203,6 +208,8 @@ pub(crate) struct LiveSubagent {
 pub(crate) struct ActiveRun {
     pub(crate) rx: Receiver<GuiEvent>,
     pub(crate) steer_tx: Sender<String>,
+    pub(crate) pending_steers: Vec<String>,
+    pub(crate) is_goal: bool,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) started: Instant,
     pub(crate) partial: String,
@@ -218,6 +225,7 @@ pub(crate) struct ActiveRun {
     pub(crate) last_tok_s: Option<f32>,
     pub(crate) ctx_tokens: usize,
     pub(crate) ctx_measured: bool,
+    pub(crate) last_prompt_tokens: Option<usize>,
     pub(crate) ctx_breakdown: agent::ContextBreakdown,
     pub(crate) last_timings: TurnTimings,
     pub(crate) lines_cache: Vec<String>,
@@ -335,6 +343,7 @@ pub(crate) struct FolkApp {
     // Core conversation & transcript state
     pub(crate) cfg: Config,
     pub(crate) lines: Vec<String>,
+    pub(crate) final_reply_ids: Vec<String>,
     pub(crate) follow: bool,
     pub(crate) scroll_to_bottom_now: bool,
     pub(crate) live_thinking_open: bool,
@@ -352,6 +361,7 @@ pub(crate) struct FolkApp {
     pub(crate) sessions: Vec<(PathBuf, String, String)>,
     pub(crate) unread_sessions: HashSet<PathBuf>,
     pub(crate) runs: HashMap<PathBuf, ActiveRun>,
+    pub(crate) run_reply_ids: HashMap<PathBuf, Vec<String>>,
 
     // Top-level chrome & async wake bridge
     pub(crate) wake: RepaintWake,

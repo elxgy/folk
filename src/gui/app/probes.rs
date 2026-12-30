@@ -582,11 +582,16 @@ impl FolkApp {
                 if let Some(ref m) = h.model {
                     self.server.model = m.clone();
                 }
-                if h.max_context > 0 {
-                    let win_changed = self.server.ctx_window != h.max_context
+                let window = if self.cfg.context_window > 0 {
+                    self.cfg.context_window
+                } else {
+                    h.max_context
+                };
+                if window > 0 {
+                    let win_changed = self.server.ctx_window != window
                         || self.server.last_ctx_window_base != d.base
                         || self.server.last_ctx_window_model != self.server.model;
-                    self.server.ctx_window = h.max_context;
+                    self.server.ctx_window = window;
                     self.server.last_ctx_window_base = d.base.clone();
                     self.server.last_ctx_window_model = self.server.model.clone();
                     if win_changed {
@@ -636,7 +641,9 @@ impl FolkApp {
                         h.loaded = true;
                     }
                 }
-                let effective_ctx = if ctx > 0 {
+                let effective_ctx = if self.cfg.context_window > 0 {
+                    self.cfg.context_window
+                } else if ctx > 0 {
                     ctx
                 } else {
                     d.health.as_ref().map(|h| h.max_context).unwrap_or(0)

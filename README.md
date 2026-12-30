@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.webp" width="960" alt="folk desktop walkthrough: Qwen4-35B-A3B running locally in /goal mode inside an isolated wt-goal worktree, catching a streaming EOF bug via the Implementation Analyst, rolling a fresh Pass 2 context to fix it, and presenting the verified report alongside measured context accounting.">
+  <img src="assets/demo.webp" width="960" alt="folk desktop walkthrough: Qwen4-35B-A3B running locally in /goal mode inside an isolated wt-goal worktree, catching a streaming EOF bug via the Implementation Analyst, rolling a fresh Pass 2 context to fix it, and presenting the verified report alongside the context breakdown.">
   <br>
   <sub><code>Qwen4-35B-A3B</code> running locally on Basalt (4 slots): <code>/goal</code> freezes criteria in an isolated <code>wt-goal</code> worktree, catches an EOF bug via the Implementation Analyst after <code>cargo check</code> passes, rolls a fresh Pass 2 context, and verifies every criterion with <code>file:line</code> proof.</sub>
 </p>
@@ -51,7 +51,7 @@ Local inference runs into hard physical constraints that hosted APIs hide:
 
 `folk-gui` is a native, borderless GPUI `0.3.0` desktop workspace with four dual-mode dark/light themes (`Storm Slate`, `Elbe Nocturne`, `Dresden Lantern`, `Obsidian`) plus JSON custom themes in `~/.folk/themes/`.
 
-- **Overview & measured context:** Real-time **Context** accounting (`Used / Reserved / Available` with reserved-output bar marker, `measured` vs `est.` chip, 4-part breakdown across `Instructions`, `Conversation`, `Tool outputs`, and `Reasoning`, reclaimable estimate, and one-click **Prune** / **Compact**), active `/goal` criteria, Tasks, parallel Subagents, and customizable widgets — with **Files** and **Changes** one click away.
+- **Overview and context** — The sidebar shows used, reserved and available tokens. A tilde marks estimates. Hover over Context for the last server prompt count when available and the automatic compaction threshold. Category totals and reclaimable tokens are estimates. **Prune** shortens tool results, while **Compact** replaces older history with a checkpoint. Tasks, subagents and widgets share the overview, with **Files** and **Changes** one click away.
 - **Integrated PTY terminal drawer:** Toggle a per-thread bottom shell anytime via `Ctrl+J` (or the header toggle), with `vt100` emulation, theme-matched ANSI colors, scrollback jump pill, clear/restart controls, and resizable height.
 - **Detachable native widgets:** Build live GPU-rendered telemetry gauges, sparklines, charts, or SVG cards via `/widget` or **+ › Build with agent**, then detach any card into a draggable, resizable floating block that stays visible even when the right sidebar is collapsed.
 - **In-app attachment picker:** Press **+** in the composer to search workspace files or browse folders with quick-jump places, a hidden-file toggle, and multi-select badges (plus clipboard image paste and drag-and-drop for images & PDFs).
@@ -59,7 +59,7 @@ Local inference runs into hard physical constraints that hosted APIs hide:
 <p align="center">
   <img src="assets/workspace-light.png" width="960" alt="folk in Cloudbreak Light showing an everyday coding thread with parallel subagents, a clean Markdown verification table, and the flat borderless Context breakdown with Used, Reserved, Available, measured status, Reclaimable tokens, and Prune/Compact actions.">
   <br>
-  <sub><b>Overview &amp; Cloudbreak Light:</b> measured Context accounting (<code>Used / Reserved / Available</code>, 4-part breakdown, reclaimable estimate, and one-click <b>Prune</b> / <b>Compact</b>), Basalt slot &amp; KV hit telemetry, active tasks, and parallel subagents.</sub>
+  <sub><b>Overview &amp; Cloudbreak Light:</b> Context usage (<code>Used / Reserved / Available</code>, 4-part breakdown, reclaimable estimate, and one-click <b>Prune</b> / <b>Compact</b>), Basalt slot &amp; KV hit telemetry, active tasks, and parallel subagents.</sub>
 </p>
 
 <p align="center">

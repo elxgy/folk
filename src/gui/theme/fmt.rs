@@ -44,11 +44,26 @@ pub(crate) fn fmt_tokens_compact(n: usize) -> String {
 }
 
 pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    match s.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
     }
-    let kept: String = s.chars().take(max_chars).collect();
-    format!("{kept}…")
+}
+
+pub(crate) fn tool_preview(output: &str) -> String {
+    const LIMIT: usize = 2_000;
+    let Some((end, _)) = output.char_indices().nth(LIMIT) else {
+        return output.to_string();
+    };
+    let head = &output[..end];
+    let hint = output.lines().find(|line| {
+        line.contains("full output saved to ") || line.starts_with("[full extracted content (")
+    });
+    if let Some(hint) = hint.filter(|line| line.len() <= 1024 && !head.contains(line)) {
+        let keep = LIMIT.saturating_sub(hint.chars().count() + 2);
+        return format!("{}\n{hint}", truncate(head, keep));
+    }
+    format!("{head}…")
 }
 
 pub(crate) fn fmt_size(bytes: usize) -> String {
@@ -92,6 +107,21 @@ mod tests {
         assert_eq!(fmt_tokens_compact(44_800), "44.8k");
         assert_eq!(fmt_tokens_compact(262_144), "262k");
         assert_eq!(fmt_tokens_compact(1_000_000), "1.0m");
+    }
+
+    #[test]
+    fn tool_previews_keep_saved_output_references_once() {
+        for hint in [
+            "... [tool output truncated; full output saved to /tmp/a file.txt] ...",
+            "[full extracted content (5000 chars) saved to /tmp/web.md]",
+        ] {
+            let long = "字".repeat(4000);
+            for input in [format!("{long}\n{hint}\ntail"), format!("{hint}\n{long}")] {
+                let preview = tool_preview(&input);
+                assert_eq!(preview.matches(hint).count(), 1);
+                assert!(preview.chars().count() <= 2001);
+            }
+        }
     }
 
     #[test]

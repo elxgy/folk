@@ -127,24 +127,16 @@ impl FolkRoot {
                     .min_w_0()
                     .p(px(12.0))
                     .rounded(px(t.r_card))
-                    .bg(if active {
-                        with_alpha(t.link, if t.is_light { 14 } else { 18 })
-                    } else {
-                        t.bg
-                    })
+                    .bg(if active { t.sel_side } else { t.bg })
                     .border_1()
                     .border_color(if active {
-                        t.link
+                        with_alpha(t.input_border, if t.is_light { 185 } else { 135 })
                     } else {
                         with_alpha(t.hair, if t.is_light { 170 } else { 120 })
                     })
                     .cursor_pointer()
                     .hover(move |s| {
-                        s.bg(if active {
-                            with_alpha(t.link, if t.is_light { 18 } else { 24 })
-                        } else {
-                            t.hover_side
-                        })
+                        s.bg(if active { t.sel_side } else { t.hover_side })
                     })
                     .flex()
                     .flex_col()

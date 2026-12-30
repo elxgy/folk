@@ -381,30 +381,56 @@ impl FolkRoot {
                         _ => {}
                     }
                 });
-                // Window-wide capture-phase drag & release handling for document-wide text selection
-                // so dragging across block gaps, buttons, or margins never misses events or gets stuck.
-                let sel_move_ent = root_entity.clone();
+                // Window-wide capture-phase drag & release handling for text selection, scrollbars,
+                // floating widgets, terminal selection, and panel resizers so drags stay smooth
+                // even across occluded backdrops, floating cards, or block gaps.
+                let drag_move_ent = root_entity.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let dragging = sel_move_ent.read(cx).text_selection.borrow().dragging;
-                    if dragging {
-                        sel_move_ent.update(cx, |this, cx| {
-                            if this.text_selection.borrow_mut().update_drag(ev.position) {
+                    let (sel_drag, any_drag) = {
+                        let r = drag_move_ent.read(cx);
+                        (
+                            r.text_selection.borrow().dragging,
+                            r.dragging_scrollbar.is_some()
+                                || r.app.terminal.selecting
+                                || r.dragging_widget.is_some()
+                                || r.dragging_sidebar
+                                || r.dragging_terminal
+                                || r.dragging_rp,
+                        )
+                    };
+                    if sel_drag || any_drag {
+                        drag_move_ent.update(cx, |this, cx| {
+                            if sel_drag && this.text_selection.borrow_mut().update_drag(ev.position) {
                                 cx.notify();
+                            }
+                            if any_drag {
+                                this.handle_global_mouse_move(ev.position, cx);
                             }
                         });
                     }
                 });
-                let sel_up_ent = root_entity.clone();
+                let drag_up_ent = root_entity.clone();
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
                         return;
                     }
-                    let dragging = sel_up_ent.read(cx).text_selection.borrow().dragging;
-                    if dragging {
-                        let pending_link = sel_up_ent.update(cx, |this, cx| {
+                    let (sel_drag, any_drag) = {
+                        let r = drag_up_ent.read(cx);
+                        (
+                            r.text_selection.borrow().dragging,
+                            r.dragging_scrollbar.is_some()
+                                || r.app.terminal.selecting
+                                || r.dragging_widget.is_some()
+                                || r.dragging_sidebar
+                                || r.dragging_terminal
+                                || r.dragging_rp,
+                        )
+                    };
+                    if sel_drag {
+                        let pending_link = drag_up_ent.update(cx, |this, cx| {
                             let res = this.text_selection.borrow_mut().finish_drag(ev.position);
                             cx.notify();
                             res
@@ -412,6 +438,11 @@ impl FolkRoot {
                         if let Some((url, on_link)) = pending_link {
                             (on_link)(url, window, cx);
                         }
+                    }
+                    if any_drag {
+                        drag_up_ent.update(cx, |this, cx| {
+                            this.finish_global_drags(cx);
+                        });
                     }
                 });
             },

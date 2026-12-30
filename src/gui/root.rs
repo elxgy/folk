@@ -14,8 +14,8 @@ use crate::gui::ui_kit::{
 };
 use gpui::{
     actions, div, prelude::*, App, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
-    FocusHandle, Focusable, Hitbox, KeyBinding, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle,
-    Subscription, UniformListScrollHandle, Window,
+    FocusHandle, Focusable, Hitbox, KeyBinding, MouseUpEvent, Pixels, ScrollHandle, Subscription,
+    UniformListScrollHandle, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1264,6 +1264,82 @@ impl FolkRoot {
         }
         wrote
     }
+    pub(crate) fn handle_global_mouse_move(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = self.app.theme_ui.ui_scale.clamp(0.85, 1.5);
+        let vw = self.last_vw.max(320.0);
+        let vh = self.last_vh.max(240.0);
+        let x: f32 = f32::from(pos.x) / scale;
+        let y_log: f32 = f32::from(pos.y) / scale;
+        if let Some((target, grab_off)) = self.dragging_scrollbar {
+            let y: f32 = pos.y.into();
+            self.apply_scrollbar_drag(target, grab_off, y);
+            cx.notify();
+        } else if self.app.terminal.selecting {
+            if self.update_terminal_drag_selection(pos) {
+                cx.notify();
+            }
+        } else if self.dragging_widget.is_some() {
+            if self.apply_widget_drag(x, y_log, vw, vh) {
+                cx.notify();
+            }
+        } else if self.dragging_sidebar {
+            self.app.side.width = x.clamp(240.0, 420.0);
+            self.app.side.dirty = true;
+            cx.notify();
+        } else if self.dragging_terminal {
+            let max_h = (vh * 0.65)
+                .min((vh - 280.0).max(crate::gui::terminal::MIN_TERMINAL_HEIGHT));
+            self.app.terminal.height = (vh - y_log).clamp(
+                crate::gui::terminal::MIN_TERMINAL_HEIGHT,
+                max_h.max(crate::gui::terminal::MIN_TERMINAL_HEIGHT),
+            );
+            self.app.terminal.dirty = true;
+            cx.notify();
+        } else if self.dragging_rp {
+            let (_, rp_lo, rp_hi, _) = self.app.rp_layout(vw);
+            let next = (vw - x).clamp(rp_lo, rp_hi.max(rp_lo));
+            self.app.rp.width = Some(next.clamp(FolkApp::RP_FLOOR_W, FolkApp::RP_MAX_W));
+            self.app.rp.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_global_drags(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.dragging_scrollbar.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_widget.take().is_some() {
+            self.app.save_settings_live();
+            changed = true;
+        }
+        if self.app.terminal.selecting {
+            self.app.terminal.selecting = false;
+            if let Some(sel) = self.app.terminal.selection {
+                if sel.anchor == sel.head {
+                    self.app.terminal.selection = None;
+                }
+            }
+            changed = true;
+        }
+        if self.dragging_sidebar || self.dragging_rp || self.dragging_terminal {
+            self.dragging_sidebar = false;
+            self.dragging_rp = false;
+            self.dragging_terminal = false;
+            self.app.save_settings_live();
+            self.app.side.dirty = false;
+            self.app.rp.dirty = false;
+            self.app.terminal.dirty = false;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
 }
 
 impl Render for FolkRoot {
@@ -1303,7 +1379,7 @@ impl Render for FolkRoot {
         let vh: f32 = f32::from(vp.height) / scale;
         self.last_vw = vw;
         self.last_vh = vh;
-        let (rp_shown, rp_lo, rp_hi, rp_want) = self.app.rp_layout(vw);
+        let (rp_shown, _rp_lo, _rp_hi, rp_want) = self.app.rp_layout(vw);
         let side_w = self.app.sidebar_width(vw);
         let center_w = (vw - side_w - if rp_shown { rp_want } else { 0.0 }).max(240.0);
         let show_empty = self.app.open_file.is_none()
@@ -1498,9 +1574,7 @@ impl Render for FolkRoot {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut changed = this.text_selection.borrow_mut().clear();
-                    if this.app.rp.add_widget_menu_open || this.app.rp.open_widget_menu.is_some() {
-                        this.app.rp.add_widget_menu_open = false;
-                        this.app.rp.open_widget_menu = None;
+                    if this.app.close_inline_popups() {
                         changed = true;
                     }
                     if changed {
@@ -1586,111 +1660,14 @@ impl Render for FolkRoot {
                     this.trigger_ask_option(oi, cx);
                 }
             }))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let x: f32 = f32::from(ev.position.x) / scale;
-                let y_log: f32 = f32::from(ev.position.y) / scale;
-                if let Some((target, grab_off)) = this.dragging_scrollbar {
-                    let y: f32 = ev.position.y.into();
-                    this.apply_scrollbar_drag(target, grab_off, y);
-                    cx.notify();
-                } else if this.app.terminal.selecting {
-                    if this.update_terminal_drag_selection(ev.position) {
-                        cx.notify();
-                    }
-                } else if this.dragging_widget.is_some() {
-                    if this.apply_widget_drag(x, y_log, vw, vh) {
-                        cx.notify();
-                    }
-                } else if this.dragging_sidebar {
-                    this.app.side.width = x.clamp(240.0, 420.0);
-                    this.app.side.dirty = true;
-                    cx.notify();
-                } else if this.dragging_terminal {
-                    let max_h = (vh * 0.65)
-                        .min((vh - 280.0).max(crate::gui::terminal::MIN_TERMINAL_HEIGHT));
-                    this.app.terminal.height = (vh - y_log)
-                        .clamp(crate::gui::terminal::MIN_TERMINAL_HEIGHT, max_h.max(crate::gui::terminal::MIN_TERMINAL_HEIGHT));
-                    this.app.terminal.dirty = true;
-                    cx.notify();
-                } else if this.dragging_rp {
-                    let next = (vw - x).clamp(rp_lo, rp_hi.max(rp_lo));
-                    this.app.rp.width = Some(next.clamp(FolkApp::RP_FLOOR_W, FolkApp::RP_MAX_W));
-                    this.app.rp.dirty = true;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    let mut changed = false;
-                    if this.dragging_scrollbar.take().is_some() {
-                        changed = true;
-                    }
-                    if this.dragging_widget.take().is_some() {
-                        this.app.save_settings_live();
-                        changed = true;
-                    }
-                    if this.app.terminal.selecting {
-                        this.app.terminal.selecting = false;
-                        if let Some(sel) = this.app.terminal.selection {
-                            if sel.anchor == sel.head {
-                                this.app.terminal.selection = None;
-                            }
-                        }
-                        changed = true;
-                    }
-                    if this.dragging_sidebar || this.dragging_rp || this.dragging_terminal {
-                        this.dragging_sidebar = false;
-                        this.dragging_rp = false;
-                        this.dragging_terminal = false;
-                        this.app.save_settings_live();
-                        this.app.side.dirty = false;
-                        this.app.rp.dirty = false;
-                        this.app.terminal.dirty = false;
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                    let mut changed = false;
                     if this.text_selection.borrow().dragging {
                         let _ = this.text_selection.borrow_mut().finish_drag(ev.position);
-                        changed = true;
-                    }
-                    if this.dragging_scrollbar.take().is_some() {
-                        changed = true;
-                    }
-                    if this.dragging_widget.take().is_some() {
-                        this.app.save_settings_live();
-                        changed = true;
-                    }
-                    if this.app.terminal.selecting {
-                        this.app.terminal.selecting = false;
-                        if let Some(sel) = this.app.terminal.selection {
-                            if sel.anchor == sel.head {
-                                this.app.terminal.selection = None;
-                            }
-                        }
-                        changed = true;
-                    }
-                    if this.dragging_sidebar || this.dragging_rp || this.dragging_terminal {
-                        this.dragging_sidebar = false;
-                        this.dragging_rp = false;
-                        this.dragging_terminal = false;
-                        this.app.save_settings_live();
-                        this.app.side.dirty = false;
-                        this.app.rp.dirty = false;
-                        this.app.terminal.dirty = false;
-                        changed = true;
-                    }
-                    if changed {
                         cx.notify();
                     }
+                    this.finish_global_drags(cx);
                 }),
             );
 
