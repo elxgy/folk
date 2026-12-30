@@ -20,6 +20,7 @@ extern "C" {
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const TERMINATE_GRACE_MS: u64 = 1000;
+pub(super) const MAX_ORACLE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenCodeModelInfo {
@@ -118,6 +119,7 @@ pub(super) fn terminate_process_group(child: &mut std::process::Child) {
 
 pub(super) fn spawn_pipe_reader<R: Read + Send + 'static>(
     mut pipe: R,
+    limit: usize,
 ) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let b = buf.clone();
@@ -129,7 +131,8 @@ pub(super) fn spawn_pipe_reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut g) = b.lock() {
-                        g.extend_from_slice(&chunk[..n]);
+                        let remaining = limit.saturating_add(1).saturating_sub(g.len());
+                        g.extend_from_slice(&chunk[..n.min(remaining)]);
                     }
                 }
                 Err(_) => break,

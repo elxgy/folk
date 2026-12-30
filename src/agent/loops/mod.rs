@@ -11,8 +11,9 @@ mod verify;
 pub use goal::{
     apply_goal_worktree, cleanup_goal_pass_dirs, discard_goal, goal_state_path, load_goal_state,
     parse_goal_command, read_goal_worktree_patch, remove_goal_state, remove_goal_worktree,
-    run_goal_loop, save_goal_state, CriterionStatus, GoalCommand, GoalCriterion, GoalLedgerEntry,
-    GoalRunMode, GoalState, GoalStatus, GOAL_WORKTREE_NAME,
+    run_goal_loop, save_goal_state, try_read_goal_worktree_patch, worktree_changed_files,
+    CriterionStatus, GoalCommand, GoalCriterion, GoalLedgerEntry, GoalRunMode, GoalState,
+    GoalStatus, GOAL_WORKTREE_NAME,
 };
 pub use verify::{
     command_exists, detect_project_check_label, detect_verify_cmd, detect_verify_spec,
@@ -107,6 +108,7 @@ pub fn run_agent_with_loop(
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     hooks: AgentHooks,
 ) -> Result<(), String> {
+    let _writer = crate::agent::leases::session_writer(cfg)?;
     if cfg.depth > 0 || cfg.loop_cfg.mode == LoopMode::Off {
         return run_agent_with_hooks(cfg, initial, on_event, hooks);
     }

@@ -1,9 +1,14 @@
 use crate::json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
+const SNAP_GIT_CAP: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Snapshot {
@@ -19,12 +24,14 @@ fn run_git(workdir: &Path, args: &[&str]) -> Result<String, String> {
 
 fn run_git_env(workdir: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(workdir).args(args);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(workdir)
+        .args(args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
+    let out = crate::agent::bounded_output(&mut cmd, Duration::from_secs(20), SNAP_GIT_CAP)
         .map_err(|e| format!("cannot run git: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -34,11 +41,12 @@ fn run_git_env(workdir: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<
 }
 
 fn run_git_bytes(workdir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workdir)
-        .args(args)
-        .output()
+        .args(args);
+    let out = crate::agent::bounded_output(&mut cmd, Duration::from_secs(20), SNAP_GIT_CAP)
         .map_err(|e| format!("cannot run git: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -129,9 +137,22 @@ fn save_snapshots(session_dir: &Path, snapshots: &[Snapshot]) -> Result<(), Stri
         .collect();
     fs::create_dir_all(session_dir).map_err(|e| e.to_string())?;
     let path = snapshots_file(session_dir);
-    let tmp = session_dir.join("snapshots.json.tmp");
-    fs::write(&tmp, Value::Arr(arr).to_json()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = session_dir.join(format!(".snapshots.json.{}.{seq}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file
+        .write_all(Value::Arr(arr).to_json().as_bytes())
+        .and_then(|_| file.sync_data())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(())
 }
 

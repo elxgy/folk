@@ -1,10 +1,42 @@
 use crate::json::Value;
-use std::fs;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 static EDIT_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_DIFF_LINES: usize = 60;
+const MAX_EDIT_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn path_write_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Lightweight revision token (`rev:<len>:<mtime_ns>`) for optimistic
+/// stale-edit detection without re-reading the file.
+pub fn file_revision_token(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("rev:{}:{mtime}", meta.len()))
+}
 
 pub fn edit_file_tool_def() -> Value {
     Value::obj(vec![
@@ -16,7 +48,7 @@ pub fn edit_file_tool_def() -> Value {
                 (
                     "description".into(),
                     Value::str(
-                        "Replace an exact snippet in a workspace file (empty old_str creates or overwrites the file) and return a unified diff. Falls back to unique whitespace-tolerant line matching if exact match misses.",
+                        "Replace an exact snippet in a workspace file (empty old_str creates a new file; existing files require overwrite: true) and return a unified diff. Falls back to unique whitespace-tolerant line matching if exact match misses.",
                     ),
                 ),
                 (
@@ -43,7 +75,7 @@ pub fn edit_file_tool_def() -> Value {
                                         (
                                             "description".into(),
                                             Value::str(
-                                                "Snippet to replace (empty string creates/overwrites file).",
+                                                "Snippet to replace (empty string creates a new file; requires overwrite: true to replace an existing file).",
                                             ),
                                         ),
                                     ]),
@@ -65,6 +97,26 @@ pub fn edit_file_tool_def() -> Value {
                                         (
                                             "description".into(),
                                             Value::str("Replace all exact occurrences (default false)."),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    "overwrite".into(),
+                                    Value::obj(vec![
+                                        ("type".into(), Value::str("boolean")),
+                                        (
+                                            "description".into(),
+                                            Value::str("Allow replacing an entire existing file when old_str is empty (default false)."),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    "expected_rev".into(),
+                                    Value::obj(vec![
+                                        ("type".into(), Value::str("string")),
+                                        (
+                                            "description".into(),
+                                            Value::str("Optional revision token from repo_map read to reject stale edits."),
                                         ),
                                     ]),
                                 ),
@@ -139,13 +191,43 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
         .parent()
         .ok_or_else(|| format!("error: no parent directory for {}", path.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("error: mkdir {}: {e}", parent.display()))?;
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "error: cannot inspect permissions for {}: {e}",
+                path.display()
+            ))
+        }
+    };
     let seq = EDIT_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let tmp = parent.join(format!(".folk-edit-{fname}.{}.{}", std::process::id(), seq));
-    fs::write(&tmp, content.as_bytes()).map_err(|e| format!("error: write failed: {e}"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("error: create temp file failed: {e}"))?;
+    if let Some(permissions) = permissions {
+        if let Err(e) = file.set_permissions(permissions) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "error: cannot preserve permissions for {}: {e}",
+                path.display()
+            ));
+        }
+    }
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.sync_data()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("error: write failed: {e}"));
+    }
+    drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("error: rename failed: {e}")
@@ -168,8 +250,16 @@ fn split_lines_keep_lf(s: &str) -> Vec<&str> {
 }
 
 fn build_unified_diff(rel: &str, before: &str, after: &str) -> String {
-    let b_norm = before.replace("\r\n", "\n");
-    let a_norm = after.replace("\r\n", "\n");
+    let b_norm: Cow<'_, str> = if before.contains("\r\n") {
+        Cow::Owned(before.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(before)
+    };
+    let a_norm: Cow<'_, str> = if after.contains("\r\n") {
+        Cow::Owned(after.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(after)
+    };
     let bl = split_lines_keep_lf(&b_norm);
     let al = split_lines_keep_lf(&a_norm);
     let min_len = bl.len().min(al.len());
@@ -307,19 +397,57 @@ pub fn apply_edit_file(
     new_str: &str,
     replace_all: bool,
 ) -> Result<String, String> {
+    apply_edit_file_checked(workdir, path, old_str, new_str, replace_all, false, None)
+}
+
+pub fn apply_edit_file_checked(
+    workdir: &Path,
+    path: &str,
+    old_str: &str,
+    new_str: &str,
+    replace_all: bool,
+    overwrite: bool,
+    expected_rev: Option<&str>,
+) -> Result<String, String> {
     let (full, rel) = resolve_workspace_path(workdir, path)?;
+    let lock = path_write_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let existed = full.exists();
+    if let Some(expected) = expected_rev.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = file_revision_token(&full).unwrap_or_else(|| "missing".to_string());
+        if actual != expected {
+            return Err(format!(
+                "error: {rel} changed on disk (expected {expected}, current {actual}); re-read before editing"
+            ));
+        }
+    }
     if old_str.is_empty() {
-        let existed = full.exists();
+        if existed && !overwrite {
+            return Err(format!(
+                "error: {rel} already exists; pass a non-empty old_str to replace a snippet, or pass overwrite: true (with expected_rev) to replace the whole file"
+            ));
+        }
         atomic_write_file(&full, new_str)?;
         let line_count = split_lines_keep_lf(new_str).len();
+        let rev = file_revision_token(&full)
+            .map(|r| format!(" [{r}]"))
+            .unwrap_or_default();
         return Ok(if existed {
-            format!("wrote {rel} ({line_count} lines)")
+            format!("wrote {rel} ({line_count} lines){rev}")
         } else {
-            format!("created {rel} ({line_count} lines)")
+            format!("created {rel} ({line_count} lines){rev}")
         });
     }
-    if !full.exists() {
+    if !existed {
         return Err(format!("error: file not found: {rel}"));
+    }
+    let meta = fs::metadata(&full)
+        .map_err(|e| format!("error: cannot stat {rel}: {e}"))?;
+    if meta.len() as usize > MAX_EDIT_FILE_BYTES {
+        return Err(format!(
+            "error: {rel} exceeds the {} MiB edit_file limit",
+            MAX_EDIT_FILE_BYTES / (1024 * 1024)
+        ));
     }
     let before = fs::read_to_string(&full)
         .map_err(|e| format!("error: cannot read {rel} as UTF-8: {e}"))?;
@@ -446,6 +574,23 @@ mod tests {
         assert!(res.contains("-    let x = 1;"));
         assert!(res.contains("+    let x = 42;"));
         assert!(fs::read_to_string(&f).unwrap().contains("let x = 42;"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_edit_preserves_executable_mode() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_repo("mode");
+        let file = dir.join("run.sh");
+        fs::write(&file, "echo old\n").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o755)).unwrap();
+
+        apply_edit_file(&dir, "run.sh", "old", "new", false).unwrap();
+
+        assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o755);
         let _ = fs::remove_dir_all(&dir);
     }
 

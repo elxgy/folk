@@ -1,11 +1,13 @@
 use crate::agent::Config;
 use std::fs;
-use std::io::Read;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +18,15 @@ extern "C" {
 }
 const SIGKILL: i32 = 9;
 const STREAM_CHUNK_CAP: usize = 4096;
+const LIVE_QUEUE_CAP: usize = 8;
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const LOGIN_PATH_CAPTURE_BYTES: usize = 16 * 1024;
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Reader thread that drains a pipe into `buf` without holding its lock across
-/// the blocking read, signals completion, and optionally forwards raw chunks
-/// over `live_tx` for real-time UI streaming.
+/// Drain the login-shell probe while retaining only a small prefix.
 fn spawn_reader<R: Read + Send + 'static>(
     mut pipe: R,
-    live_tx: Option<mpsc::Sender<String>>,
+    live_tx: Option<SyncSender<String>>,
 ) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let b = buf.clone();
@@ -34,15 +38,327 @@ fn spawn_reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut g) = b.lock() {
-                        g.extend_from_slice(&chunk[..n]);
+                        let remaining = LOGIN_PATH_CAPTURE_BYTES.saturating_sub(g.len());
+                        g.extend_from_slice(&chunk[..n.min(remaining)]);
                     }
                     if let Some(ref ltx) = live_tx {
                         let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
-                        let _ = ltx.send(text);
+                        let _ = ltx.try_send(text);
                     }
                 }
                 Err(_) => break,
             }
+        }
+        let _ = tx.send(());
+    });
+    (buf, rx)
+}
+
+const DEFAULT_MAX_SPILL_BYTES: usize = 64 * 1024 * 1024;
+
+fn max_spill_bytes() -> usize {
+    std::env::var("FOLK_MAX_SPILL_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mib| mib.clamp(1, 512) * 1024 * 1024)
+        .unwrap_or(DEFAULT_MAX_SPILL_BYTES)
+}
+
+fn utf8_floor_boundary(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    let back = end.min(4);
+    for _ in 0..back {
+        if std::str::from_utf8(&bytes[..end]).is_ok() {
+            return end;
+        }
+        end -= 1;
+    }
+    bytes.len()
+}
+
+fn utf8_ceil_boundary(bytes: &[u8]) -> usize {
+    let mut start = 0usize;
+    let max_skip = bytes.len().min(4);
+    while start < max_skip && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    start
+}
+
+struct BoundedOutput {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+    limit: usize,
+    spill_quota: usize,
+    spill_written: usize,
+    target_path: Option<PathBuf>,
+    temp_path: Option<PathBuf>,
+    spill: Option<fs::File>,
+    spill_failed: bool,
+}
+
+impl BoundedOutput {
+    fn new(limit: usize, spill_path: Option<PathBuf>) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            limit: limit.max(1024),
+            spill_quota: max_spill_bytes(),
+            spill_written: 0,
+            target_path: spill_path,
+            temp_path: None,
+            spill: None,
+            spill_failed: false,
+        }
+    }
+
+    fn abort_spill(&mut self) {
+        self.spill_failed = true;
+        self.spill = None;
+        if let Some(path) = self.temp_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let next_total = self.total.saturating_add(bytes.len());
+        if self.spill.is_none() && !self.spill_failed && next_total > self.limit {
+            let overflow_at = self.limit.saturating_sub(self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..overflow_at]);
+            if let Some(path) = &self.target_path {
+                let first_total = self.head.len().saturating_add(bytes.len() - overflow_at);
+                if first_total > self.spill_quota {
+                    self.spill_failed = true;
+                } else {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp =
+                        path.with_extension(format!("folk-{}-{seq}.tmp", std::process::id()));
+                    match fs::File::create(&tmp) {
+                        Ok(mut file) => {
+                            if file.write_all(&self.head).is_ok()
+                                && file.write_all(&bytes[overflow_at..]).is_ok()
+                            {
+                                self.temp_path = Some(tmp);
+                                self.spill = Some(file);
+                                self.spill_written = first_total;
+                            } else {
+                                let _ = fs::remove_file(tmp);
+                                self.spill_failed = true;
+                            }
+                        }
+                        Err(_) => self.spill_failed = true,
+                    }
+                }
+            } else {
+                self.spill_failed = true;
+            }
+            self.head.truncate(self.limit / 2);
+        } else if self.spill.is_some() {
+            if self.spill_written.saturating_add(bytes.len()) > self.spill_quota {
+                self.abort_spill();
+            } else if self
+                .spill
+                .as_mut()
+                .is_some_and(|file| file.write_all(bytes).is_err())
+            {
+                self.abort_spill();
+            } else {
+                self.spill_written = self.spill_written.saturating_add(bytes.len());
+            }
+        } else if self.total <= self.limit && self.head.len() < self.limit {
+            let take = (self.limit - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+        }
+
+        let tail_limit = self.limit / 2;
+        self.tail.extend(bytes.iter().copied());
+        while self.tail.len() > tail_limit {
+            self.tail.pop_front();
+        }
+        self.total = next_total;
+    }
+
+    fn displayed_bytes(&self) -> Vec<u8> {
+        if self.total <= self.limit {
+            return self.head.clone();
+        }
+        let head_end = utf8_floor_boundary(&self.head);
+        let tail_vec: Vec<u8> = self.tail.iter().copied().collect();
+        let tail_start = utf8_ceil_boundary(&tail_vec);
+        let mut out = Vec::with_capacity(head_end + tail_vec.len().saturating_sub(tail_start) + 64);
+        out.extend_from_slice(&self.head[..head_end]);
+        out.extend_from_slice(b"\n... [tool output truncated in memory] ...\n");
+        out.extend_from_slice(&tail_vec[tail_start..]);
+        out
+    }
+
+    fn full_bytes(&self) -> Option<Vec<u8>> {
+        (self.total <= self.limit).then(|| self.head.clone())
+    }
+
+    fn spilled_path(&self) -> Option<&Path> {
+        self.temp_path
+            .as_deref()
+            .filter(|_| !self.spill_failed && self.total > self.limit)
+    }
+}
+
+impl Drop for BoundedOutput {
+    fn drop(&mut self) {
+        self.spill = None;
+        if let Some(path) = self.temp_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct CaptureSnapshot {
+    display: Vec<u8>,
+    full: Option<Vec<u8>>,
+    spill: Option<PathBuf>,
+    had_output: bool,
+}
+
+fn capture_snapshot(capture: &Arc<Mutex<BoundedOutput>>, complete: bool) -> CaptureSnapshot {
+    let Ok(mut capture) = capture.lock() else {
+        return CaptureSnapshot {
+            display: Vec::new(),
+            full: Some(Vec::new()),
+            spill: None,
+            had_output: false,
+        };
+    };
+    let display = capture.displayed_bytes();
+    let full = capture.full_bytes();
+    let had_output = capture.total > 0;
+    let spill = if complete {
+        capture
+            .spilled_path()
+            .map(Path::to_path_buf)
+            .and_then(|_| capture.temp_path.take())
+    } else {
+        if let Some(path) = capture.temp_path.take() {
+            let _ = fs::remove_file(path);
+        }
+        None
+    };
+    if capture.spill_failed {
+        if let Some(path) = capture.temp_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    CaptureSnapshot {
+        display,
+        full,
+        spill,
+        had_output,
+    }
+}
+
+fn cleanup_snapshot_spill(capture: Option<&CaptureSnapshot>) {
+    if let Some(path) = capture.and_then(|s| s.spill.as_ref()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn write_capture_section(
+    file: &mut fs::File,
+    label: &str,
+    capture: Option<&CaptureSnapshot>,
+) -> std::io::Result<()> {
+    writeln!(file, "[{label}]")?;
+    if let Some(capture) = capture {
+        if let Some(path) = &capture.spill {
+            let mut source = fs::File::open(path)?;
+            std::io::copy(&mut source, file)?;
+        } else if let Some(full) = &capture.full {
+            file.write_all(full)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "complete output was not retained",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_full_spill(
+    path: &Path,
+    status: &str,
+    stdout: Option<&CaptureSnapshot>,
+    stderr: Option<&CaptureSnapshot>,
+) -> bool {
+    let stdout_complete = stdout.map_or(true, |s| s.full.is_some() || s.spill.is_some());
+    let stderr_complete = stderr.map_or(true, |s| !s.had_output || s.full.is_some() || s.spill.is_some());
+    if !stdout_complete || !stderr_complete {
+        cleanup_snapshot_spill(stdout);
+        cleanup_snapshot_spill(stderr);
+        return false;
+    }
+    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("folk-{}-{seq}.tmp", std::process::id()));
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            cleanup_snapshot_spill(stdout);
+            cleanup_snapshot_spill(stderr);
+            return false;
+        }
+    }
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        writeln!(file, "{status}")?;
+        write_capture_section(&mut file, "stdout", stdout)?;
+        if stderr.is_some_and(|s| s.had_output) {
+            write_capture_section(&mut file, "stderr", stderr)?;
+        }
+        file.flush()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    cleanup_snapshot_spill(stdout);
+    cleanup_snapshot_spill(stderr);
+    result.is_ok()
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    capture_limit: usize,
+    spill_path: Option<PathBuf>,
+    live_tx: Option<SyncSender<String>>,
+) -> (Arc<Mutex<BoundedOutput>>, Receiver<()>) {
+    let buf = Arc::new(Mutex::new(BoundedOutput::new(capture_limit, spill_path)));
+    let b = buf.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut capture) = b.lock() {
+                        capture.push(&chunk[..n]);
+                    }
+                    if let Some(ref ltx) = live_tx {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        let _ = ltx.try_send(text);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut capture) = b.lock() {
+            if let Some(file) = capture.spill.as_mut() {
+                let _ = file.flush();
+            }
+            capture.spill.take();
         }
         let _ = tx.send(());
     });
@@ -463,7 +779,14 @@ pub fn run_bash_streaming(
     if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
         return ("[stopped by user]\n".to_string(), true);
     }
-    let mut cmd = Command::new("bash");
+    let Some(_permit) = super::resources::acquire(cancel) else {
+        return ("[stopped by user]".into(), true);
+    };
+    let mut cmd = match super::resources::shell() {
+        Ok(cmd) => cmd,
+        Err(err) => return (err, true),
+    };
+    super::resources::configure_child(&mut cmd);
     cmd.arg("-c")
         .arg(command)
         .current_dir(&cfg.workdir)
@@ -482,33 +805,45 @@ pub fn run_bash_streaming(
         Err(e) => return (format!("failed to spawn bash: {}", e), true),
     };
     let (live_tx, live_rx) = if on_chunk.is_some() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LIVE_QUEUE_CAP);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
+    let capture_limit = cfg
+        .max_output_chars
+        .saturating_sub(256)
+        .clamp(1_024, MAX_CAPTURE_BYTES);
     let (stdout, stdout_done) = match child.stdout.take() {
         Some(h) => {
-            let (b, rx) = spawn_reader(h, live_tx.clone());
+            let stream_path = spill_path.map(|p| p.with_extension("stdout"));
+            let (b, rx) = spawn_bounded_reader(h, capture_limit, stream_path, live_tx.clone());
             (Some(b), Some(rx))
         }
         None => (None, None),
     };
     let (stderr, stderr_done) = match child.stderr.take() {
         Some(h) => {
-            let (b, rx) = spawn_reader(h, live_tx);
+            let stream_path = spill_path.map(|p| p.with_extension("stderr"));
+            let (b, rx) = spawn_bounded_reader(h, capture_limit, stream_path, live_tx);
             (Some(b), Some(rx))
         }
         None => (None, None),
     };
 
     let start = Instant::now();
-    let (timed_out, was_cancelled, code) = loop {
+    let (timed_out, was_cancelled, code, signal_num) = loop {
         if let Some(ref lrx) = live_rx {
             drain_live(lrx, on_chunk);
         }
         match child.try_wait() {
-            Ok(Some(status)) => break (false, false, status.code()),
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                let sig = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(not(unix))]
+                let sig: Option<i32> = None;
+                break (false, false, status.code(), sig);
+            }
             Ok(None) => {
                 if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                     unsafe {
@@ -516,7 +851,7 @@ pub fn run_bash_streaming(
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    break (false, true, None);
+                    break (false, true, None, None);
                 }
                 if start.elapsed() >= Duration::from_secs(timeout_secs) {
                     unsafe {
@@ -524,11 +859,18 @@ pub fn run_bash_streaming(
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    break (true, false, None);
+                    break (true, false, None, None);
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return (format!("poll failed: {}", e), true),
+            Err(e) => {
+                unsafe {
+                    kill(-(child.id() as i32), SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return (format!("poll failed: {}", e), true);
+            }
         }
     };
     let grace = if timed_out || was_cancelled {
@@ -536,65 +878,83 @@ pub fn run_bash_streaming(
     } else {
         Duration::from_millis(300)
     };
-    if let Some(rx) = stdout_done {
-        let _ = rx.recv_timeout(grace);
-    }
-    if let Some(rx) = stderr_done {
-        let _ = rx.recv_timeout(grace);
-    }
+    let stdout_complete = stdout_done
+        .map(|rx| rx.recv_timeout(grace).is_ok())
+        .unwrap_or(true);
+    let stderr_complete = stderr_done
+        .map(|rx| rx.recv_timeout(grace).is_ok())
+        .unwrap_or(true);
     if let Some(ref lrx) = live_rx {
         drain_live(lrx, on_chunk);
     }
-    let out = stdout
+    let stdout_capture = stdout.as_ref().map(|b| capture_snapshot(b, stdout_complete));
+    let stderr_capture = stderr.as_ref().map(|b| capture_snapshot(b, stderr_complete));
+    let out = stdout_capture
         .as_ref()
-        .map(|b| {
-            b.lock()
-                .map(|g| String::from_utf8_lossy(&g).into_owned())
-                .unwrap_or_default()
-        })
+        .map(|c| String::from_utf8_lossy(&c.display).into_owned())
         .unwrap_or_default();
-    let err = stderr
+    let err = stderr_capture
         .as_ref()
-        .map(|b| {
-            b.lock()
-                .map(|g| String::from_utf8_lossy(&g).into_owned())
-                .unwrap_or_default()
-        })
+        .map(|c| String::from_utf8_lossy(&c.display).into_owned())
         .unwrap_or_default();
 
-    let mut result = String::new();
-    if was_cancelled {
-        result.push_str("[stopped by user]\n");
+    let status_line = if was_cancelled {
+        "[stopped by user]".to_string()
     } else if timed_out {
-        result.push_str(&format!("[timed out after {}s]\n", timeout_secs));
+        format!("[timed out after {}s]", timeout_secs)
     } else if let Some(c) = code {
-        result.push_str(&format!("exit code: {}\n", c));
+        format!("exit code: {}", c)
+    } else if let Some(sig) = signal_num {
+        format!("exit code: ? (killed by signal {sig})")
     } else {
-        result.push_str("exit code: ?\n");
-    }
+        "exit code: ?".to_string()
+    };
+    let mut result = format!("{status_line}\n");
     result.push_str(&out);
     if !err.trim().is_empty() {
         result.push_str("\n[stderr]\n");
         result.push_str(&err);
     }
-    let is_error = was_cancelled || timed_out || matches!(code, Some(c) if c != 0);
+    let is_error = was_cancelled || timed_out || code.map_or(true, |c| c != 0);
     let cleaned = sanitize_terminal_output(&result);
-    if cleaned.chars().count() > cfg.max_output_chars {
-        if let Some(p) = spill_path {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
+    if let Some(p) = spill_path {
+        let has_full_spill = stdout_capture.as_ref().is_some_and(|c| c.spill.is_some())
+            || stderr_capture.as_ref().is_some_and(|c| c.spill.is_some());
+        if has_full_spill
+            && stdout_complete
+            && stderr_complete
+            && write_full_spill(p, &status_line, stdout_capture.as_ref(), stderr_capture.as_ref())
+        {
+            if cleaned.chars().count() > cfg.max_output_chars {
+                return (
+                    truncate_middle_with_existing_spill(&cleaned, cfg.max_output_chars, Some(p)),
+                    is_error,
+                );
             }
-            let _ = fs::write(p, &result);
-            return (
-                truncate_middle_with_existing_spill(&cleaned, cfg.max_output_chars, Some(p)),
-                is_error,
+            let cleaned = cleaned.replace(
+                "[tool output truncated in memory]",
+                &format!("[tool output truncated; full output saved to {}]", p.display()),
             );
+            return (cleaned, is_error);
         }
     }
-    (
-        truncate_middle(&cleaned, cfg.max_output_chars, spill_path),
-        is_error,
-    )
+    cleanup_snapshot_spill(stdout_capture.as_ref());
+    cleanup_snapshot_spill(stderr_capture.as_ref());
+    if cleaned.chars().count() > cfg.max_output_chars {
+        let complete_in_memory = stdout_capture
+            .as_ref()
+            .map_or(true, |c| c.full.is_some())
+            && stderr_capture.as_ref().map_or(true, |c| c.full.is_some());
+        return (
+            truncate_middle(
+                &cleaned,
+                cfg.max_output_chars,
+                complete_in_memory.then_some(spill_path).flatten(),
+            ),
+            is_error,
+        );
+    }
+    (cleaned, is_error)
 }
 
 /// Strip ANSI CSI/OSC escape sequences and collapse `\r`-overwritten progress
@@ -753,6 +1113,41 @@ mod tests {
         let disk = fs::read_to_string(&spill).unwrap();
         assert_eq!(disk, body);
         let _ = fs::remove_file(&spill);
+    }
+
+    #[test]
+    fn bash_capture_is_bounded_and_preserves_full_spill() {
+        let dir = std::env::temp_dir().join(format!(
+            "folk-bash-capture-{}-{}",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let spill = dir.join("tool-output.txt");
+        let mut config = cfg();
+        config.max_output_chars = 2048;
+        let (output, failed) = run_bash_streaming(
+            &config,
+            "printf 'BEGIN\\n'; head -c 1048576 /dev/zero | tr '\\000' x; printf '\\nEND_MARKER\\n'",
+            10,
+            None,
+            Some(&spill),
+            None,
+        );
+        assert!(!failed, "{output}");
+        assert!(output.contains("BEGIN"), "missing head: {output}");
+        assert!(output.contains("END_MARKER"), "missing tail: {output}");
+        assert!(output.contains("full output saved to"), "missing spill link: {output}");
+        let saved = fs::read_to_string(&spill).unwrap();
+        assert!(saved.len() > 1_000_000, "spill was truncated to {} bytes", saved.len());
+        assert!(saved.contains("BEGIN") && saved.contains("END_MARKER"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signaled_shell_exit_is_an_error() {
+        let (output, failed) = run_bash_with_code(&cfg(), "kill -TERM $$", 5);
+        assert!(failed, "signaled command was treated as success: {output}");
     }
 
     #[test]

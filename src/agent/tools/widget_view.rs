@@ -7,7 +7,9 @@ const MAX_DEPTH: usize = 12;
 const MAX_TEXT_CHARS: usize = 4096;
 const MAX_SVG_CHARS: usize = 24 * 1024;
 
-const TONES: &[&str] = &["default", "muted", "faint", "accent", "ok", "warn", "danger"];
+const TONES: &[&str] = &[
+    "default", "muted", "faint", "accent", "ok", "warn", "danger",
+];
 const BADGE_TONES: &[&str] = &["neutral", "muted", "accent", "ok", "warn", "danger"];
 const SURFACE_TONES: &[&str] = &["subtle", "raised", "accent", "ok", "warn", "danger"];
 const WIDGET_ICONS: &[&str] = &[
@@ -682,16 +684,13 @@ fn validate_icon_name(name: &str, path: &str, in_repeat: bool) -> Result<(), Str
     Ok(())
 }
 
-fn optional_threshold(
-    node: &Value,
-    key: &str,
-    path: &str,
-    in_repeat: bool,
-) -> Result<(), String> {
+fn optional_threshold(node: &Value, key: &str, path: &str, in_repeat: bool) -> Result<(), String> {
     if let Some(value) = node.get(key) {
         validate_number_or_binding(value, &format!("{path}.{key}"), in_repeat)?;
         if matches!(value, Value::Num(n) if !(0.0..=100.0).contains(n)) {
-            return Err(format!("{path}.{key} must be a percentage between 0 and 100"));
+            return Err(format!(
+                "{path}.{key} must be a percentage between 0 and 100"
+            ));
         }
     }
     Ok(())

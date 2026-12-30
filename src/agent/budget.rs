@@ -123,7 +123,7 @@ impl ContextBudget {
     pub fn generation_limit(self, prompt: usize) -> usize {
         let room = self.available_total(prompt);
         if room == 0 {
-            return 1;
+            return 0;
         }
         // Leave a small tokenizer slack buffer when tight, without starving normal turns.
         let slack = (self.safety_margin / 4).clamp(64, 512).min(room / 4);
@@ -387,6 +387,8 @@ pub(crate) struct PromptAccounting {
     measured_prefix_len: usize,
     prefix_mutated: bool,
     tokenizer_supported: Option<bool>,
+    cached_prunable_key: (usize, usize),
+    cached_prunable: (usize, usize),
 }
 
 impl PromptAccounting {
@@ -405,6 +407,8 @@ impl PromptAccounting {
             measured_prefix_len: 0,
             prefix_mutated: false,
             tokenizer_supported: None,
+            cached_prunable_key: (0, 0),
+            cached_prunable: (0, 0),
         }
     }
 
@@ -420,6 +424,7 @@ impl PromptAccounting {
         self.measured_raw_total = 0;
         self.measured_prefix_len = 0;
         self.prefix_mutated = true;
+        self.cached_prunable_key = (0, 0);
     }
 
     /// Mark a specific message index dirty (e.g. turn trailer appended or single
@@ -548,6 +553,29 @@ impl PromptAccounting {
             }
         }
         self.cached_reasoning = self.cached_reasoning.saturating_sub(est.reasoning_tokens);
+    }
+
+    pub(crate) fn breakdown(&mut self, messages: &[Value]) -> super::ContextBreakdown {
+        let (prunable_count, prunable_tokens) = if self.cached_tool > 0 {
+            let key = (messages.len(), self.cached_tool);
+            if self.cached_prunable_key != key {
+                self.cached_prunable = super::tools::prunable_stats(messages, messages.len());
+                self.cached_prunable_key = key;
+            }
+            self.cached_prunable
+        } else {
+            self.cached_prunable_key = (0, 0);
+            self.cached_prunable = (0, 0);
+            (0, 0)
+        };
+        super::ContextBreakdown {
+            system_tokens: self.cached_system + self.tool_schema_tokens,
+            chat_tokens: self.cached_chat,
+            tool_tokens: self.cached_tool,
+            reasoning_tokens: self.cached_reasoning,
+            prunable_count,
+            prunable_tokens,
+        }
     }
 
     fn raw_total(&self, empty: bool) -> usize {
@@ -758,11 +786,14 @@ fn server_prompt_tokens(
     include_ask_user: bool,
     cancel: Option<&AtomicBool>,
 ) -> ServerTokenProbe {
+    let has_active_images = messages
+        .iter()
+        .enumerate()
+        .skip(layout.image_keep_from)
+        .any(|(_, m)| super::attachments::count_message_images(m) > 0);
     if !super::is_local_url(&cfg.base_url)
         || !matches!(client.prefix.as_str(), "" | "/v1")
-        || messages
-            .iter()
-            .any(|m| super::attachments::count_message_images(m) > 0)
+        || has_active_images
         || cancel.is_some_and(|f| f.load(Ordering::Relaxed))
     {
         return ServerTokenProbe::SkippedOrTransient;
@@ -882,6 +913,7 @@ mod tests {
         let cfg = Config::default();
         let b = ContextBudget::new(&cfg, 262_144);
         assert_eq!(b.generation_limit(100_000), 16_384);
+        assert_eq!(b.generation_limit(262_144), 0);
         let tight = b.generation_limit(249_029);
         assert!(tight < 13_115 && tight >= 12_000, "got {tight}");
         assert!(249_029 + tight < 262_144);

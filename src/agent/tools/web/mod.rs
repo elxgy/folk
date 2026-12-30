@@ -140,7 +140,11 @@ pub(super) fn curl_request(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err("[stopped by user]".to_string());
     }
+    let Some(_fetch_permit) = crate::agent::resources::acquire_web_fetch(cancel) else {
+        return Err("[stopped by user]".to_string());
+    };
     let mut cmd = Command::new("curl");
+    crate::agent::resources::configure_child(&mut cmd);
     cmd.args([
         "-q",
         "--globoff",
@@ -303,7 +307,6 @@ pub(super) fn curl_request(
         })
     }
 }
-
 
 fn pretty_json_if_compact(raw: &str) -> String {
     let trimmed = raw.trim();

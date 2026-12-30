@@ -8,6 +8,7 @@ pub const CANCELLED_ERR: &str = "__folk_cancelled__";
 pub const STREAM_ABORTED_ERR: &str = "__folk_stream_aborted__";
 const MAX_CHUNK: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 256 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const CANCEL_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_STREAM_IDLE_SECS: u64 = 120;
@@ -323,7 +324,7 @@ impl Client {
     }
 
     /// POST and stream Server-Sent Events: `on_data` is called with the
-    /// payload bytes of every `data:` line (raw JSON, not `[DONE]`).
+    /// payload bytes of every `data:` line (including `[DONE]`).
     /// Works with both chunked and content-length bodies.
     pub fn post_stream(
         &self,
@@ -404,6 +405,7 @@ impl Client {
         let mut raw = Vec::new();
         if chunked {
             let mut sse = SseSplitter::new();
+            let mut saw_zero_chunk = false;
             loop {
                 let msg = if saw_stream_bytes { "stream stalled (idle timeout)" } else { "read timed out" };
                 let mut size_line = String::new();
@@ -412,6 +414,7 @@ impl Client {
                 }
                 let size = parse_chunk_size(&size_line)?;
                 if size == 0 {
+                    saw_zero_chunk = true;
                     break;
                 }
                 if size > MAX_CHUNK {
@@ -427,7 +430,7 @@ impl Client {
                 if status == 200 {
                     saw_stream_bytes = true;
                     deadline = Instant::now() + idle_timeout;
-                    sse.feed(&chunk, on_data);
+                    sse.feed(&chunk, on_data)?;
                     if let Some(reason) = stop_reason(cancel, abort) {
                         return Err(reason.to_string());
                     }
@@ -435,6 +438,9 @@ impl Client {
                     let take = chunk.len().min(MAX_ERROR_BODY - raw.len());
                     raw.extend_from_slice(&chunk[..take]);
                 }
+            }
+            if !saw_zero_chunk {
+                return Err("unexpected EOF before end of chunked stream".into());
             }
             if status == 200 {
                 sse.finish(on_data);
@@ -445,13 +451,17 @@ impl Client {
                 .unwrap_or(MAX_ERROR_BODY);
             read_to_end_cancelable(&mut reader, &mut raw, cap, cancel, abort, deadline, "read timed out")?;
         } else {
+            let expected_len = content_length_header(&headers);
+            let mut bytes_read = 0usize;
             let mut event: Vec<u8> = Vec::new();
             loop {
                 let msg = if saw_stream_bytes { "stream stalled (idle timeout)" } else { "read timed out" };
                 let mut line = String::new();
-                if read_line_cancelable(&mut reader, &mut line, cancel, abort, deadline, msg)? == 0 {
+                let n = read_line_cancelable(&mut reader, &mut line, cancel, abort, deadline, msg)?;
+                if n == 0 {
                     break;
                 }
+                bytes_read = bytes_read.saturating_add(n);
                 saw_stream_bytes = true;
                 deadline = Instant::now() + idle_timeout;
                 if line == "\r\n" || line == "\n" {
@@ -461,7 +471,15 @@ impl Client {
                         return Err(reason.to_string());
                     }
                 } else {
+                    if event.len().saturating_add(line.len()) > MAX_SSE_EVENT_BYTES {
+                        return Err("SSE event exceeds 8 MiB limit".into());
+                    }
                     event.extend_from_slice(line.as_bytes());
+                }
+            }
+            if let Some(exp) = expected_len {
+                if bytes_read < exp {
+                    return Err("unexpected EOF before end of stream".into());
                 }
             }
             emit_event(&event, on_data);
@@ -623,13 +641,17 @@ impl SseSplitter {
     fn new() -> Self {
         Self { buf: Vec::new() }
     }
-    fn feed(&mut self, bytes: &[u8], on_data: &mut dyn FnMut(&[u8])) {
+    fn feed(&mut self, bytes: &[u8], on_data: &mut dyn FnMut(&[u8])) -> Result<(), String> {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_SSE_EVENT_BYTES {
+            return Err("SSE event exceeds 8 MiB limit".into());
+        }
         self.buf.extend_from_slice(bytes);
         while let Some((pos, sep)) = find_event_boundary(&self.buf) {
             let ev: Vec<u8> = self.buf.drain(..pos).collect();
             self.buf.drain(..sep);
             emit_event(&ev, on_data);
         }
+        Ok(())
     }
     fn finish(&mut self, on_data: &mut dyn FnMut(&[u8])) {
         if !self.buf.is_empty() {
@@ -651,7 +673,8 @@ fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// One SSE event may carry several `data:` lines (joined with `\n` per spec);
-/// `data:` may be followed by an optional single space; `[DONE]` is dropped.
+/// `data:` may be followed by an optional single space. Preserve `[DONE]` so
+/// callers can distinguish a completed stream from a connection that just closed.
 fn emit_event(event: &[u8], on_data: &mut dyn FnMut(&[u8])) {
     let mut data: Vec<u8> = Vec::new();
     let mut saw_data = false;
@@ -670,7 +693,7 @@ fn emit_event(event: &[u8], on_data: &mut dyn FnMut(&[u8])) {
             saw_data = true;
         }
     }
-    if saw_data && data != b"[DONE]" {
+    if saw_data {
         on_data(&data);
     }
 }
@@ -710,6 +733,15 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn sse_done_marker_is_forwarded_to_chat_parser() {
+        let mut events = Vec::new();
+        emit_event(b"data: [DONE]\n\n", &mut |payload| {
+            events.push(payload.to_vec());
+        });
+        assert_eq!(events, vec![b"[DONE]".to_vec()]);
+    }
 
     #[test]
     fn base_url_parses_host_port_prefix() {
@@ -753,7 +785,7 @@ mod tests {
         let mut sse = SseSplitter::new();
         let mut sink = |p: &[u8]| out.push(String::from_utf8_lossy(p).into_owned());
         for c in chunks {
-            sse.feed(c, &mut sink);
+            sse.feed(c, &mut sink).unwrap();
         }
         sse.finish(&mut sink);
         out
@@ -767,7 +799,10 @@ mod tests {
             b"data: [DONE]\r\n\r\n",
             b"data: {\"c\":3}",
         ]);
-        assert_eq!(events, vec!["{\"a\":1}", "{\"b\":2}", "{\"c\":3}"]);
+        assert_eq!(
+            events,
+            vec!["{\"a\":1}", "{\"b\":2}", "[DONE]", "{\"c\":3}"]
+        );
     }
 
     #[test]
@@ -778,7 +813,7 @@ mod tests {
             vec!["line1\nline2"]
         );
         assert!(collect_sse(&[b": keepalive\n\n"]).is_empty());
-        assert!(collect_sse(&[b"data: [DONE]\n\n"]).is_empty());
+        assert_eq!(collect_sse(&[b"data: [DONE]\n\n"]), vec!["[DONE]"]);
     }
 
     #[test]

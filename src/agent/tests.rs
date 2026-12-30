@@ -1,5 +1,5 @@
 use super::runner::{
-    drop_oldest_turn_group, effective_turn_effort, is_readonly_inspection_cmd,
+    effective_turn_effort, is_readonly_inspection_cmd,
     is_transient_chat_err,
 };
 use super::*;
@@ -47,51 +47,16 @@ fn msg(role: &str, content: &str) -> Value {
 }
 
 #[test]
-fn fallback_drops_whole_turn_groups_and_keeps_valid_roles() {
-    let mut msgs = vec![
-        msg("system", "sys"),
-        msg("user", "task one"),
-        Value::obj(vec![
-            ("role".into(), Value::str("assistant")),
-            ("content".into(), Value::str("")),
-            ("tool_calls".into(), Value::arr(vec![Value::str("call")])),
-        ]),
-        msg("tool", "result one"),
-        msg("assistant", "done one"),
-        msg("user", "task two"),
-        msg("assistant", "done two"),
-    ];
-    assert!(drop_oldest_turn_group(&mut msgs));
-    let roles: Vec<&str> = msgs.iter().filter_map(|m| m.get_str("role")).collect();
-    assert_eq!(roles, vec!["system", "user", "assistant"]);
-    assert_eq!(msgs[1].get_str("content"), Some("task two"));
-    assert!(!drop_oldest_turn_group(&mut msgs));
-    assert_eq!(msgs.len(), 3);
-}
-
-#[test]
-fn fallback_never_orphans_tool_results() {
-    let mut msgs = vec![
-        msg("system", "sys"),
-        msg("user", "task one"),
-        Value::obj(vec![
-            ("role".into(), Value::str("assistant")),
-            ("content".into(), Value::str("call")),
-        ]),
-        msg("tool", "a"),
-        Value::obj(vec![
-            ("role".into(), Value::str("assistant")),
-            ("content".into(), Value::str("call2")),
-        ]),
-        msg("tool", "b"),
-        msg("user", "task two"),
-        msg("assistant", "done"),
-    ];
-    while drop_oldest_turn_group(&mut msgs) {}
-    let roles: Vec<&str> = msgs.iter().filter_map(|m| m.get_str("role")).collect();
-    assert_eq!(roles, vec!["system", "user", "assistant"]);
-    assert_eq!(msgs[1].get_str("content"), Some("task two"));
-    assert!(!msgs.iter().any(|m| m.get_str("role") == Some("tool")));
+fn oversized_input_cannot_request_a_generation_or_discard_history() {
+    let dir = new_session_dir(None);
+    let cfg = Config { session_dir: Some(dir.clone()), compact: false,
+        context_window: 4096, base_url: "http://127.0.0.1:1/v1".into(), ..Default::default() };
+    let messages = vec![msg("system", "sys"), msg("user", "first"), msg("assistant", "history"),
+        msg("user", &"large".repeat(10_000))];
+    let err = run_agent(&cfg, messages.clone(), &|_| {}).unwrap_err();
+    assert!(err.contains("No context space"), "{err}");
+    assert_eq!(load_transcript_file(&dir.join("transcript.json")), messages);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn read_http_body(s: &mut std::net::TcpStream) -> String {
@@ -238,7 +203,7 @@ fn e2e_parallel_delegate_scopes_tools_and_emits_progress() {
                         .map(|s| s.to_string())
                 })
                 .collect();
-            let is_child = tool_names.len() == 5;
+            let is_child = !tool_names.iter().any(|n| n == "delegate");
             if is_child {
                 child_tools_srv.lock().unwrap().push(tool_names);
                 let reply = if body.contains("TASK_ONE") {
@@ -290,7 +255,6 @@ fn e2e_parallel_delegate_scopes_tools_and_emits_progress() {
         assert_eq!(
             tools,
             &vec![
-                "bash".to_string(),
                 "repo_map".to_string(),
                 "web_search".to_string(),
                 "web_fetch".to_string(),
@@ -1006,18 +970,7 @@ fn e2e_web_search_and_fetch_tool_loop() {
 }
 
 #[test]
-fn e2e_transcript_write_failure_emits_warning_instead_of_silent_loss() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let _ = read_http_body(&mut s);
-        write_sse(
-            &mut s,
-            &[r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#.to_string()],
-        );
-    });
-    // Point session_dir at a regular file so create_dir_all fails deterministically.
+fn e2e_refuses_run_when_session_transcript_cannot_be_saved() {
     let blocker = std::env::temp_dir().join(format!(
         "folk-tx-blocker-{}-{}",
         std::process::id(),
@@ -1028,24 +981,14 @@ fn e2e_transcript_write_failure_emits_warning_instead_of_silent_loss() {
     ));
     fs::write(&blocker, b"not a directory").unwrap();
     let cfg = Config {
-        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        base_url: "http://127.0.0.1:1/v1".into(),
         workdir: std::env::temp_dir(),
         context_window: 32768,
         session_dir: Some(blocker.clone()),
         ..Config::default()
     };
-    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
-    let w_cb = warnings.clone();
-    run_agent(&cfg, initial_messages("t.json", "hi".into()), &|ev| {
-        if let AgentEvent::Warning { message } = ev {
-            w_cb.lock().unwrap().push(message.clone());
-        }
-    })
-    .unwrap();
-    srv.join().unwrap();
-    let ws = warnings.lock().unwrap();
-    assert_eq!(ws.len(), 1, "expected exactly 1 warning, got {:?}", *ws);
-    assert!(ws[0].contains("cannot create session dir") || ws[0].contains("cannot write transcript"));
+    let result = run_agent(&cfg, initial_messages("t.json", "hi".into()), &|_| {});
+    assert!(result.unwrap_err().contains("Cannot prepare session"));
     let _ = fs::remove_file(&blocker);
 }
 
@@ -1169,7 +1112,7 @@ fn e2e_overflow_recovery_compacts_when_generation_room_too_small() {
     let initial = vec![
         msg("system", "You are a helpful coding agent."),
         msg("user", "Earlier task"),
-        msg("assistant", "Earlier detailed answer."),
+        msg("assistant", &"Earlier detailed answer.".repeat(100)),
         msg("user", "Follow-up task"),
     ];
     let final_reply = Arc::new(Mutex::new(String::new()));

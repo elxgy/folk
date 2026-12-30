@@ -163,7 +163,11 @@ fn maybe_copy_global_ui_file(widget: &Value, active_project: Option<&str>) {
     if widget.get_str("kind") != Some("ui") || !is_global_widget(widget) {
         return;
     }
-    let Some(file) = widget.get_str("file").map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(file) = widget
+        .get_str("file")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return;
     };
     if resolve_in_folk_home(file).is_some() {

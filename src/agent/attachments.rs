@@ -3,86 +3,10 @@ use crate::json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
-
-#[cfg(unix)]
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-pub(crate) fn run_cmd_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let read_pipe = |mut r: Box<dyn Read + Send>| {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let b = buf.clone();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut g) = b.lock() {
-                            g.extend_from_slice(&chunk[..n]);
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(());
-        });
-        (buf, rx)
-    };
-    let out_p = child.stdout.take().map(|h| read_pipe(Box::new(h)));
-    let err_p = child.stderr.take().map(|h| read_pipe(Box::new(h)));
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    #[cfg(unix)]
-                    unsafe {
-                        kill(-(child.id() as i32), 9);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("command timed out after {}s", timeout.as_secs()));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    if let Some((_, rx)) = &out_p {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
-    }
-    if let Some((_, rx)) = &err_p {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
-    }
-    let stdout = out_p
-        .and_then(|(b, _)| b.lock().ok().map(|g| g.clone()))
-        .unwrap_or_default();
-    let stderr = err_p
-        .and_then(|(b, _)| b.lock().ok().map(|g| g.clone()))
-        .unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
+use super::resources::bounded_output;
+use std::time::Duration;
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -90,7 +14,7 @@ const MAX_INLINE_TEXT_BYTES: usize = 24 * 1024;
 const MAX_PDF_INLINE_BYTES: usize = 16 * 1024;
 const MAX_MENTION_FILES: usize = 4;
 const MAX_MENTION_BUDGET_BYTES: usize = 40 * 1024;
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub(super) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentKind {
@@ -331,15 +255,22 @@ pub fn prepare_file_attachment(session_dir: &Path, path: &Path) -> Result<Attach
         let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut txt_cmd = Command::new("pdftotext");
         txt_cmd.args(["-layout"]).arg(path).arg("-");
-        let txt_out = run_cmd_timeout(&mut txt_cmd, Duration::from_secs(15));
-        if let Ok(out) = txt_out {
+        let txt_out = crate::agent::resources::bounded_output_truncated(
+            &mut txt_cmd,
+            Duration::from_secs(15),
+            4 * 1024 * 1024,
+        );
+        if let Ok((out, was_truncated)) = txt_out {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !text.is_empty() {
                     let pages = Some(text.matches('\x0c').count() + 1);
-                    let cleaned = text.replace('\x0c', "\n---\n");
+                    let mut cleaned = text.replace('\x0c', "\n---\n");
+                    if was_truncated {
+                        cleaned.push_str("\n\n[PDF text extraction truncated at 4 MiB]");
+                    }
                     let dest = dir.join(format!("{seq}-{}.txt", safe_filename(&name)));
-                    let _ = fs::write(&dest, &cleaned);
+                    fs::write(&dest, &cleaned).map_err(|e| e.to_string())?;
                     let inline = clip_middle_utf8(&cleaned, MAX_PDF_INLINE_BYTES, &dest);
                     return Ok(Attachment {
                         name,
@@ -359,12 +290,13 @@ pub fn prepare_file_attachment(session_dir: &Path, path: &Path) -> Result<Attach
         let prefix = dir.join(format!("{seq}-{}", safe_filename(&name)));
         let mut ppm_cmd = Command::new("pdftoppm");
         ppm_cmd
-            .args(["-png", "-r", "130", "-f", "1", "-l", "1", "-singlefile"])
+            .args(["-png", "-scale-to", "2048", "-f", "1", "-l", "1", "-singlefile"])
             .arg(path)
             .arg(&prefix);
-        let ppm_out = run_cmd_timeout(&mut ppm_cmd, Duration::from_secs(15));
+        let ppm_out = bounded_output(&mut ppm_cmd, Duration::from_secs(15), 16384);
         let candidate = PathBuf::from(format!("{}.png", prefix.display()));
         if ppm_out.map(|o| o.status.success()).unwrap_or(false) && candidate.is_file() {
+            if candidate.metadata().map_err(|e| e.to_string())?.len() > MAX_IMAGE_BYTES as u64 { return Err("PDF preview is too large".into()); }
             let bytes = fs::read(&candidate).map_err(|e| e.to_string())?;
             let dims = png_dimensions(&bytes);
             return Ok(Attachment {
@@ -382,35 +314,73 @@ pub fn prepare_file_attachment(session_dir: &Path, path: &Path) -> Result<Attach
         return Err("PDF has no extractable text and pdftoppm fallback failed".to_string());
     }
 
-    // Check image magic bytes / extension (read capped bytes).
+    // Probe magic bytes first so large plain-text files never allocate 20 MiB in RAM
+    // just to inline a 24 KiB head/tail excerpt.
     if file_len <= MAX_IMAGE_BYTES {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if detect_image_mime(&bytes, Some(path)).is_some() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut probe = [0u8; 4096];
+        let probe_n = f
+            .read(&mut probe)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if detect_image_mime(&probe[..probe_n], Some(path)).is_some() {
+            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             return save_image_bytes(session_dir, &name, &bytes);
         }
-        // UTF-8 text/code file?
-        if let Ok(text) = String::from_utf8(bytes) {
-            if !text.as_bytes().contains(&0) {
-                let saved = if text.len() > MAX_INLINE_TEXT_BYTES {
-                    let dir = attach_dir(session_dir)?;
-                    let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let dest = dir.join(format!("{seq}-{}", safe_filename(&name)));
-                    let _ = fs::write(&dest, &text);
-                    dest
-                } else {
-                    path.to_path_buf()
-                };
-                let inline = clip_middle_utf8(&text, MAX_INLINE_TEXT_BYTES, &saved);
-                return Ok(Attachment {
-                    name,
-                    saved_path: saved,
-                    bytes: file_len,
-                    kind: AttachmentKind::File,
-                    inline_text: Some(inline),
-                });
-            }
+        if probe[..probe_n].contains(&0) {
+            return Err(format!("binary file not supported as attachment: {name}"));
         }
-        return Err(format!("binary file not supported as attachment: {name}"));
+        if file_len <= MAX_INLINE_TEXT_BYTES {
+            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                if !text.as_bytes().contains(&0) {
+                    return Ok(Attachment {
+                        name,
+                        saved_path: path.to_path_buf(),
+                        bytes: file_len,
+                        kind: AttachmentKind::File,
+                        inline_text: Some(text),
+                    });
+                }
+            }
+            return Err(format!("binary file not supported as attachment: {name}"));
+        }
+        // Large text file: copy on disk without buffering whole file in RAM, then read head + tail.
+        let dir = attach_dir(session_dir)?;
+        let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dest = dir.join(format!("{seq}-{}", safe_filename(&name)));
+        fs::copy(path, &dest).map_err(|e| format!("cannot save attachment copy: {e}"))?;
+        let head_cap = (MAX_INLINE_TEXT_BYTES * 2) / 3;
+        let tail_cap = MAX_INLINE_TEXT_BYTES.saturating_sub(head_cap);
+        let mut head_buf = vec![0u8; head_cap.min(file_len)];
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.read_exact(&mut head_buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let tail_start = file_len.saturating_sub(tail_cap);
+        let mut tail_buf = vec![0u8; file_len.saturating_sub(tail_start)];
+        f.seek(SeekFrom::Start(tail_start as u64))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.read_exact(&mut tail_buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if head_buf.contains(&0) || tail_buf.contains(&0) {
+            let _ = fs::remove_file(&dest);
+            return Err(format!("binary file not supported as attachment: {name}"));
+        }
+        let head_str = String::from_utf8_lossy(&head_buf);
+        let tail_str = String::from_utf8_lossy(&tail_buf);
+        let omitted = file_len.saturating_sub(head_buf.len() + tail_buf.len());
+        let inline = format!(
+            "{head_str}\n\n... [truncated; omitted ~{omitted} bytes; full file saved to {}] ...\n\n{tail_str}",
+            dest.display()
+        );
+        return Ok(Attachment {
+            name,
+            saved_path: dest,
+            bytes: file_len,
+            kind: AttachmentKind::File,
+            inline_text: Some(inline),
+        });
     }
 
     Err(format!(

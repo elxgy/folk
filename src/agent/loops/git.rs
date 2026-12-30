@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const GIT_STATUS_CAP: usize = 2 * 1024 * 1024;
+const GIT_DIFF_SUMMARY_CAP: usize = 512 * 1024;
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -27,13 +30,12 @@ pub(super) type DirtyMap = HashMap<String, (String, u64, u128, u64)>;
 
 pub(super) fn git_dirty_fingerprint(workdir: &Path) -> DirtyMap {
     let mut map = HashMap::new();
-    let Ok(out) = Command::new("git")
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workdir)
-        .args(["status", "--porcelain", "-uall"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .args(["status", "--porcelain", "-uall"]);
+    let Ok(out) = crate::agent::bounded_output(&mut cmd, Duration::from_secs(10), GIT_STATUS_CAP)
     else {
         return map;
     };
@@ -112,33 +114,39 @@ pub(super) fn is_git_repo(workdir: &Path) -> bool {
 }
 
 pub(super) fn git_diff_summary(workdir: &Path, max_chars: usize) -> String {
-    let diff = Command::new("git")
+    let mut stat_cmd = Command::new("git");
+    stat_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workdir)
-        .args(["diff", "--stat", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .args(["diff", "--stat", "HEAD"]);
+    let diff = crate::agent::bounded_output(&mut stat_cmd, Duration::from_secs(10), GIT_DIFF_SUMMARY_CAP)
         .ok()
+        .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let patch = Command::new("git")
+    let mut patch_cmd = Command::new("git");
+    patch_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workdir)
-        .args(["diff", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let untracked = Command::new("git")
+        .args(["diff", "HEAD"]);
+    let patch = crate::agent::bounded_output(
+        &mut patch_cmd,
+        Duration::from_secs(10),
+        GIT_DIFF_SUMMARY_CAP,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+    .unwrap_or_default();
+    let mut unt_cmd = Command::new("git");
+    unt_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workdir)
-        .args(["ls-files", "--others", "--exclude-standard"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .args(["ls-files", "--others", "--exclude-standard"]);
+    let untracked = crate::agent::bounded_output(&mut unt_cmd, Duration::from_secs(10), GIT_STATUS_CAP)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {

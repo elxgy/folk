@@ -51,6 +51,9 @@ pub struct Config {
     pub allow_destructive: bool,
     /// delegate-tool nesting depth; subagents stop delegating at 1
     pub depth: usize,
+    pub inspection_only: bool,
+    /// Disable web_search / web_fetch for local-only roles (e.g. Goal analyst).
+    pub no_web: bool,
 }
 
 impl Default for Config {
@@ -81,6 +84,8 @@ impl Default for Config {
             search_api_key: String::new(),
             allow_destructive: false,
             depth: 0,
+            inspection_only: false,
+            no_web: false,
         }
     }
 }
@@ -97,104 +102,138 @@ impl Config {
     /// Defaults + `FOLK_*` environment overrides.
     pub fn from_env() -> Self {
         let mut c = Config::default();
-        if let Some(v) = env_var("BASE_URL") {
+        c.apply_env(env_var);
+        c
+    }
+
+    /// Apply the shared `FOLK_*` overrides to an existing configuration.
+    /// GUI settings can use this after loading settings.json to preserve the
+    /// same environment semantics as CLI and headless surfaces.
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        if let Some(v) = get("BASE_URL") {
             if !v.trim().is_empty() {
-                c.base_url = v;
+                self.base_url = v;
             }
         }
-        if let Some(v) = env_var("MODEL") {
+        if let Some(v) = get("MODEL") {
             if !v.trim().is_empty() {
-                c.model = v;
+                self.model = v;
             }
         }
-        if let Some(v) = env_var("API_KEY") {
-            c.api_key = v.trim().to_string();
+        if let Some(v) = get("API_KEY") {
+            self.api_key = v.trim().to_string();
         }
-        if let Some(v) = env_var("REASONING_EFFORT") {
-            c.reasoning_effort = v.trim().to_string();
+        if let Some(v) = get("REASONING_EFFORT") {
+            self.reasoning_effort = v.trim().to_string();
         }
-        if let Some(v) = env_var("WORKDIR") {
+        if let Some(v) = get("WORKDIR") {
             if !v.trim().is_empty() {
-                c.workdir = PathBuf::from(v);
+                self.workdir = PathBuf::from(v);
             }
         }
-        if let Some(v) = env_var("MAX_TURNS") {
+        if let Some(v) = get("CONTEXT_WINDOW") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.context_window = n;
+            }
+        }
+        if let Some(v) = get("MAX_TURNS") {
             match v.trim().parse::<usize>() {
-                Ok(n) => c.max_turns = n.max(1),
+                Ok(n) => self.max_turns = n.max(1),
                 Err(_) => eprintln!("folk: ignoring invalid MAX_TURNS={v:?}"),
             }
         }
-        if let Some(v) = env_var("TEMPERATURE") {
+        if let Some(v) = get("TEMPERATURE") {
             match v.trim().parse::<f64>() {
-                Ok(n) if n.is_finite() && (0.0..=2.0).contains(&n) => c.temperature = n,
+                Ok(n) if n.is_finite() && (0.0..=2.0).contains(&n) => self.temperature = n,
                 _ => eprintln!("folk: ignoring invalid TEMPERATURE={v:?}"),
             }
         }
-        if let Some(v) = env_var("MAX_TOKENS") {
+        if let Some(v) = get("MAX_TOKENS") {
             match v.trim().parse::<usize>() {
-                Ok(n) if n > 0 => c.max_tokens = n,
+                Ok(n) if n > 0 => self.max_tokens = n,
                 _ => eprintln!("folk: ignoring invalid MAX_TOKENS={v:?}"),
             }
         }
-        if let Some(v) = env_var("TOOL_TIMEOUT") {
+        if let Some(v) = get("TOOL_TIMEOUT") {
             match v.trim().parse::<u64>() {
-                Ok(n) if n > 0 => c.tool_timeout_secs = n,
+                Ok(n) if n > 0 => self.tool_timeout_secs = n,
                 _ => eprintln!("folk: ignoring invalid TOOL_TIMEOUT={v:?}"),
             }
         }
-        if let Some(v) = env_var("MAX_OUTPUT") {
+        if let Some(v) = get("MAX_OUTPUT") {
             match v.trim().parse::<usize>() {
-                Ok(n) if n > 0 => c.max_output_chars = n,
+                Ok(n) if n > 0 => self.max_output_chars = n,
                 _ => eprintln!("folk: ignoring invalid MAX_OUTPUT={v:?}"),
             }
         }
-        if let Some(v) = env_var("NO_COMPACT") {
-            c.compact = !(v == "1" || v.eq_ignore_ascii_case("true"));
-        }
-        if let Some(v) = env_var("SLOT_ID") {
-            if let Ok(n) = v.trim().parse::<i32>() {
-                c.slot_id = n;
+        if let Some(v) = get("COMPACT") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => self.compact = true,
+                "0" | "false" | "off" | "no" => self.compact = false,
+                _ => eprintln!("folk: ignoring invalid COMPACT={v:?}"),
             }
         }
-        if let Some(v) = env_var("SLOTS") {
+        if let Some(v) = get("NO_COMPACT") {
+            if matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                self.compact = false;
+            }
+        }
+        if let Some(v) = get("COMPACT_THRESHOLD") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.compact_threshold = n;
+            }
+        }
+        if let Some(v) = get("COMPACT_KEEP") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.compact_keep = n;
+            }
+        }
+        if let Some(v) = get("SLOT_ID") {
+            if let Ok(n) = v.trim().parse::<i32>() {
+                self.slot_id = n;
+            }
+        }
+        if let Some(v) = get("SLOTS") {
             if let Ok(n) = v.trim().parse::<usize>() {
                 if n > 0 {
-                    c.server_slots = n;
+                    self.server_slots = n;
                 }
             }
         }
-        if let Some(v) = env_var("ORACLE_MODE") {
+        if let Some(v) = get("ORACLE_MODE") {
             let m = v.trim().to_ascii_lowercase();
             if matches!(m.as_str(), "off" | "confirm" | "auto") {
-                c.oracle.mode = m;
+                self.oracle.mode = m;
             }
         }
-        if let Some(v) = env_var("ORACLE_MODEL") {
-            c.oracle.model = v.trim().to_string();
+        if let Some(v) = get("ORACLE_MODEL") {
+            self.oracle.model = v.trim().to_string();
         }
-        if let Some(v) = env_var("ORACLE_AGENT") {
-            c.oracle.agent = v.trim().to_string();
+        if let Some(v) = get("ORACLE_AGENT") {
+            self.oracle.agent = v.trim().to_string();
         }
-        if let Some(v) = env_var("ORACLE_MAX_CALLS") {
+        if let Some(v) = get("ORACLE_MAX_CALLS") {
             if let Ok(n) = v.trim().parse::<usize>() {
-                c.oracle.max_calls = n.clamp(1, 20);
+                self.oracle.max_calls = n.clamp(1, 20);
             }
         }
-        if let Some(v) = env_var("LOOP_MODE") {
+        if let Some(v) = get("LOOP_MODE") {
             if let Some(m) = LoopMode::parse_opt(&v) {
-                c.loop_cfg.mode = m;
+                self.loop_cfg.mode = m;
             }
         }
-        if let Some(v) = env_var("LOOP_PASSES") {
+        if let Some(v) = get("LOOP_PASSES") {
             if let Ok(n) = v.trim().parse::<usize>() {
-                c.loop_cfg.max_passes = n.clamp(2, 5);
+                self.loop_cfg.max_passes = n.clamp(2, 5);
             }
         }
-        if let Some(v) = env_var("LOOP_VERIFY_CMD") {
-            c.loop_cfg.verify_cmd = v.trim().to_string();
+        if let Some(v) = get("LOOP_VERIFY_CMD") {
+            self.loop_cfg.verify_cmd = v.trim().to_string();
         }
-        c.apply_search_env(env_var);
-        c
+        self.apply_search_env(get);
     }
 
     pub fn apply_search_env(&mut self, get: impl Fn(&str) -> Option<String>) {
@@ -239,4 +278,24 @@ fn provider_keys_cannot_redirect_search_or_cross_between_providers() {
     assert_eq!(cfg.search_api_key, "b");
     cfg.apply_search_env(|name| (name == "SEARCH_PROVIDER").then(|| "tavily".into()));
     assert!(cfg.search_api_key.is_empty());
+}
+
+#[test]
+fn shared_environment_overrides_apply_context_and_compaction_settings() {
+    let mut cfg = Config::default();
+    cfg.apply_env(|name| match name {
+        "CONTEXT_WINDOW" => Some("262144".into()),
+        "COMPACT" => Some("off".into()),
+        "COMPACT_THRESHOLD" => Some("180000".into()),
+        "COMPACT_KEEP" => Some("12000".into()),
+        "SLOTS" => Some("4".into()),
+        "LOOP_MODE" => Some("auto".into()),
+        _ => None,
+    });
+    assert_eq!(cfg.context_window, 262_144);
+    assert!(!cfg.compact);
+    assert_eq!(cfg.compact_threshold, 180_000);
+    assert_eq!(cfg.compact_keep, 12_000);
+    assert_eq!(cfg.server_slots, 4);
+    assert_eq!(cfg.loop_cfg.mode, LoopMode::Auto);
 }

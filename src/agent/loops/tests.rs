@@ -148,6 +148,48 @@ fn auto_loop_verifies_and_stops_on_lgtm() {
     assert!(evs.iter().any(|d| d.contains("LGTM")));
 }
 
+
+#[test]
+fn auto_loop_does_not_accept_lgtm_when_required_check_fails() {
+    let (url, count, srv) = spawn_mock_replies(vec![
+        text_reply("Draft solution."),
+        text_reply("I could not fix the required check."),
+        text_reply("LGTM"),
+    ]);
+    let dir = std::env::temp_dir().join(format!("folk-auto-check-fail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        base_url: url,
+        workdir: dir.clone(),
+        stream: false,
+        context_window: 32768,
+        loop_cfg: LoopConfig {
+            mode: LoopMode::Auto,
+            max_passes: 2,
+            verify_cmd: "exit 1".to_string(),
+        },
+        ..Config::default()
+    };
+    let msgs = crate::agent::initial_messages("t.json", "write helper".into());
+    let final_text = std::sync::Mutex::new(String::new());
+    let result = run_agent_with_loop(
+        &cfg,
+        msgs,
+        &|ev| {
+            if let AgentEvent::Final { text } = ev {
+                *final_text.lock().unwrap() = text.clone();
+            }
+        },
+        AgentHooks::default(),
+    );
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    assert!(result.unwrap_err().contains("verification failed"));
+    assert!(final_text.lock().unwrap().contains("**Verification failed:**"));
+}
+
 #[test]
 fn auto_loop_retries_failed_verify_then_passes() {
     let dir = std::env::temp_dir().join(format!("folk-verify-test-{}", std::process::id()));
@@ -895,7 +937,7 @@ fn race_loop_skips_apply_when_all_candidates_fail_checks() {
         ..Config::default()
     };
     let finals = std::sync::Mutex::new(Vec::<String>::new());
-    run_agent_with_loop(
+    let res = run_agent_with_loop(
         &cfg,
         crate::agent::initial_messages("t.json", "edit app.txt".into()),
         &|ev| {
@@ -904,9 +946,12 @@ fn race_loop_skips_apply_when_all_candidates_fail_checks() {
             }
         },
         AgentHooks::default(),
-    )
-    .unwrap();
+    );
     srv.join().unwrap();
+    assert!(
+        res.is_err(),
+        "race loop must return an error when all checked candidates fail verification"
+    );
 
     // Live workspace MUST stay untouched when every candidate fails static checks!
     assert_eq!(

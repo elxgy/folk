@@ -4,18 +4,25 @@ use super::critic::{
     run_single_shot_text,
 };
 use super::git::{is_git_repo, TempWorktree};
+use super::goal::worktree::capture_worktree_tree;
 use super::verify::resolve_verify_specs;
 use super::LoopMode;
 use crate::agent::bash::{run_bash_streaming, truncate_middle};
 use crate::agent::oracle::{run_oracle, OracleRequest};
+use crate::agent::session::resolve_server_caps;
 use crate::agent::transcript::write_transcript;
 use crate::agent::{one_line, AgentEvent, AgentHooks, Config};
+use crate::http::parse_base_url;
 use crate::json::Value;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
+
+const RACE_META_CAP: usize = 2 * 1024 * 1024;
+const RACE_PATCH_CAP: usize = 16 * 1024 * 1024;
 
 pub(super) fn parse_exit_code(out: &str, is_err: bool) -> i32 {
     for line in out.lines().take(4) {
@@ -36,11 +43,28 @@ struct RaceCandidate {
     idx: usize,
     answer: String,
     diff: String,
+    worker_error: Option<String>,
     check_code: Option<i32>,
     check_note: String,
     prompt_tokens: usize,
     completion_tokens: usize,
     best_tps: f64,
+}
+
+fn race_candidate_pool(results: &[RaceCandidate]) -> (Vec<&RaceCandidate>, bool) {
+    let viable: Vec<&RaceCandidate> = results
+        .iter()
+        .filter(|candidate| candidate.worker_error.is_none())
+        .collect();
+    let any_checked = viable.iter().any(|candidate| candidate.check_code.is_some());
+    let passing: Vec<&RaceCandidate> = viable
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.check_code == Some(0))
+        .collect();
+    let all_checks_failed = any_checked && passing.is_empty();
+    let pool = if passing.is_empty() { viable } else { passing };
+    (pool, all_checks_failed)
 }
 
 pub(super) fn run_race_loop(
@@ -70,14 +94,30 @@ pub(super) fn run_race_loop(
         .unwrap_or_else(|| std::env::temp_dir().join(format!("folk-race-{}", std::process::id())));
     let goal = last_user_goal(&initial);
 
+    // Resolve live server capabilities so worker concurrency & slots respect server_slots.
+    let mut cfg_resolved = cfg.clone();
+    if cfg_resolved.context_window == 0 || cfg_resolved.server_slots == 0 {
+        let api_key = (!cfg.api_key.trim().is_empty()).then(|| cfg.api_key.trim().to_string());
+        if let Ok(client) = parse_base_url(&cfg.base_url).map(|c| c.with_api_key(api_key)) {
+            let (win, slots) = resolve_server_caps(&client, &cfg_resolved);
+            if cfg_resolved.context_window == 0 {
+                cfg_resolved.context_window = win;
+            }
+            if cfg_resolved.server_slots == 0 {
+                cfg_resolved.server_slots = slots;
+            }
+        }
+    }
+    let cfg = &cfg_resolved;
+
     // Snapshot dirty working tree once so each detached worktree starts from the user's exact state.
-    let repo_root = Command::new("git")
+    let mut root_cmd = Command::new("git");
+    root_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(&cfg.workdir)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .args(["rev-parse", "--show-toplevel"]);
+    let repo_root = crate::agent::bounded_output(&mut root_cmd, Duration::from_secs(5), RACE_META_CAP)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
@@ -89,34 +129,36 @@ pub(super) fn run_race_loop(
         .ok()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf);
-    let base_tracked_diff: Vec<u8> = Command::new("git")
+    let mut diff_cmd = Command::new("git");
+    diff_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(&repo_root_canon)
-        .args(["diff", "--binary", "HEAD"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-    let base_untracked: Vec<String> = Command::new("git")
+        .args(["diff", "--binary", "HEAD"]);
+    let base_tracked_diff: Vec<u8> =
+        crate::agent::bounded_output(&mut diff_cmd, Duration::from_secs(15), RACE_PATCH_CAP)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+    let mut untracked_cmd = Command::new("git");
+    untracked_cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(&repo_root_canon)
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            o.stdout
-                .split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+        .args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let base_untracked: Vec<String> =
+        crate::agent::bounded_output(&mut untracked_cmd, Duration::from_secs(10), RACE_META_CAP)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                o.stdout
+                    .split(|b| *b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
     let has_dirty_base = !base_tracked_diff.is_empty() || !base_untracked.is_empty();
 
     // Respect local server slot capacity so we never saturate GPU memory bandwidth
@@ -184,6 +226,7 @@ pub(super) fn run_race_loop(
                             idx,
                             answer: format!("worktree error: {e}"),
                             diff: String::new(),
+                            worker_error: Some(format!("worktree error: {e}")),
                             check_code: Some(1),
                             check_note: format!("worktree error: {e}"),
                             prompt_tokens: 0,
@@ -191,44 +234,55 @@ pub(super) fn run_race_loop(
                             best_tps: 0.0,
                         },
                         Ok(wt) => {
-                            if has_dirty_base {
-                                if !diff_bytes.is_empty() {
-                                    let tmp_patch = wt.path.join(".folk-race-base.patch");
-                                    if fs::write(&tmp_patch, diff_bytes).is_ok() {
-                                        let _ = Command::new("git")
+                            let base_prep: Result<String, String> = (|| {
+                                if has_dirty_base {
+                                    if !diff_bytes.is_empty() {
+                                        let tmp_patch = wt.path.join(".folk-race-base.patch");
+                                        fs::write(&tmp_patch, diff_bytes)
+                                            .map_err(|e| format!("cannot stage base diff: {e}"))?;
+                                        let mut apply = Command::new("git");
+                                        apply
                                             .arg("-C")
                                             .arg(&wt.path)
                                             .args(["apply", "--allow-empty"])
-                                            .arg(&tmp_patch)
-                                            .stdin(Stdio::null())
-                                            .stdout(Stdio::null())
-                                            .stderr(Stdio::null())
-                                            .status();
+                                            .arg(&tmp_patch);
+                                        let applied = crate::agent::bounded_output(
+                                            &mut apply,
+                                            Duration::from_secs(15),
+                                            RACE_META_CAP,
+                                        )?;
                                         let _ = fs::remove_file(&tmp_patch);
-                                    }
-                                }
-                                for rel in untracked_ref {
-                                    let src = root_ref.join(rel);
-                                    let dst = wt.path.join(rel);
-                                    if src.is_file() {
-                                        if let Some(parent) = dst.parent() {
-                                            let _ = fs::create_dir_all(parent);
+                                        if !applied.status.success() {
+                                            return Err(format!(
+                                                "cannot apply dirty base to candidate worktree: {}",
+                                                String::from_utf8_lossy(&applied.stderr).trim()
+                                            ));
                                         }
-                                        let _ = fs::copy(&src, &dst);
                                     }
-                                }
-                                let _ = Command::new("git")
-                                    .arg("-C")
-                                    .arg(&wt.path)
-                                    .args(["add", "-A"])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
-                                let _ = Command::new("git")
-                                    .arg("-C")
-                                    .arg(&wt.path)
-                                    .args([
+                                    for rel in untracked_ref {
+                                        let src = root_ref.join(rel);
+                                        let dst = wt.path.join(rel);
+                                        if src.is_file() {
+                                            if let Some(parent) = dst.parent() {
+                                                fs::create_dir_all(parent)
+                                                    .map_err(|e| format!("cannot copy base file: {e}"))?;
+                                            }
+                                            fs::copy(&src, &dst)
+                                                .map_err(|e| format!("cannot copy base file: {e}"))?;
+                                        }
+                                    }
+                                    let mut add_cmd = Command::new("git");
+                                    add_cmd.arg("-C").arg(&wt.path).args(["add", "-A"]);
+                                    let added = crate::agent::bounded_output(
+                                        &mut add_cmd,
+                                        Duration::from_secs(15),
+                                        RACE_META_CAP,
+                                    )?;
+                                    if !added.status.success() {
+                                        return Err("cannot stage dirty base".into());
+                                    }
+                                    let mut ci_cmd = Command::new("git");
+                                    ci_cmd.arg("-C").arg(&wt.path).args([
                                         "-c",
                                         "user.name=folk",
                                         "-c",
@@ -237,14 +291,51 @@ pub(super) fn run_race_loop(
                                         "commit.gpgsign=false",
                                         "commit",
                                         "--no-verify",
+                                        "--allow-empty",
                                         "-m",
                                         "folk-race-base",
-                                    ])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
-                            }
+                                    ]);
+                                    let committed = crate::agent::bounded_output(
+                                        &mut ci_cmd,
+                                        Duration::from_secs(15),
+                                        RACE_META_CAP,
+                                    )?;
+                                    if !committed.status.success() {
+                                        return Err("cannot commit dirty base".into());
+                                    }
+                                }
+                                let mut head_cmd = Command::new("git");
+                                head_cmd.arg("-C").arg(&wt.path).args(["rev-parse", "HEAD"]);
+                                let head = crate::agent::bounded_output(
+                                    &mut head_cmd,
+                                    Duration::from_secs(5),
+                                    RACE_META_CAP,
+                                )?;
+                                if !head.status.success() {
+                                    return Err("cannot read candidate base HEAD".into());
+                                }
+                                Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
+                            })();
+                            let base_sha = match base_prep {
+                                Ok(sha) => sha,
+                                Err(err) => {
+                                    collected_ref
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(RaceCandidate {
+                                            idx,
+                                            answer: format!("base setup error: {err}"),
+                                            diff: String::new(),
+                                            worker_error: Some(err.clone()),
+                                            check_code: Some(1),
+                                            check_note: err,
+                                            prompt_tokens: 0,
+                                            completion_tokens: 0,
+                                            best_tps: 0.0,
+                                        });
+                                    continue;
+                                }
+                            };
                             wcfg.workdir = match sub_ref {
                                 Some(sub) => wt.path.join(sub),
                                 None => wt.path.clone(),
@@ -285,7 +376,7 @@ pub(super) fn run_race_loop(
                                 }
                                 _ => {}
                             };
-                            let (_, _, final_txt) = run_pass_with_stats(
+                            let (run_result, _, final_txt) = run_pass_with_stats(
                                 &wcfg,
                                 initial_ref.clone(),
                                 &on_worker,
@@ -295,44 +386,66 @@ pub(super) fn run_race_loop(
                                     ..AgentHooks::default()
                                 },
                             );
-                            // Mark new untracked files with intent-to-add so git diff HEAD includes them.
-                            let _ = Command::new("git")
-                                .arg("-C")
-                                .arg(&wt.path)
-                                .args(["add", "-N", "."])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            let diff = Command::new("git")
-                                .arg("-C")
-                                .arg(&wt.path)
-                                .args(["diff", "HEAD"])
-                                .stdin(Stdio::null())
-                                .stderr(Stdio::null())
-                                .output()
-                                .ok()
-                                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                            // Capture candidate tree via temporary index (includes committed, staged,
+                            // unstaged, new, and binary changes without mutating git index).
+                            let (diff, wt_changed, capture_err) =
+                                match capture_worktree_tree(&wt.path, &base_sha) {
+                                    Ok(tree_sha) => {
+                                        let mut d_cmd = Command::new("git");
+                                        d_cmd
+                                            .env("GIT_OPTIONAL_LOCKS", "0")
+                                            .arg("-C")
+                                            .arg(&wt.path)
+                                            .args(["diff", "--binary", &base_sha, &tree_sha]);
+                                        let d_res = crate::agent::bounded_output(
+                                            &mut d_cmd,
+                                            Duration::from_secs(15),
+                                            RACE_PATCH_CAP,
+                                        );
+                                        let mut n_cmd = Command::new("git");
+                                        n_cmd
+                                            .env("GIT_OPTIONAL_LOCKS", "0")
+                                            .arg("-C")
+                                            .arg(&wt.path)
+                                            .args(["diff", "--name-only", "-z", &base_sha, &tree_sha]);
+                                        let n_res = crate::agent::bounded_output(
+                                            &mut n_cmd,
+                                            Duration::from_secs(10),
+                                            RACE_META_CAP,
+                                        );
+                                        match (d_res, n_res) {
+                                            (Ok(d), Ok(n)) if d.status.success() && n.status.success() => (
+                                                String::from_utf8_lossy(&d.stdout).to_string(),
+                                                n.stdout
+                                                    .split(|b| *b == 0)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                                                    .collect::<Vec<_>>(),
+                                                None,
+                                            ),
+                                            (Err(e), _) | (_, Err(e)) => {
+                                                (String::new(), Vec::new(), Some(e))
+                                            }
+                                            _ => (
+                                                String::new(),
+                                                Vec::new(),
+                                                Some("cannot capture candidate diff".into()),
+                                            ),
+                                        }
+                                    }
+                                    Err(e) => (String::new(), Vec::new(), Some(e)),
+                                };
+                            let worker_error = run_result.err().or(capture_err);
+                            let check_specs = if worker_error.is_none() {
+                                resolve_verify_specs(&wcfg, &wt_changed)
+                            } else {
+                                Vec::new()
+                            };
+                            let mut check_note = worker_error
+                                .as_ref()
+                                .map(|err| format!("worker failed: {}", one_line(err, 500)))
                                 .unwrap_or_default();
-                            let wt_changed: Vec<String> = Command::new("git")
-                                .arg("-C")
-                                .arg(&wt.path)
-                                .args(["diff", "--name-only", "HEAD"])
-                                .stdin(Stdio::null())
-                                .stderr(Stdio::null())
-                                .output()
-                                .ok()
-                                .map(|o| {
-                                    String::from_utf8_lossy(&o.stdout)
-                                        .lines()
-                                        .map(|l| l.trim().to_string())
-                                        .filter(|l| !l.is_empty())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let check_specs = resolve_verify_specs(&wcfg, &wt_changed);
-                            let mut check_note = String::new();
-                            let check_code = if check_specs.is_empty() {
+                            let check_code = if worker_error.is_some() || check_specs.is_empty() {
                                 None
                             } else {
                                 on_event(&AgentEvent::SubagentProgress {
@@ -369,10 +482,11 @@ pub(super) fn run_race_loop(
                                 }
                                 Some(first_fail.unwrap_or(0))
                             };
-                            let done_detail = match check_code {
-                                Some(0) => "verified (pass)".to_string(),
-                                Some(c) => format!("check failed (exit {c})"),
-                                None => "done".to_string(),
+                            let done_detail = match (&worker_error, check_code) {
+                                (Some(err), _) => format!("failed: {}", one_line(err, 80)),
+                                (None, Some(0)) => "verified (pass)".to_string(),
+                                (None, Some(c)) => format!("check failed (exit {c})"),
+                                (None, None) => "done".to_string(),
                             };
                             on_event(&AgentEvent::SubagentProgress {
                                 role: cand_role,
@@ -384,6 +498,7 @@ pub(super) fn run_race_loop(
                                 idx,
                                 answer: final_txt,
                                 diff,
+                                worker_error,
                                 check_code,
                                 check_note,
                                 prompt_tokens: w_in,
@@ -410,14 +525,10 @@ pub(super) fn run_race_loop(
         return Err("all parallel race workers failed".to_string());
     }
 
-    let any_checked = results.iter().any(|r| r.check_code.is_some());
-    let passing: Vec<&RaceCandidate> = results.iter().filter(|r| r.check_code == Some(0)).collect();
-    let all_checks_failed = any_checked && passing.is_empty();
-    let pool: Vec<&RaceCandidate> = if !passing.is_empty() {
-        passing
-    } else {
-        results.iter().collect()
-    };
+    let (pool, all_checks_failed) = race_candidate_pool(&results);
+    if pool.is_empty() {
+        return Err("all parallel race workers failed".to_string());
+    }
 
     emit_loop(
         on_event,
@@ -563,7 +674,13 @@ pub(super) fn run_race_loop(
                 let mut obj = vec![
                     ("idx".into(), Value::Num(c.idx as f64)),
                     ("winner".into(), Value::Bool(c.idx == winner_idx)),
-                    ("summary".into(), Value::str(one_line(&c.answer, 240))),
+                    (
+                        "summary".into(),
+                        Value::str(one_line(
+                            c.worker_error.as_deref().unwrap_or(&c.answer),
+                            240,
+                        )),
+                    ),
                 ];
                 if let Some(code) = c.check_code {
                     obj.push(("check_code".into(), Value::Num(code as f64)));
@@ -587,41 +704,34 @@ pub(super) fn run_race_loop(
         let patch_path = base_dir.join(format!("race-candidate-{winner_idx}.patch"));
         let _ = fs::create_dir_all(&base_dir);
         let _ = fs::write(&patch_path, &picked.diff);
-        let check_ok = Command::new("git")
+        let ckpt_ok = if let Some(sd) = cfg.session_dir.as_deref() {
+            crate::snapshots::checkpoint(&repo_root_canon, sd, "before apply parallel winner")
+                .is_ok()
+        } else {
+            true
+        };
+        let mut check_cmd = Command::new("git");
+        check_cmd
             .arg("-C")
             .arg(&repo_root_canon)
             .args(["apply", "--check"])
-            .arg(&patch_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .arg(&patch_path);
+        let check_ok = ckpt_ok
+            && crate::agent::bounded_output(&mut check_cmd, Duration::from_secs(15), RACE_META_CAP)
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         let applied = if check_ok {
-            Command::new("git")
+            let mut apply_cmd = Command::new("git");
+            apply_cmd
                 .arg("-C")
                 .arg(&repo_root_canon)
-                .args(["apply"])
-                .arg(&patch_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
+                .arg("apply")
+                .arg(&patch_path);
+            crate::agent::bounded_output(&mut apply_cmd, Duration::from_secs(15), RACE_META_CAP)
+                .map(|o| o.status.success())
                 .unwrap_or(false)
         } else {
-            Command::new("git")
-                .arg("-C")
-                .arg(&repo_root_canon)
-                .args(["apply", "--3way"])
-                .arg(&patch_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+            false
         };
         if applied {
             let _ = fs::remove_file(&patch_path);
@@ -648,7 +758,7 @@ pub(super) fn run_race_loop(
     let chk_note = match picked.check_code {
         Some(0) => " · verified".to_string(),
         Some(c) => format!(" · check exit {c}"),
-        None => String::new(),
+        None => " · unverified".to_string(),
     };
     let apply_note = if skipped_broken_apply {
         " · not applied (checks failed)"
@@ -664,7 +774,7 @@ pub(super) fn run_race_loop(
             "Parallel race ({n} candidates, selected #{winner_idx}{chk_note}{apply_note}): {judge_rationale}"
         )
     };
-    let ctx_now = if cfg.session_dir.is_some() {
+    let (ctx_now, breakdown) = if cfg.session_dir.is_some() {
         let mut saved = load_latest_messages(cfg, &initial);
         saved.push(Value::obj(vec![
             ("role".into(), Value::str("assistant")),
@@ -672,12 +782,14 @@ pub(super) fn run_race_loop(
             ("content".into(), Value::str(final_text.clone())),
         ]));
         let est = crate::agent::estimate_tokens(&saved);
-        if let Err(err) = write_transcript(cfg, &saved) {
-            on_event(&AgentEvent::Warning { message: err });
-        }
-        est
+        let bd = crate::agent::wire_context_breakdown(&saved, 0);
+        write_transcript(cfg, &saved)?;
+        (est, bd)
     } else {
-        crate::agent::estimate_tokens(&initial)
+        (
+            crate::agent::estimate_tokens(&initial),
+            crate::agent::wire_context_breakdown(&initial, 0),
+        )
     };
     let total_in: usize = results.iter().map(|r| r.prompt_tokens).sum();
     let total_out: usize = results.iter().map(|r| r.completion_tokens).sum();
@@ -692,6 +804,8 @@ pub(super) fn run_race_loop(
     on_event(&AgentEvent::Turn {
         n: 1,
         context_tokens: ctx_now,
+        context_measured: false,
+        breakdown,
         prompt_tokens: total_in,
         completion_tokens: total_out,
         elapsed_secs: race_started.elapsed().as_secs(),
@@ -701,5 +815,14 @@ pub(super) fn run_race_loop(
         },
     });
     on_event(&AgentEvent::Final { text: final_text });
+    if skipped_broken_apply {
+        return Err("Parallel race failed: all checked candidates failed verification".into());
+    }
+    if let Some(saved_patch) = apply_err {
+        return Err(format!(
+            "Parallel race patch could not be applied cleanly (saved to {})",
+            saved_patch.display()
+        ));
+    }
     Ok(())
 }

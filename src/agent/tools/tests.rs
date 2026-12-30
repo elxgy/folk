@@ -357,7 +357,10 @@ fn global_widget_normalizes_home_paths_and_resolves_across_workspaces() {
         resolve_widget_asset_file(&ws, true, ".folk/widgets/test-global-gauge.json").unwrap();
     assert_eq!(resolved_global, gfile.canonicalize().unwrap());
     let resolved_fallback = resolve_widget_asset_file(&ws, true, "README.md").unwrap();
-    assert_eq!(resolved_fallback, ws.join("README.md").canonicalize().unwrap());
+    assert_eq!(
+        resolved_fallback,
+        ws.join("README.md").canonicalize().unwrap()
+    );
     assert!(resolve_widget_asset_file(&ws, false, ".folk/widgets/test-global-gauge.json").is_err());
 
     let _ = std::fs::remove_file(&gfile);
@@ -444,10 +447,8 @@ fn context_prune_ids_survive_message_shift_and_reject_drifted_indices() {
         ]),
     );
     // Old raw index obs-2 now points at call_alpha instead of call_beta — must be rejected!
-    let bad = crate::json::parse(
-        r#"{"replacements":[{"id":"obs-2","summary":"wrong target"}]}"#,
-    )
-    .unwrap();
+    let bad = crate::json::parse(r#"{"replacements":[{"id":"obs-2","summary":"wrong target"}]}"#)
+        .unwrap();
     let (bad_res, bad_ok) = handle_context_prune(&mut msgs, &bad, 4, None);
     assert!(!bad_ok, "drifted raw index must not prune: {bad_res}");
     assert!(msgs[2].get_str("content").unwrap().contains("ALPHA"));
@@ -587,7 +588,10 @@ fn smart_prune_dedupes_reads_reduces_passing_tests_preserves_unresolved_errors_a
         ]),
         Value::obj(vec![
             ("role".into(), Value::str("user")),
-            ("content".into(), Value::str("Original user goal: fix context")),
+            (
+                "content".into(),
+                Value::str("Original user goal: fix context"),
+            ),
         ]),
         // Repeated read #1 (superseded by #2)
         tool_call_msg("r1", "bash", r#"{"command":"cat src/lib.rs"}"#),
@@ -625,7 +629,10 @@ fn smart_prune_dedupes_reads_reduces_passing_tests_preserves_unresolved_errors_a
     let soft = smart_prune_messages(&mut msgs, PruneLevel::Soft, Some(&sd));
     assert!(soft.repeated_reads >= 1, "expected r1 deduped: {soft:?}");
     assert!(soft.reduced_test_logs >= 1, "expected t1 reduced: {soft:?}");
-    assert!(soft.archived_count >= 2, "expected archived full outputs: {soft:?}");
+    assert!(
+        soft.archived_count >= 2,
+        "expected archived full outputs: {soft:?}"
+    );
 
     let r1_after = msgs[3].get_str("content").unwrap();
     assert!(r1_after.starts_with(PRUNED_PREFIX));
@@ -650,7 +657,10 @@ fn smart_prune_dedupes_reads_reduces_passing_tests_preserves_unresolved_errors_a
 
     // 2. Aggressive pass (75–85%): compresses historical web_search & subagent while keeping URLs & conclusions.
     let agg = smart_prune_messages(&mut msgs, PruneLevel::Aggressive, Some(&sd));
-    assert!(agg.pruned_count >= 2, "expected web_search + delegate pruned: {agg:?}");
+    assert!(
+        agg.pruned_count >= 2,
+        "expected web_search + delegate pruned: {agg:?}"
+    );
     let ws_after = msgs[9].get_str("content").unwrap();
     assert!(ws_after.starts_with(PRUNED_PREFIX));
     assert!(ws_after.contains("https://doc.rust-lang.org/std/"));
@@ -791,4 +801,125 @@ fn parse_tool_args_lenient_repairs_fences_prose_and_trailing_commas() {
     );
     assert!(parse_tool_args_lenient_tracked("{\"unterminated").is_err());
     assert!(parse_tool_args_lenient("{\"unterminated").is_err());
+}
+
+#[test]
+fn paginated_repo_map_reads_do_not_collide_in_smart_prune_and_hints_carry_labels() {
+    let page1 = format!("src/lib.rs (line 1)\n{}", "fn a() {}\n".repeat(260));
+    let page2 = format!("src/lib.rs (line 81)\n{}", "fn b() {}\n".repeat(260));
+    let mut msgs = vec![
+        Value::obj(vec![
+            ("role".into(), Value::str("system")),
+            ("content".into(), Value::str("sys")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("inspect lib.rs")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str("r1")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("repo_map")),
+                            (
+                                "arguments".into(),
+                                Value::str(
+                                    r#"{"mode":"read","path":"src/lib.rs","start_line":1,"max_lines":80}"#,
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("r1")),
+            ("content".into(), Value::str(page1.clone())),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str("r2")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("repo_map")),
+                            (
+                                "arguments".into(),
+                                Value::str(
+                                    r#"{"mode":"read","path":"src/lib.rs","start_line":81,"max_lines":80}"#,
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("r2")),
+            ("content".into(), Value::str(page2)),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str("r3")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("bash")),
+                            ("arguments".into(), Value::str(r#"{"command":"pwd"}"#)),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("r3")),
+            ("content".into(), Value::str("exit code: 0\n/tmp\n")),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("assistant")),
+            (
+                "tool_calls".into(),
+                Value::arr(vec![Value::obj(vec![
+                    ("id".into(), Value::str("r4")),
+                    (
+                        "function".into(),
+                        Value::obj(vec![
+                            ("name".into(), Value::str("bash")),
+                            ("arguments".into(), Value::str(r#"{"command":"ls"}"#)),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]),
+        Value::obj(vec![
+            ("role".into(), Value::str("tool")),
+            ("tool_call_id".into(), Value::str("r4")),
+            ("content".into(), Value::str("exit code: 0\nsrc\n")),
+        ]),
+    ];
+
+    // Soft prune must NOT treat page 1 (start_line: 1) as a duplicate of page 2 (start_line: 81).
+    let rep = smart_prune_messages(&mut msgs, PruneLevel::Soft, None);
+    assert_eq!(rep.repeated_reads, 0);
+    assert_eq!(msgs[3].get_str("content"), Some(page1.as_str()));
+
+    // pruning_hint must include readable label + token count.
+    let hint = crate::agent::tools::pruning_hint(&msgs);
+    assert!(hint.contains("obs-r1"), "got: {hint}");
+    assert!(hint.contains("read src/lib.rs:1"), "got: {hint}");
+    assert!(hint.contains("tok)"), "got: {hint}");
 }

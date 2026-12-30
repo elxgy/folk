@@ -42,6 +42,8 @@ pub enum AgentEvent {
     Turn {
         n: usize,
         context_tokens: usize,
+        context_measured: bool,
+        breakdown: super::ContextBreakdown,
         prompt_tokens: usize,
         completion_tokens: usize,
         elapsed_secs: u64,

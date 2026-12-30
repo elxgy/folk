@@ -1,6 +1,6 @@
 use super::{
     classify_oracle_error, opencode_bin, opencode_server_url, spawn_pipe_reader,
-    terminate_process_group,
+    terminate_process_group, MAX_ORACLE_CAPTURE_BYTES,
 };
 use crate::agent::bash::truncate_middle;
 use crate::agent::Config;
@@ -134,22 +134,34 @@ pub(super) fn validate_workspace_files(
     Ok(out)
 }
 
-fn read_git_diff(workdir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(["diff"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+fn read_git_diff_bounded(workdir: &Path) -> Result<Option<String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(workdir).args(["diff"]);
+    let out = crate::agent::bounded_output(
+        &mut cmd,
+        Duration::from_secs(10),
+        MAX_ORACLE_CAPTURE_BYTES,
+    )
+    .map_err(|e| format!("cannot collect Oracle diff preview: {e}"))?;
     if !out.status.success() {
-        return None;
+        return Err(format!(
+            "cannot read Oracle diff preview: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     if text.trim().is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(truncate_middle(&text, MAX_DIFF_CHARS, None))
+        let omitted = text.chars().count().saturating_sub(MAX_DIFF_CHARS);
+        let preview = truncate_middle(&text, MAX_DIFF_CHARS, None);
+        if omitted > 0 {
+            Ok(Some(format!(
+                "{preview}\n[Oracle diff preview omitted {omitted} middle characters. The complete diff was not sent.]"
+            )))
+        } else {
+            Ok(Some(preview))
+        }
     }
 }
 
@@ -262,6 +274,7 @@ fn run_opencode_oracle(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    crate::agent::configure_child(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
@@ -272,14 +285,14 @@ fn run_opencode_oracle(
     })?;
     let (stdout, out_done) = match child.stdout.take() {
         Some(h) => {
-            let (b, rx) = spawn_pipe_reader(h);
+            let (b, rx) = spawn_pipe_reader(h, MAX_ORACLE_CAPTURE_BYTES);
             (Some(b), Some(rx))
         }
         None => (None, None),
     };
     let (stderr, err_done) = match child.stderr.take() {
         Some(h) => {
-            let (b, rx) = spawn_pipe_reader(h);
+            let (b, rx) = spawn_pipe_reader(h, MAX_ORACLE_CAPTURE_BYTES);
             (Some(b), Some(rx))
         }
         None => (None, None),
@@ -304,11 +317,15 @@ fn run_opencode_oracle(
             Err(e) => return Err(format!("oracle poll failed: {e}")),
         }
     };
-    if let Some(rx) = out_done {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
-    }
-    if let Some(rx) = err_done {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
+    let stdout_closed = out_done
+        .map(|rx| rx.recv_timeout(Duration::from_secs(1)).is_ok())
+        .unwrap_or(true);
+    let stderr_closed = err_done
+        .map(|rx| rx.recv_timeout(Duration::from_secs(1)).is_ok())
+        .unwrap_or(true);
+    if !stdout_closed || !stderr_closed {
+        terminate_process_group(&mut child);
+        return Err("OpenCode output pipe did not close".to_string());
     }
     if cancelled {
         return Err(CANCELLED_ERR.to_string());
@@ -332,6 +349,12 @@ fn run_opencode_oracle(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    if out.len() > MAX_ORACLE_CAPTURE_BYTES || err.len() > MAX_ORACLE_CAPTURE_BYTES {
+        return Err(format!(
+            "OpenCode output exceeded the {} MiB capture limit",
+            MAX_ORACLE_CAPTURE_BYTES / (1024 * 1024)
+        ));
+    }
     if !matches!(code, Some(0)) {
         let detail = if !err.trim().is_empty() {
             err.trim().to_string()
@@ -450,7 +473,7 @@ pub fn run_oracle(
     }
     let files = validate_workspace_files(&cfg.workdir, &req.files)?;
     let diff = if req.include_diff {
-        read_git_diff(&cfg.workdir)
+        read_git_diff_bounded(&cfg.workdir)?
     } else {
         None
     };

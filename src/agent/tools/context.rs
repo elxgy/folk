@@ -1,8 +1,6 @@
 //! Smart semantic context pruning, archive-backed retrievability, and
 //! wire-accurate token breakdowns shared by the agent loop and right sidebar.
-use crate::agent::budget::{
-    estimate_str_tokens, estimate_wire_message_tokens, MsgRoleKind,
-};
+use crate::agent::budget::{estimate_str_tokens, estimate_wire_message_tokens, MsgRoleKind};
 use crate::agent::chat::WireLayout;
 use crate::json::{self, Value};
 use std::collections::HashMap;
@@ -10,7 +8,10 @@ use std::fs;
 use std::path::Path;
 
 const PRUNE_MIN_CHARS: usize = 1500;
+const MANUAL_PRUNE_MIN_CHARS: usize = 400;
 const PRUNE_MAX_SUMMARY_CHARS: usize = 1200;
+const MAX_OUTPUT_ARCHIVES: usize = 128;
+const MAX_OUTPUT_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const PRUNED_PREFIX: &str = "[Pruned earlier tool output]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,6 +470,11 @@ fn collect_tool_call_metas(messages: &[Value]) -> HashMap<String, ToolCallMeta> 
                         .to_string(),
                 },
                 "repo_map" => {
+                    let mode = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_str("mode"))
+                        .unwrap_or("map")
+                        .trim();
                     let p = parsed
                         .as_ref()
                         .and_then(|v| v.get_str("path"))
@@ -479,8 +485,23 @@ fn collect_tool_call_metas(messages: &[Value]) -> HashMap<String, ToolCallMeta> 
                         .and_then(|v| v.get_str("query"))
                         .unwrap_or("")
                         .trim();
+                    let start = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_num("start_line"))
+                        .map(|n| n as usize)
+                        .unwrap_or(0);
+                    let max_l = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_num("max_lines"))
+                        .map(|n| n as usize)
+                        .unwrap_or(0);
+                    let cursor = parsed
+                        .as_ref()
+                        .and_then(|v| v.get_str("cursor"))
+                        .unwrap_or("")
+                        .trim();
                     ToolKind::RepoMap {
-                        key: format!("{p}|{q}"),
+                        key: format!("{mode}|{p}|{q}|{start}|{max_l}|{cursor}"),
                     }
                 }
                 "web_search" => ToolKind::WebSearch {
@@ -544,11 +565,7 @@ fn collect_tool_call_metas(messages: &[Value]) -> HashMap<String, ToolCallMeta> 
 fn output_is_error(body: &str) -> bool {
     let trimmed = body.trim_start();
     if let Some(rest) = trimmed.strip_prefix("exit code:") {
-        let code = rest
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim();
+        let code = rest.lines().next().unwrap_or("").trim();
         return code != "0";
     }
     if trimmed.starts_with("error:")
@@ -612,8 +629,7 @@ fn compute_recency_cutoff(
         // an earlier completed user turn and is eligible for aggressive pruning.
         if let Some(last_user) = messages.iter().rposition(|m| {
             m.get_str("role") == Some("user")
-                && !crate::agent::attachments::content_text_only(m)
-                    .starts_with("<context_summary>")
+                && !crate::agent::attachments::content_text_only(m).starts_with("<context_summary>")
         }) {
             base = base.max(last_user);
         }
@@ -745,10 +761,7 @@ fn summarize_web_fetch(target: &str, body: &str) -> String {
             intro.push(short_cmd(t, 140));
         }
     }
-    let mut out = format!(
-        "{PRUNED_PREFIX}\nWeb fetch `{}`",
-        short_cmd(target, 90)
-    );
+    let mut out = format!("{PRUNED_PREFIX}\nWeb fetch `{}`", short_cmd(target, 90));
     if !intro.is_empty() {
         out.push_str(":\n");
         out.push_str(&intro.join("\n"));
@@ -898,15 +911,32 @@ fn archive_full_output(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .take(40)
         .collect();
-    let filename = if safe_id.is_empty() {
-        format!("pruned_m{idx:04}.txt")
-    } else {
-        format!("pruned_{safe_id}_{idx:04}.txt")
-    };
-    let path = outputs_dir.join(filename);
-    if !path.is_file() {
-        fs::write(&path, orig).ok()?;
+    let revision = crate::agent::transcript::fnv1a64(orig.as_bytes());
+    let path = outputs_dir.join(format!("pruned_{safe_id}_{idx}_{revision:016x}.txt"));
+    match fs::File::create_new(&path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            if file
+                .write_all(orig.as_bytes())
+                .and_then(|_| file.sync_data())
+                .is_err()
+            {
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::read(&path).ok()? != orig.as_bytes() {
+                return None;
+            }
+        }
+        Err(_) => return None,
     }
+    crate::agent::transcript::prune_old_dir_files(
+        &outputs_dir,
+        MAX_OUTPUT_ARCHIVES,
+        MAX_OUTPUT_ARCHIVE_BYTES,
+    );
     Some(format!("(full output saved to {})", path.display()))
 }
 
@@ -1031,7 +1061,9 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                 // 1. Repeated file read (superseded by a strictly newer successful read).
                 let is_dup_read = read_target.as_ref().is_some_and(|rt| {
                     let ReadTarget::File(p) = rt;
-                    latest_read.get(&format!("f:{p}")).is_some_and(|&latest| latest > idx)
+                    latest_read
+                        .get(&format!("f:{p}"))
+                        .is_some_and(|&latest| latest > idx)
                 });
                 if is_dup_read && orig_chars >= 400 {
                     let ReadTarget::File(target) = read_target.as_ref().unwrap();
@@ -1070,7 +1102,10 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                             )),
                             _ => None,
                         }
-                    } else if is_older && (resolved_by_later_pass || superseded_by_newer) && orig_chars >= 450 {
+                    } else if is_older
+                        && (resolved_by_later_pass || superseded_by_newer)
+                        && orig_chars >= 450
+                    {
                         // 3. Superseded terminal output (or resolved earlier check failure).
                         Some((
                             format!(
@@ -1163,15 +1198,11 @@ fn plan_smart_prunes(messages: &[Value], level: PruneLevel) -> Vec<PlannedPrune>
                     PruneLevel::Aggressive
                         if is_older && idx < protected_edit_from && orig_chars >= 2_000 =>
                     {
-                        Some((
-                            summarize_edit_diff(path, body),
-                            PruneCategory::GenericBulky,
-                        ))
+                        Some((summarize_edit_diff(path, body), PruneCategory::GenericBulky))
                     }
-                    PruneLevel::Emergency if is_older && orig_chars >= 1_200 => Some((
-                        summarize_edit_diff(path, body),
-                        PruneCategory::GenericBulky,
-                    )),
+                    PruneLevel::Emergency if is_older && orig_chars >= 1_200 => {
+                        Some((summarize_edit_diff(path, body), PruneCategory::GenericBulky))
+                    }
                     _ => None,
                 }
             }
@@ -1324,6 +1355,8 @@ pub fn smart_prune_messages(
                         replacement.push_str(&hint);
                     }
                     report.archived_count += 1;
+                } else {
+                    continue;
                 }
             }
         }
@@ -1335,6 +1368,9 @@ pub fn smart_prune_messages(
             if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
                 let old_tok = estimate_str_tokens(val.as_str().unwrap_or(""));
                 let new_tok = estimate_str_tokens(&replacement);
+                if new_tok >= old_tok {
+                    continue;
+                }
                 *val = Value::str(replacement);
                 report.pruned_count += 1;
                 report.saved_chars += item.orig_chars - new_chars;
@@ -1351,12 +1387,116 @@ pub fn smart_prune_messages(
     report
 }
 
+fn describe_tool_meta(meta: Option<&ToolCallMeta>) -> String {
+    let Some(meta) = meta else {
+        return "tool".to_string();
+    };
+    match &meta.kind {
+        ToolKind::Bash { cmd, .. } => format!("bash: {}", crate::agent::one_line(cmd, 36)),
+        ToolKind::EditFile { path } => format!("edit: {}", crate::agent::one_line(path, 36)),
+        ToolKind::RepoMap { key } => {
+            let parts: Vec<&str> = key.split('|').collect();
+            let mode = parts.first().copied().unwrap_or("map");
+            let path = parts.get(1).copied().unwrap_or("");
+            let query = parts.get(2).copied().unwrap_or("");
+            let start = parts.get(3).copied().unwrap_or("0");
+            match mode {
+                "read" if !path.is_empty() && start != "0" => {
+                    format!("read {path}:{start}")
+                }
+                "read" if !path.is_empty() => format!("read {path}"),
+                "search" if !query.is_empty() => {
+                    format!("search {}", crate::agent::one_line(query, 28))
+                }
+                _ if !path.is_empty() => format!("repo_map {path}"),
+                _ => "repo_map".to_string(),
+            }
+        }
+        ToolKind::WebSearch { query } => {
+            format!("web_search: {}", crate::agent::one_line(query, 32))
+        }
+        ToolKind::WebFetch { target } => {
+            format!("web_fetch: {}", crate::agent::one_line(target, 32))
+        }
+        ToolKind::Delegate { label } => format!("delegate: {label}"),
+        ToolKind::Other => "tool".to_string(),
+    }
+}
+
+fn fmt_tok_compact(tok: usize) -> String {
+    if tok >= 1000 {
+        format!("{:.1}k", tok as f64 / 1000.0)
+    } else {
+        tok.to_string()
+    }
+}
+
+fn stable_obs_id(
+    idx: usize,
+    raw_id: &str,
+    content: &str,
+    id_counts: &HashMap<&str, usize>,
+) -> String {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || id_counts.get(trimmed).copied().unwrap_or(0) != 1
+    {
+        let hash = crate::agent::transcript::fnv1a64(content.as_bytes());
+        format!("obs-{idx}-{hash:016x}")
+    } else {
+        format!("obs-{trimmed}")
+    }
+}
+
+pub(crate) fn pruning_hint(messages: &[Value]) -> String {
+    let cutoff = compute_recency_cutoff(messages, 2, true);
+    let metas = collect_tool_call_metas(messages);
+    let mut id_counts: HashMap<&str, usize> = HashMap::new();
+    for m in messages {
+        if m.get_str("role") == Some("tool") {
+            let cid = m.get_str("tool_call_id").unwrap_or("").trim();
+            *id_counts.entry(cid).or_insert(0) += 1;
+        }
+    }
+    let mut candidates = Vec::new();
+    for (idx, m) in messages[..cutoff].iter().enumerate() {
+        if m.get_str("role") != Some("tool") {
+            continue;
+        }
+        let text = m.get_str("content").unwrap_or("");
+        let clean = strip_harness_trailer(text);
+        if clean.len() < 2048 || clean.starts_with(PRUNED_PREFIX) || output_is_error(clean) {
+            continue;
+        }
+        let cid = m.get_str("tool_call_id").unwrap_or("").trim();
+        let obs_id = stable_obs_id(idx, cid, text, &id_counts);
+        let tok = estimate_str_tokens(clean);
+        let label = describe_tool_meta(metas.get(cid));
+        candidates.push((tok, obs_id, label));
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let items: Vec<String> = candidates
+        .into_iter()
+        .take(3)
+        .map(|(tok, id, label)| format!("{id} ({label}, ~{} tok)", fmt_tok_compact(tok)))
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" | context_prune if stale: {}", items.join(", "))
+    }
+}
+
 /// Count reclaimable older `role == "tool"` messages strictly before `eligible_end`
 /// and approximate their reclaimable token footprint so `[harness: ...]` can nudge
 /// pruning early.
 pub(crate) fn prunable_stats(messages: &[Value], eligible_end: usize) -> (usize, usize) {
     let end = eligible_end.min(messages.len());
-    estimate_reclaimable(&messages[..end], PruneLevel::Aggressive)
+    let result = estimate_reclaimable(&messages[..end], PruneLevel::Aggressive);
+    if result.0 == 0 && conversation_ended_with_final_reply(&messages[..end]) {
+        estimate_reclaimable(&messages[..end], PruneLevel::Emergency)
+    } else {
+        result
+    }
 }
 
 /// Legacy compatibility entry point for tests / direct callers: trims bulky
@@ -1417,56 +1557,51 @@ pub(crate) fn handle_context_prune(
     struct EligibleObs {
         idx: usize,
         obs_id: String,
-        raw_call_id: Option<String>,
-        content: String,
-        chars: usize,
+        tokens: usize,
+        label: String,
+        status: String,
     }
-    let end = eligible_end.min(messages.len());
-    let mut call_id_counts: HashMap<String, usize> = HashMap::new();
-    for m in messages.iter().take(end) {
-        if m.get_str("role") == Some("tool") {
-            if let Some(cid) = m
-                .get_str("tool_call_id")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                *call_id_counts.entry(cid.to_string()).or_insert(0) += 1;
-            }
+    if let Some(raw_rep) = args.get("replacements") {
+        if !matches!(raw_rep, Value::Arr(_) | Value::Null) {
+            return (
+                "error: context_prune argument 'replacements' must be an array".to_string(),
+                false,
+            );
         }
     }
-    let mut eligible: Vec<EligibleObs> = Vec::new();
-    for (idx, m) in messages.iter().take(end).enumerate() {
+    let end = eligible_end.min(messages.len());
+    let metas = collect_tool_call_metas(&messages[..end]);
+    let mut counts = HashMap::new();
+    for m in &messages[..end] {
+        if m.get_str("role") == Some("tool") {
+            *counts
+                .entry(m.get_str("tool_call_id").unwrap_or("").trim())
+                .or_insert(0usize) += 1;
+        }
+    }
+    let mut eligible = Vec::new();
+    for (idx, m) in messages[..end].iter().enumerate() {
         if m.get_str("role") != Some("tool") {
             continue;
         }
         let content = m.get_str("content").unwrap_or("");
-        if content.starts_with(PRUNED_PREFIX) {
+        if content.starts_with(PRUNED_PREFIX)
+            || content.len() < MANUAL_PRUNE_MIN_CHARS
+            || content.chars().take(MANUAL_PRUNE_MIN_CHARS).count() < MANUAL_PRUNE_MIN_CHARS
+        {
             continue;
         }
-        let chars = content.chars().count();
-        if chars >= PRUNE_MIN_CHARS {
-            let raw_call_id = m
-                .get_str("tool_call_id")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let obs_id = match raw_call_id.as_deref() {
-                Some(cid) if call_id_counts.get(cid).copied().unwrap_or(0) == 1 => {
-                    format!("obs-{cid}")
-                }
-                Some(cid) => format!("obs-{cid}-{idx}"),
-                None => format!("obs-{idx}"),
-            };
-            eligible.push(EligibleObs {
-                idx,
-                obs_id,
-                raw_call_id,
-                content: content.to_string(),
-                chars,
-            });
-        }
+        let id = m.get_str("tool_call_id").unwrap_or("").trim();
+        let obs_id = stable_obs_id(idx, id, content, &counts);
+        let clean = strip_harness_trailer(content);
+        eligible.push(EligibleObs {
+            idx,
+            obs_id,
+            tokens: estimate_str_tokens(content),
+            label: describe_tool_meta(metas.get(id)),
+            status: output_exit_label(clean),
+        });
     }
-
     let replacements = args
         .get("replacements")
         .and_then(|r| r.as_arr())
@@ -1475,25 +1610,29 @@ pub(crate) fn handle_context_prune(
         if eligible.is_empty() {
             return ("No large tool outputs to prune.".to_string(), false);
         }
-        let start = eligible.len().saturating_sub(10);
-        let lines: Vec<String> = eligible[start..]
+        eligible.sort_by_key(|e| std::cmp::Reverse(e.tokens));
+        let lines: Vec<String> = eligible
             .iter()
+            .take(12)
             .map(|e| {
-                let preview: String = e
-                    .content
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let content =
+                    strip_harness_trailer(messages[e.idx].get_str("content").unwrap_or(""));
+                let preview: String = content
                     .chars()
-                    .take(100)
+                    .take(90)
+                    .map(|c| if c.is_whitespace() { ' ' } else { c })
                     .collect();
-                format!("{} · {} chars · {preview}", e.obs_id, e.chars)
+                format!(
+                    "{} · {} · {} · ~{} tokens · {preview}",
+                    e.obs_id, e.label, e.status, e.tokens
+                )
             })
             .collect();
         return (lines.join("\n"), false);
     }
 
     let mut applied = 0usize;
+    let mut saved = 0usize;
     let mut notes: Vec<String> = Vec::new();
     let mut seen: Vec<usize> = Vec::new();
     for item in replacements {
@@ -1507,14 +1646,13 @@ pub(crate) fn handle_context_prune(
             notes.push(format!("ignored {id}: empty summary"));
             continue;
         }
-        let matched = eligible
-            .iter()
-            .find(|e| e.obs_id == id)
-            .or_else(|| {
-                eligible
-                    .iter()
-                    .find(|e| e.raw_call_id.as_deref() == Some(id))
-            });
+        let canonical = if id.starts_with("obs-") {
+            id.to_owned()
+        } else {
+            format!("obs-{id}")
+        };
+        let mut matches = eligible.iter().filter(|e| e.obs_id == canonical);
+        let matched = matches.next().filter(|_| matches.next().is_none());
         let Some(obs) = matched else {
             notes.push(format!("ignored {id}: not an eligible large tool output"));
             continue;
@@ -1523,22 +1661,35 @@ pub(crate) fn handle_context_prune(
             continue;
         }
         let mut summary: String = summary_raw.chars().take(PRUNE_MAX_SUMMARY_CHARS).collect();
-        if let Some(hint) = extract_spill_hint(&obs.content) {
-            if !summary.contains(&hint) && !summary.contains("full output saved to ") {
+        let original = messages[obs.idx].get_str("content").unwrap_or("");
+        if let Some(hint) = extract_spill_hint(original) {
+            if !summary.contains(&hint) {
                 summary.push('\n');
                 summary.push_str(&hint);
             }
         } else if let Some(sd) = session_dir {
-            if let Some(hint) =
-                archive_full_output(sd, obs.idx, obs.raw_call_id.as_deref(), &obs.content)
-            {
+            if let Some(hint) = archive_full_output(
+                sd,
+                obs.idx,
+                messages[obs.idx].get_str("tool_call_id"),
+                original,
+            ) {
                 if !summary.contains(&hint) {
                     summary.push('\n');
                     summary.push_str(&hint);
                 }
+            } else {
+                notes.push(format!("kept {id}: archive failed"));
+                continue;
             }
         }
         let replacement = format!("{PRUNED_PREFIX}\n{summary}");
+        let cost = estimate_str_tokens(&replacement);
+        if cost >= obs.tokens {
+            notes.push(format!("kept {id}: summary saves no tokens"));
+            continue;
+        }
+        saved += obs.tokens - cost;
         if let Value::Obj(ref mut pairs) = messages[obs.idx] {
             if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
                 *val = Value::str(replacement);
@@ -1557,7 +1708,7 @@ pub(crate) fn handle_context_prune(
         };
         return (msg, false);
     }
-    let mut out = format!("pruned {applied} tool output(s)");
+    let mut out = format!("pruned {applied} tool output(s), saved ~{saved} tokens");
     if !notes.is_empty() {
         out.push_str(&format!(" ({})", notes.join("; ")));
     }

@@ -11,7 +11,133 @@ use crate::agent::Config;
 use crate::http::Client;
 use crate::json::{self, Value};
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::io::{BufWriter, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_HISTORY_ARCHIVES: usize = 32;
+const MAX_HISTORY_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn prune_old_dir_files(dir: &std::path::Path, max_files: usize, max_bytes: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((mtime, len, entry.path()));
+    }
+    if entries.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
+    let mut remaining = entries.len();
+    for (_, len, path) in entries {
+        if remaining <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn persist_messages(
+    dir: &std::path::Path,
+    target: &str,
+    messages: &[Value],
+) -> Result<(u64, usize), String> {
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{target}.{}.{seq}.tmp", std::process::id()));
+    let path = dir.join(target);
+    let file =
+        fs::File::create_new(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+    let write = || -> std::io::Result<(u64, usize)> {
+        let mut writer = BufWriter::new(file);
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut len = 0;
+        for (i, msg) in messages.iter().enumerate() {
+            let line = msg.to_json();
+            let sep: &[u8] = if i == 0 { b"" } else { b"\n" };
+            for bytes in [sep, line.as_bytes()] {
+                writer.write_all(bytes)?;
+                len += bytes.len();
+                for &b in bytes {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        if target == "transcript.json" && path.is_file() && transcript_file_is_valid(&path) {
+            let bak = dir.join("transcript.json.bak");
+            let bak_tmp = dir.join(format!(".transcript.json.bak.{}.{seq}.tmp", std::process::id()));
+            let backup = fs::hard_link(&path, &bak_tmp)
+                .or_else(|_| fs::copy(&path, &bak_tmp).map(|_| ()))
+                .and_then(|_| fs::rename(&bak_tmp, &bak));
+            if let Err(err) = backup {
+                let _ = fs::remove_file(&bak_tmp);
+                return Err(err);
+            }
+        }
+        fs::rename(&tmp, &path)?;
+        if target == "transcript.json" && len > 0 {
+            LAST_VALID.set(FileStamp::read(&path));
+        }
+        Ok((hash, len))
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        format!("cannot save {}: {e}", path.display())
+    })
+}
+
+// Avoid decoding the entire last turn again at each save. Any external write
+// or replacement invalidates this one-entry, per-runner-thread cache.
+#[derive(Copy, Clone, PartialEq)]
+struct FileStamp(u64, u64, u64, i64, i64);
+
+impl FileStamp {
+    fn read(path: &std::path::Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).ok()?;
+        Some(Self(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+    }
+}
+
+thread_local! {
+    static LAST_VALID: std::cell::Cell<Option<FileStamp>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn transcript_file_is_valid(path: &std::path::Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Some(stamp) = FileStamp::read(path) else { return false };
+    if LAST_VALID.get() == Some(stamp) {
+        return true;
+    }
+    let Ok(file) = fs::File::open(path) else { return false };
+    let mut any = false;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { return false };
+        if line.trim().is_empty() { continue; }
+        if !matches!(json::parse(&line), Ok(ref msg) if msg.get_str("role").is_some()) {
+            return false;
+        }
+        any = true;
+    }
+    if any { LAST_VALID.set(Some(stamp)); }
+    any
+}
 
 /// Tiny deterministic FNV-1a 64-bit hash for detecting on-disk transcript
 /// edits without adding any crate dependency.
@@ -53,7 +179,8 @@ pub(crate) fn ensure_session_cwd_meta(dir: &std::path::Path, workdir: &std::path
     } else {
         pairs.push(("cwd".to_string(), cwd_val));
     }
-    let tmp = dir.join("meta.json.tmp");
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".meta.json.{}.{seq}.tmp", std::process::id()));
     let body = Value::Obj(pairs).to_json();
     if fs::write(&tmp, body.as_bytes()).is_ok() {
         if fs::rename(&tmp, &meta_path).is_err() {
@@ -65,7 +192,7 @@ pub(crate) fn ensure_session_cwd_meta(dir: &std::path::Path, workdir: &std::path
 /// Write `transcript.json` atomically and return `Ok(Some((fnv1a64, byte_len)))`
 /// so the agent loop can detect external/model edits on subsequent turns, `Ok(None)`
 /// when no `session_dir` is configured, or `Err(msg)` on I/O failure.
-pub(crate) fn write_transcript(
+pub fn write_transcript(
     cfg: &Config,
     messages: &[Value],
 ) -> Result<Option<(u64, usize)>, String> {
@@ -77,34 +204,11 @@ pub(crate) fn write_transcript(
         eprintln!("folk: {msg}");
         return Err(msg);
     }
-    let path = dir.join("transcript.json");
-    let tmp = dir.join("transcript.json.tmp");
-    let body = serde_pretty(messages);
-    let sig = (fnv1a64(body.as_bytes()), body.len());
-    if let Err(e) = fs::write(&tmp, &body) {
-        let msg = format!("cannot write transcript {}: {}", path.display(), e);
-        eprintln!("folk: {msg}");
-        return Err(msg);
-    }
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let msg = format!("cannot replace transcript {}: {}", path.display(), e);
-        eprintln!("folk: {msg}");
-        let _ = fs::remove_file(&tmp);
-        return Err(msg);
-    }
+    let sig = persist_messages(dir, "transcript.json", messages)?;
     if cfg.depth == 0 {
         ensure_session_cwd_meta(dir, &cfg.workdir);
     }
     Ok(Some(sig))
-}
-
-/// Pretty-print each message on its own line for human editing.
-pub(crate) fn serde_pretty(messages: &[Value]) -> String {
-    messages
-        .iter()
-        .map(|m| m.to_json())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Partition `messages[1..]` into atomic `[start, end)` ranges so:
@@ -150,25 +254,81 @@ fn partition_groups(messages: &[Value]) -> Vec<(usize, usize)> {
 }
 
 /// Extract pinned deterministic anchors from `older` (original objective,
-/// user corrections / steering, and edited file paths) so middle-truncation
-/// can never erase critical user intent or modified files.
+/// user corrections / steering, succeeded edited file paths, and open errors)
+/// so middle-truncation or multi-compaction cycles never erase critical state.
 fn build_compaction_anchors(cfg: &Config, older: &[Value]) -> String {
     let mut user_msgs: Vec<String> = Vec::new();
     let mut edited_files: Vec<String> = Vec::new();
+    let mut failed_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut last_error: Option<String> = None;
+
+    for m in older {
+        if m.get_str("role") == Some("tool") {
+            let txt = m.get_str("content").unwrap_or("").trim();
+            let is_err = txt.starts_with("error:")
+                || txt.starts_with("[timed out")
+                || txt
+                    .strip_prefix("exit code:")
+                    .and_then(|r| r.lines().next())
+                    .is_some_and(|c| c.trim() != "0");
+            if is_err {
+                if let Some(cid) = m.get_str("tool_call_id").map(str::trim).filter(|s| !s.is_empty()) {
+                    failed_tool_ids.insert(cid.to_string());
+                }
+                last_error = Some(truncate_middle(txt, 260, None));
+            }
+        }
+    }
+
     for m in older {
         match m.get_str("role") {
             Some("user") => {
                 let txt = content_text_only(m);
                 let trimmed = txt.trim();
-                if trimmed.is_empty() || trimmed.starts_with("<context_summary>") {
+                if let Some(summary) = trimmed.strip_prefix("<context_summary>\n") {
+                    if let Some(line) = summary
+                        .lines()
+                        .next()
+                        .and_then(|s| s.strip_prefix("User requests: "))
+                    {
+                        if let Ok(Value::Arr(items)) = json::parse(line) {
+                            user_msgs.extend(
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .take(5)
+                                    .map(|s| truncate_middle(s, 600, None)),
+                            );
+                        }
+                    }
+                    if let Some(start) = summary.find("<modified_files>\n") {
+                        let rest = &summary[start + "<modified_files>\n".len()..];
+                        if let Some(end) = rest.find("\n</modified_files>") {
+                            for line in rest[..end].lines() {
+                                let p = line.trim();
+                                if !p.is_empty() && !edited_files.iter().any(|e| e == p) {
+                                    edited_files.push(p.to_string());
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                let clipped: String = trimmed.chars().take(600).collect();
-                user_msgs.push(clipped);
+                if trimmed.is_empty()
+                    || trimmed.starts_with("[Static check]:")
+                    || trimmed.starts_with("[Second look]:")
+                {
+                    continue;
+                }
+                user_msgs.push(truncate_middle(trimmed, 600, None));
             }
             Some("assistant") => {
                 if let Some(calls) = m.get("tool_calls").and_then(Value::as_arr) {
                     for c in calls {
+                        let cid = c.get_str("id").map(str::trim).unwrap_or("");
+                        if !cid.is_empty() && failed_tool_ids.contains(cid) {
+                            continue;
+                        }
                         let name = c
                             .get("function")
                             .and_then(|f| f.get_str("name"))
@@ -179,9 +339,11 @@ fn build_compaction_anchors(cfg: &Config, older: &[Value]) -> String {
                                 .and_then(|f| f.get_str("arguments"))
                                 .unwrap_or("");
                             if let Ok(v) = json::parse(args_raw) {
-                                if let Some(p) = v.get_str("path").map(str::trim).filter(|s| !s.is_empty()) {
+                                if let Some(p) =
+                                    v.get_str("path").map(str::trim).filter(|s| !s.is_empty())
+                                {
                                     if !edited_files.iter().any(|e| e == p) {
-                                        edited_files.push(p.to_string());
+                                        edited_files.push(truncate_middle(p, 160, None));
                                     }
                                 }
                             }
@@ -194,21 +356,14 @@ fn build_compaction_anchors(cfg: &Config, older: &[Value]) -> String {
     }
     let mut anchors = String::new();
     if !user_msgs.is_empty() {
-        anchors.push_str("<pinned_user_instructions>\n");
-        if let Some(first) = user_msgs.first() {
-            anchors.push_str("Original user request:\n");
-            anchors.push_str(first);
-            anchors.push('\n');
+        if user_msgs.len() > 5 {
+            user_msgs.drain(1..user_msgs.len() - 4);
         }
-        if user_msgs.len() > 1 {
-            anchors.push_str("\nSubsequent user corrections / steering:\n");
-            let start = user_msgs.len().saturating_sub(6).max(1);
-            for (i, u) in user_msgs[start..].iter().enumerate() {
-                anchors.push_str(&format!("{}. {u}\n", i + 1));
-            }
-        }
-        anchors.push_str("</pinned_user_instructions>\n\n");
+        anchors.push_str("User requests: ");
+        anchors.push_str(&Value::arr(user_msgs.into_iter().map(Value::str).collect()).to_json());
+        anchors.push('\n');
     }
+    edited_files.truncate(24);
     if !edited_files.is_empty() {
         anchors.push_str(&format!(
             "<modified_files>\n{}\n</modified_files>\n\n",
@@ -218,6 +373,9 @@ fn build_compaction_anchors(cfg: &Config, older: &[Value]) -> String {
     let plan_line = plan_summary_line(cfg);
     if !plan_line.is_empty() {
         anchors.push_str(&format!("<active_plan>\n{plan_line}\n</active_plan>\n\n"));
+    }
+    if let Some(err) = last_error {
+        anchors.push_str(&format!("<last_error>\n{err}\n</last_error>\n\n"));
     }
     anchors
 }
@@ -348,8 +506,7 @@ pub(crate) fn compact_messages_with_keep(
 
     let overhead_tokens = estimate_str_tokens(&sys_prompt)
         + estimate_str_tokens(&anchors)
-        + crate::agent::active_tool_schema_tokens(1, false, false)
-        + 1024;
+        + 512;
     let mut max_in_tokens = window
         .saturating_sub(summary_cfg.max_tokens.saturating_add(overhead_tokens))
         .max(1024);
@@ -416,6 +573,9 @@ pub(crate) fn compact_messages_with_keep(
         }
     }
     let res = summary_res.unwrap()?;
+    if res.finish_reason == "length" {
+        return Err("checkpoint was truncated, keeping the current context".into());
+    }
     let summary = res.message.get_str("content").unwrap_or("").to_string();
     if summary.trim().is_empty() {
         return Err("compaction produced an empty summary".into());
@@ -426,7 +586,7 @@ pub(crate) fn compact_messages_with_keep(
         ("role".into(), Value::str("user")),
         (
             "content".into(),
-            Value::str(format!("<context_summary>\n{}\n</context_summary>", summary)),
+            Value::str(format!("<context_summary>\n{anchors}{summary}\n</context_summary>")),
         ),
     ]));
     // Strict role alternation: many local Jinja chat templates reject back-to-back
@@ -443,6 +603,17 @@ pub(crate) fn compact_messages_with_keep(
     let after_tokens: usize = (0..new_messages.len())
         .map(|idx| estimate_wire_message_tokens(idx, &new_messages[idx], after_layout).total())
         .sum();
+    if after_tokens >= before_tokens {
+        return Err("checkpoint would not reduce context, keeping original history".into());
+    }
+    if let Some(sd) = cfg.session_dir.as_deref() {
+        let archive = sd.join("history");
+        fs::create_dir_all(&archive).map_err(|e| format!("cannot archive context: {e}"))?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        persist_messages(&archive, &format!("before-{stamp}-{}.jsonl", std::process::id()), messages)?;
+        prune_old_dir_files(&archive, MAX_HISTORY_ARCHIVES, MAX_HISTORY_ARCHIVE_BYTES);
+    }
     let detail = format!(
         "compacted {} messages into structured checkpoint ({} → {} tok, {} kept verbatim)",
         older.len(),
@@ -539,6 +710,27 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_primary_never_replaces_last_good_backup() {
+        let dir = std::env::temp_dir().join(format!("folk-backup-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("transcript.json");
+        let backup = dir.join("transcript.json.bak");
+        fs::write(&primary, "{bad json\n").unwrap();
+        let correction = Value::obj(vec![
+            ("role".into(), Value::str("user")),
+            ("content".into(), Value::str("keep this correction")),
+        ]);
+        let backup_text = correction.to_json();
+        fs::write(&backup, &backup_text).unwrap();
+        let cfg = Config { session_dir: Some(dir.clone()), workdir: dir.clone(), ..Config::default() };
+        write_transcript(&cfg, &[correction]).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), backup_text);
+        let loaded = crate::agent::prompt::load_transcript_file(&primary);
+        assert_eq!(loaded[0].get_str("content"), Some("keep this correction"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn compaction_is_disjoint_keeps_parallel_tools_and_clears_effort() {
         let (client, seen, handle) = mock_summary_server("## Goal\\nCompacted ok");
         let mut cfg = Config::default();
@@ -547,7 +739,7 @@ mod tests {
         let mut messages = vec![
             msg("system", "sys"),
             msg("user", "OLD_TASK_MARKER"),
-            msg("assistant", "OLD_REPLY_MARKER"),
+            msg("assistant", &"OLD_REPLY_MARKER".repeat(120)),
             Value::obj(vec![
                 ("role".into(), Value::str("assistant")),
                 ("content".into(), Value::str("")),
@@ -599,7 +791,7 @@ mod tests {
         let mut messages = vec![
             msg("system", "sys"),
             msg("user", "very old question"),
-            msg("assistant", "very old answer"),
+            msg("assistant", &"very old answer".repeat(100)),
             msg("user", "recent question"),
             msg("assistant", "recent answer"),
         ];
@@ -790,6 +982,8 @@ mod tests {
         }
         assert!(reqs[1].contains("ORIGINAL_GOAL_MARKER"));
         assert!(reqs[1].contains("CORRECTION_MARKER"));
+        let pinned = build_compaction_anchors(&cfg, &messages[1..]);
+        assert!(pinned.contains("ORIGINAL_GOAL_MARKER") && pinned.contains("CORRECTION_MARKER"));
         assert!(reqs[1].contains("src/agent/budget.rs"));
     }
 }

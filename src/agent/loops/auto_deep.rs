@@ -24,6 +24,18 @@ fn has_custom_verify_override(cfg: &Config) -> bool {
     }
 }
 
+fn finish_with_failed_checks(
+    on_event: &(dyn Fn(&AgentEvent) + Sync),
+    answer: &mut String,
+) -> Result<(), String> {
+    let note = "\n\n> **Verification failed:** required checks are still failing. Review the check output above before treating these changes as complete.";
+    if !answer.contains("**Verification failed:**") {
+        answer.push_str(note);
+    }
+    emit_deferred_final(on_event, answer);
+    Err("Auto verification failed; required checks did not pass".to_string())
+}
+
 pub(super) fn run_auto_loop(
     cfg: &Config,
     initial: Vec<Value>,
@@ -120,6 +132,9 @@ pub(super) fn run_auto_loop(
                 max_passes,
                 format!("review skipped: {e}"),
             );
+            if verify_status == Some("FAIL") {
+                return finish_with_failed_checks(on_event, &mut last_answer);
+            }
             emit_deferred_final(on_event, &last_answer);
             return Ok(());
         }
@@ -132,6 +147,9 @@ pub(super) fn run_auto_loop(
             max_passes,
             "review returned empty; skipping",
         );
+        if verify_status == Some("FAIL") {
+            return finish_with_failed_checks(on_event, &mut last_answer);
+        }
         emit_deferred_final(on_event, &last_answer);
         return Ok(());
     }
@@ -143,6 +161,9 @@ pub(super) fn run_auto_loop(
             max_passes,
             "review approved (LGTM)",
         );
+        if verify_status == Some("FAIL") {
+            return finish_with_failed_checks(on_event, &mut last_answer);
+        }
         emit_deferred_final(on_event, &last_answer);
         return Ok(());
     }
@@ -172,13 +193,18 @@ pub(super) fn run_auto_loop(
         true,
     );
     res_n?;
+    if is_cancelled(&cancel) {
+        return Ok(());
+    }
     if !ans_n.trim().is_empty() {
         last_answer = ans_n;
     }
     let post_refine_changed =
         changed_files_between_maps(&pre_refine_status, &git_dirty_fingerprint(&cfg.workdir));
-    if !post_refine_changed.is_empty() {
-        let specs = resolve_verify_specs(cfg, &post_refine_changed);
+    if !post_refine_changed.is_empty() || verify_status == Some("FAIL") {
+        let all_changed =
+            changed_files_between_maps(&status_before, &git_dirty_fingerprint(&cfg.workdir));
+        let specs = resolve_verify_specs(cfg, &all_changed);
         if !specs.is_empty() {
             let post_res = run_verify_step(
                 cfg,
@@ -195,12 +221,20 @@ pub(super) fn run_auto_loop(
                 &ask_user,
                 &mut last_answer,
             )?;
-            if post_res == Some("FAIL") {
-                last_answer.push_str(
-                    "\n\n> **Warning:** static checks still failed after refinement; review the check errors above before keeping these edits.",
-                );
+            if is_cancelled(&cancel) {
+                return Ok(());
             }
+            if post_res == Some("FAIL") {
+                return finish_with_failed_checks(on_event, &mut last_answer);
+            }
+            verify_status = post_res;
         }
+    }
+    if is_cancelled(&cancel) {
+        return Ok(());
+    }
+    if verify_status == Some("FAIL") {
+        return finish_with_failed_checks(on_event, &mut last_answer);
     }
     emit_deferred_final(on_event, &last_answer);
     Ok(())
@@ -384,13 +418,8 @@ pub(super) fn run_deep_loop(
             // Clean ephemeral block out of persisted transcript.json so future KV stays lean.
             if let Some(sd) = cfg.session_dir.as_ref() {
                 let mut saved = crate::agent::load_transcript_file(&sd.join("transcript.json"));
-                for m in &mut saved {
-                    if strip_ephemeral_note(m, &orig) {
-                        break;
-                    }
-                }
-                if let Err(err) = write_transcript(cfg, &saved) {
-                    on_event(&AgentEvent::Warning { message: err });
+                if saved.iter_mut().any(|m| strip_ephemeral_note(m, &orig)) {
+                    write_transcript(cfg, &saved)?;
                 }
             }
             r
@@ -487,13 +516,20 @@ pub(super) fn run_deep_loop(
                     true,
                 );
                 r_ref?;
+                if is_cancelled(&cancel) {
+                    return Ok(());
+                }
                 if !ans_ref.trim().is_empty() {
                     last_answer = ans_ref;
                 }
                 let post_ref_changed =
                     changed_files_between_maps(&pre_refine, &git_dirty_fingerprint(&cfg.workdir));
-                if !post_ref_changed.is_empty() {
-                    let specs = resolve_verify_specs(cfg, &post_ref_changed);
+                if !post_ref_changed.is_empty() || verify_status == Some("FAIL") {
+                    let all_changed = changed_files_between_maps(
+                        &status_before,
+                        &git_dirty_fingerprint(&cfg.workdir),
+                    );
+                    let specs = resolve_verify_specs(cfg, &all_changed);
                     if !specs.is_empty() {
                         let post_res = run_verify_step(
                             cfg,
@@ -510,15 +546,20 @@ pub(super) fn run_deep_loop(
                             &ask_user,
                             &mut last_answer,
                         )?;
-                        if post_res == Some("FAIL") {
-                            last_answer.push_str(
-                                "\n\n> **Warning:** static checks still failed after refinement; review the check errors above before keeping these edits.",
-                            );
+                        if is_cancelled(&cancel) {
+                            return Ok(());
                         }
+                        verify_status = post_res;
                     }
                 }
             }
         }
+    }
+    if is_cancelled(&cancel) {
+        return Ok(());
+    }
+    if verify_status == Some("FAIL") {
+        return finish_with_failed_checks(on_event, &mut last_answer);
     }
     emit_deferred_final(on_event, &last_answer);
     Ok(())

@@ -18,10 +18,7 @@ pub fn parse_tool_args_lenient_tracked(raw: &str) -> Result<(Value, bool), Strin
     };
     let mut s = raw.trim();
     if let Some(rest) = s.strip_prefix("```") {
-        let after_lang = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         if let Some(stripped) = after_lang.trim_end().strip_suffix("```") {
             s = stripped.trim();
         }

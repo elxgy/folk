@@ -29,14 +29,17 @@ use analyst::{
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use worktree::{prepare_goal_worktree, worktree_change_summary};
+use worktree::{prepare_goal_worktree, worktree_change_summary, worktree_tree_sha};
+
+static GOAL_STATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub use worktree::{
-    apply_goal_worktree, cleanup_goal_pass_dirs, read_goal_worktree_patch, remove_goal_worktree,
-    GOAL_WORKTREE_NAME,
+    apply_goal_worktree, cleanup_goal_pass_dirs, read_goal_worktree_patch,
+    try_read_goal_worktree_patch, worktree_changed_files, remove_goal_worktree, GOAL_WORKTREE_NAME,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,9 +326,17 @@ pub fn load_goal_state(session_dir: &Path) -> Option<GoalState> {
 pub fn save_goal_state(session_dir: &Path, state: &GoalState) -> Result<(), String> {
     fs::create_dir_all(session_dir).map_err(|e| format!("create goal dir: {e}"))?;
     let path = goal_state_path(session_dir);
-    let tmp = session_dir.join("goal.json.tmp");
+    let seq = GOAL_STATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = session_dir.join(format!(".goal.json.{}.{seq}.tmp", std::process::id()));
     let body = state.to_value().to_json();
-    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write goal state: {e}"))?;
+    let mut file = fs::File::create_new(&tmp).map_err(|e| format!("write goal state: {e}"))?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(body.as_bytes()).and_then(|_| file.sync_data()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write goal state: {e}"));
+    }
+    drop(file);
     if let Err(e) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("replace goal state: {e}"));
@@ -840,16 +851,13 @@ fn append_goal_transcript_summary(
     cfg: &Config,
     base_messages: &[Value],
     final_report: &str,
-    on_event: &(dyn Fn(&AgentEvent) + Sync),
-) {
+) -> Result<(), String> {
     let mut msgs = base_messages.to_vec();
     msgs.push(Value::obj(vec![
         ("role".into(), Value::str("assistant")),
         ("content".into(), Value::str(final_report)),
     ]));
-    if let Err(err) = write_transcript(cfg, &msgs) {
-        on_event(&AgentEvent::Warning { message: err });
-    }
+    write_transcript(cfg, &msgs).map(|_| ())
 }
 
 /// Run an unbounded, fresh-context, implementation-verified `/goal` loop.
@@ -860,6 +868,7 @@ pub fn run_goal_loop(
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     hooks: AgentHooks,
 ) -> Result<(), String> {
+    let _writer = crate::agent::leases::session_writer(cfg)?;
     let session_dir = cfg.session_dir.clone();
     let run_started = Instant::now();
     let cancel = hooks.cancel.clone();
@@ -1013,7 +1022,7 @@ pub fn run_goal_loop(
                 "Goal Paused",
                 Some("Stopped cleanly by user. Run `/goal resume` to continue from this exact state."),
             );
-            append_goal_transcript_summary(cfg, &base_messages, &report, on_event);
+            append_goal_transcript_summary(cfg, &base_messages, &report)?;
             on_event(&AgentEvent::Final { text: report });
             return Ok(());
         }
@@ -1034,7 +1043,14 @@ pub fn run_goal_loop(
         );
 
         let before_dirty = git_dirty_fingerprint(&wt.worktree_root);
-        let (change_summary, _) = worktree_change_summary(&wt.worktree_root);
+        let (change_summary, _) = if wt.isolated {
+            worktree_change_summary(&wt.worktree_root)
+        } else {
+            (
+                super::git::git_diff_summary(&wt.worktree_root, 6_000),
+                before_dirty.len(),
+            )
+        };
 
         let pending_steers: Vec<String> = steer_queue
             .lock()
@@ -1127,7 +1143,7 @@ pub fn run_goal_loop(
                     one_line(&e, 180)
                 );
                 let report = format_goal_report(&state, "Goal Paused (Error)", Some(&note));
-                append_goal_transcript_summary(cfg, &base_messages, &report, on_event);
+                append_goal_transcript_summary(cfg, &base_messages, &report)?;
                 on_event(&AgentEvent::Final { text: report });
                 return Err(e);
             }
@@ -1150,8 +1166,14 @@ pub fn run_goal_loop(
 
         let after_dirty = git_dirty_fingerprint(&wt.worktree_root);
         let iter_changed = changed_files_between_maps(&before_dirty, &after_dirty);
-        let mut all_changed: Vec<String> = after_dirty.keys().cloned().collect();
+        let mut all_changed = if wt.isolated {
+            worktree_changed_files(&wt.worktree_root)?
+        } else {
+            Vec::new()
+        };
+        all_changed.extend(after_dirty.keys().cloned());
         all_changed.sort();
+        all_changed.dedup();
         let (mech_ok, mech_report) =
             run_mechanical_checks(&work_cfg, &state.check_cmd, &all_changed, cancel.as_deref());
         state.last_check_summary = mech_report.clone();
@@ -1220,15 +1242,22 @@ pub fn run_goal_loop(
                 ),
             );
 
-            let (wt_summary, _) = worktree_change_summary(&wt.worktree_root);
+            let (wt_summary, _) = if wt.isolated {
+                worktree_change_summary(&wt.worktree_root)
+            } else {
+                (
+                    super::git::git_diff_summary(&wt.worktree_root, 6_000),
+                    all_changed.len(),
+                )
+            };
             let local_verdict = run_implementation_analyst(
                 &work_cfg,
                 &state,
+                &all_changed,
                 &wt_summary,
                 &mech_report,
                 window,
                 &cancel,
-                &confirm_bash,
                 on_event,
             )?;
 
@@ -1338,13 +1367,20 @@ pub fn run_goal_loop(
             persist_goal(session_dir.as_deref(), &state, on_event);
 
             let report = format_goal_report(&state, "Goal Verified & Achieved", None);
-            append_goal_transcript_summary(cfg, &base_messages, &report, on_event);
+            append_goal_transcript_summary(cfg, &base_messages, &report)?;
             on_event(&AgentEvent::Final { text: report });
             return Ok(());
         }
 
         // Step C: True Deadlock & Oscillation detection (no arbitrary iteration or time limits!).
-        let content_sig = content_fingerprint(&after_dirty);
+        // Include the captured worktree tree SHA when isolated so committed worktree edits
+        // advance the fingerprint and are never mistaken for stalls.
+        let mut content_sig = content_fingerprint(&after_dirty);
+        if wt.isolated {
+            if let Some(tree_sha) = worktree_tree_sha(&wt.worktree_root) {
+                content_sig.push(("__goal_tree__".to_string(), tree_sha, 0, 0));
+            }
+        }
         let gap_sig = build_gap_signature(&state);
         let reason = tracker.record(
             content_sig,
@@ -1409,9 +1445,9 @@ pub fn run_goal_loop(
                 )
             };
             let report = format_goal_report(&state, "Goal Paused (Blocked)", Some(&blockers));
-            append_goal_transcript_summary(cfg, &base_messages, &report, on_event);
+            append_goal_transcript_summary(cfg, &base_messages, &report)?;
             on_event(&AgentEvent::Final { text: report });
-            return Ok(());
+            return Err(format!("Goal blocked after 3 passes with {why}"));
         }
 
         persist_goal(session_dir.as_deref(), &state, on_event);
@@ -1538,14 +1574,18 @@ mod tests {
     }
 
     fn bash_tool_reply(id: &str, cmd: &str) -> String {
-        let args_str = Value::obj(vec![("command".into(), Value::str(cmd.to_string()))]).to_json();
+        tool_reply(id, "bash", Value::obj(vec![("command".into(), Value::str(cmd))]))
+    }
+
+    fn tool_reply(id: &str, name: &str, args: Value) -> String {
+        let args_str = args.to_json();
         let tc = Value::obj(vec![
             ("id".into(), Value::str(id.to_string())),
             ("type".into(), Value::str("function")),
             (
                 "function".into(),
                 Value::obj(vec![
-                    ("name".into(), Value::str("bash")),
+                    ("name".into(), Value::str(name)),
                     ("arguments".into(), Value::str(args_str)),
                 ]),
             ),
@@ -1759,6 +1799,74 @@ STEPS:
     }
 
     #[test]
+    fn goal_apply_includes_committed_worktree_changes() {
+        let root = tmp_dir("wt-committed-apply");
+        let repo = root.join("repo");
+        let sd = root.join("session");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let wt = prepare_goal_worktree(&repo, Some(&sd)).unwrap();
+        fs::write(wt.workdir.join("README.md"), "base\ncommitted goal change\n").unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&wt.worktree_root)
+            .args(["add", "README.md"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&wt.worktree_root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "goal change",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        fs::remove_file(sd.join("wt-goal.base")).unwrap();
+        let patch = try_read_goal_worktree_patch(&wt.worktree_root).unwrap();
+        assert!(String::from_utf8_lossy(&patch).contains("committed goal change"));
+        apply_goal_worktree(&repo, &sd, &wt.worktree_root).unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap(),
+            "base\ncommitted goal change\n"
+        );
+        assert!(!wt.worktree_root.exists());
+        assert!(!sd.join("wt-goal.base").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goal_prepare_preserves_unknown_existing_worktree_path() {
+        let root = tmp_dir("wt-path-collision");
+        let repo = root.join("repo");
+        let sd = root.join("session");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let existing = sd.join("wt-goal");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("keep.txt"), "preserve me").unwrap();
+
+        assert!(prepare_goal_worktree(&repo, Some(&sd)).is_err());
+        assert_eq!(
+            fs::read_to_string(existing.join("keep.txt")).unwrap(),
+            "preserve me"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn e2e_goal_loop_requires_implementation_analysis_beyond_static_check() {
         let root = tmp_dir("e2e");
         let repo = root.join("repo");
@@ -1773,7 +1881,7 @@ STEPS:
         // 4. Pass 1 Implementation Analyst: inspects and catches C2 gap -> VERDICT: FAIL!
         // 5. Pass 2 builder: appends missing edge-case to `impl.txt`.
         // 6. Pass 2 builder final note.
-        // 7. Pass 2 Implementation Analyst: inspects `impl.txt` via bash tool call.
+        // 7. Pass 2 Implementation Analyst: reads `impl.txt` via repo_map.
         // 8. Pass 2 Implementation Analyst: grades C1 PASS & C2 PASS with file:line -> VERDICT: PASS!
         let (url, count, srv) = spawn_mock_chat(vec![
             text_reply(
@@ -1786,7 +1894,7 @@ STEPS:
             ),
             bash_tool_reply("call-2", "printf 'edge-case-ok\\n' >> impl.txt"),
             text_reply("Added edge-case handling."),
-            bash_tool_reply("analyst-1", "cat impl.txt"),
+            tool_reply("analyst-1", "repo_map", json::parse(r#"{"mode":"read","path":"impl.txt"}"#).unwrap()),
             text_reply(
                 "CRITERION C1: PASS | impl.txt:1 verified greeting\nCRITERION C2: PASS | impl.txt:2 verified edge-case-ok\nGAPS:\n- none\nVERDICT: PASS",
             ),
@@ -1918,13 +2026,14 @@ STEPS:
         save_goal_state(&sd, &st).unwrap();
 
         let (wt_summary, _) = worktree_change_summary(&wt.worktree_root);
+        let changed = worktree_changed_files(&wt.worktree_root).unwrap();
         let verdict = run_implementation_analyst(
             &cfg,
             &st,
+            &changed,
             &wt_summary,
             "ok",
             32768,
-            &None,
             &None,
             &|_| {},
         )

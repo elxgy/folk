@@ -2,7 +2,7 @@ use super::LoopMode;
 use crate::agent::attachments::content_text_only;
 use crate::agent::bash::truncate_middle;
 use crate::agent::budget::{ContextBudget, ContextOverflow};
-use crate::agent::chat::{active_tool_schema_tokens, chat_with_tools};
+use crate::agent::chat::chat_with_tools;
 use crate::agent::{estimate_wire_tokens, run_agent_with_hooks, AgentEvent, AgentHooks, Config};
 use crate::http::parse_base_url;
 use crate::json::Value;
@@ -50,22 +50,25 @@ pub(super) fn run_single_shot_text(
         "low".to_string()
     };
     sub_cfg.depth = 1;
-    let window = if cfg.context_window > 0 {
-        cfg.context_window.max(4096)
-    } else {
-        32_768
-    };
-    let tool_tok = active_tool_schema_tokens(1, false, false);
+    let (resolved_win, resolved_slots) = crate::agent::session::resolve_server_caps(&client, &sub_cfg);
+    let window = resolved_win.max(4096);
+    if sub_cfg.server_slots == 0 {
+        sub_cfg.server_slots = resolved_slots;
+    }
+
     let budget = ContextBudget::new(&sub_cfg, window);
-    let est = estimate_wire_tokens(messages, tool_tok);
+    let est = estimate_wire_tokens(messages, 0);
     sub_cfg.max_tokens = budget
         .generation_limit(est)
         .min(max_tokens.max(1024));
+    if sub_cfg.max_tokens == 0 {
+        return Err("Review input exceeds context window".into());
+    }
     // Pin single-shot critics/judges/drafts to a worker slot on multi-slot local servers
     // so they never evict the parent thread's warm KV prefix cache on slot 0.
-    if crate::agent::is_local_url(&cfg.base_url) && cfg.server_slots >= 2 {
+    if crate::agent::is_local_url(&cfg.base_url) && sub_cfg.server_slots >= 2 {
         sub_cfg.slot_id =
-            crate::agent::subagent::worker_slot_ids(cfg.server_slots, cfg.slot_id, 1)[0];
+            crate::agent::subagent::worker_slot_ids(sub_cfg.server_slots, cfg.slot_id, 1)[0];
     }
 
     let mut req_msgs = messages.to_vec();
@@ -127,7 +130,7 @@ pub(super) fn recent_tool_evidence(messages: &[Value], max_chars: usize) -> Stri
         })
         .unwrap_or(0);
     let mut out = String::new();
-    for m in &messages[start..] {
+    for m in messages[start..].iter().rev() {
         if m.get_str("role") == Some("tool") {
             let txt = content_text_only(m);
             let trimmed = txt.trim();

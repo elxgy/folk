@@ -113,13 +113,35 @@ pub fn resolve_slots(client: &Client, cfg: &Config) -> usize {
     0
 }
 
+fn caps_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, usize, usize)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, usize, usize)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Auto-detect both context window and concurrent inference slots in a single
-/// probe sequence (`/props` first, then `/models`, then `/slots` on local URLs).
-/// When `cfg.context_window > 0`, skips server probing so explicit callers and
-/// offline/mock test servers are not hit with surprise probe requests.
+/// probe sequence (`/props` first, then `/models`, then `/slots` on local URLs),
+/// caching discovered capabilities for 30s per `(base_url, model)`.
+/// When `cfg.context_window > 0`, avoids extra HTTP probes (reusing any cached
+/// local slot count if `cfg.server_slots == 0`) so offline/mock servers are safe.
 pub fn resolve_server_caps(client: &Client, cfg: &Config) -> (usize, usize) {
+    let cache_key = (cfg.base_url.trim().to_string(), cfg.model.trim().to_string());
+    let cached = caps_cache().lock().ok().and_then(|m| {
+        let (ts, w, s) = *m.get(&cache_key)?;
+        (ts.elapsed() < Duration::from_secs(30)).then_some((w, s))
+    });
     if cfg.context_window > 0 {
-        return (cfg.context_window, cfg.server_slots);
+        let slots = if cfg.server_slots > 0 {
+            cfg.server_slots
+        } else {
+            cached.map(|(_, s)| s).unwrap_or(0)
+        };
+        return (cfg.context_window, slots);
+    }
+    if let Some((w, s)) = cached {
+        let slots = if cfg.server_slots > 0 { cfg.server_slots } else { s };
+        return (w, slots);
     }
     let is_local = crate::agent::is_local_url(&cfg.base_url);
     let mut window: Option<usize> = None;
@@ -165,7 +187,16 @@ pub fn resolve_server_caps(client: &Client, cfg: &Config) -> (usize, usize) {
             }
         }
     }
-    (window.unwrap_or(32768), slots)
+    let resolved_w = window.unwrap_or(32768);
+    if window.is_some() || slots > 0 {
+        if let Ok(mut m) = caps_cache().lock() {
+            if m.len() > 32 {
+                m.clear();
+            }
+            m.insert(cache_key, (std::time::Instant::now(), resolved_w, slots));
+        }
+    }
+    (resolved_w, slots)
 }
 
 /// Auto-detect the model's context window. Tries `/props` first (llama.cpp

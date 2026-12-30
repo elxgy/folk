@@ -1,13 +1,16 @@
 use crate::agent::budget::{ContextBudget, ContextOverflow, ContextPressure, PromptAccounting};
 use crate::agent::chat::{
-    active_tool_schema_tokens, chat_with_layout, ChatResult, TurnTimings, WireLayout,
+    chat_with_layout, schema_tokens, ChatResult, StreamTerminal, TurnTimings, WireLayout,
+    INCOMPLETE_STREAM_PREFIX,
 };
 use crate::agent::plan::{clear_completed_plan, plan_summary_line};
 use crate::agent::session::{append_run_metric, resolve_server_caps, RunMetric};
-use crate::agent::tool_dispatch::{dispatch_tool_call, ToolDispatchCtx, ToolDispatchState};
-use crate::agent::tools::{prunable_stats, smart_prune_messages, PruneLevel};
+use crate::agent::tool_dispatch::{
+    dispatch_tool_call, prevalidate_tool_calls, ToolDispatchCtx, ToolDispatchState,
+};
+use crate::agent::tools::{smart_prune_messages, PruneLevel};
 use crate::agent::transcript::{
-    compact, compact_messages_with_keep, fnv1a64, write_transcript,
+    compact, compact_messages, compact_messages_with_keep, fnv1a64, write_transcript,
 };
 use crate::agent::{user_message, AgentEvent, AgentHooks, Config};
 use crate::http::{parse_base_url, Client, CANCELLED_ERR};
@@ -15,8 +18,8 @@ use crate::json::Value;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub(crate) fn one_line(s: &str, max_chars: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -28,17 +31,35 @@ pub(crate) fn one_line(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Detect external / model edits to `transcript.json`. Returns
-/// `Some(Some(new_msgs))` on valid edit, `Some(None)` on unreadable/invalid edit
-/// (updates `last_sig` to avoid repeating errors), or `None` if unchanged.
+fn file_stat_sig(path: &std::path::Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+/// Detect external / model edits to `transcript.json`. Checks file metadata
+/// (`len`, `mtime`) first to avoid reading multi-MB transcripts on every turn.
+/// Returns `Some(Some(new_msgs))` on valid edit, `Some(None)` on invalid edit,
+/// or `None` if unchanged.
 fn check_transcript_edit(
     cfg: &Config,
     last_sig: &mut Option<(u64, usize)>,
+    last_stat: &mut Option<(u64, u128)>,
 ) -> Option<Option<Vec<Value>>> {
     let prev = (*last_sig)?;
     let path = cfg.session_dir.as_ref()?.join("transcript.json");
+    let cur_stat = file_stat_sig(&path)?;
+    if *last_stat == Some(cur_stat) {
+        return None;
+    }
     let raw = fs::read(&path).ok()?;
     let cur_sig = (fnv1a64(&raw), raw.len());
+    *last_stat = Some(cur_stat);
     if cur_sig == prev {
         return None;
     }
@@ -64,20 +85,6 @@ fn check_transcript_edit(
         return Some(None);
     }
     Some(Some(parsed))
-}
-
-/// Drop the oldest complete conversation group (everything from index 1 up to
-/// the next `user` message) when compaction failed.
-pub(crate) fn drop_oldest_turn_group(messages: &mut Vec<Value>) -> bool {
-    if messages.len() <= 2 {
-        return false;
-    }
-    let Some(end) = (2..messages.len()).find(|&i| messages[i].get_str("role") == Some("user"))
-    else {
-        return false;
-    };
-    messages.drain(1..end);
-    true
 }
 
 /// Returns `true` only for clearly read-only shell inspection commands so
@@ -154,6 +161,9 @@ pub(crate) fn is_readonly_inspection_cmd(cmd: &str) -> bool {
 }
 
 pub(crate) fn is_transient_chat_err(err: &str) -> bool {
+    if err.starts_with(INCOMPLETE_STREAM_PREFIX) {
+        return false;
+    }
     let low = err.to_ascii_lowercase();
     if low.contains("repetition loop") {
         return false;
@@ -170,7 +180,6 @@ pub(crate) fn is_transient_chat_err(err: &str) -> bool {
         || low.contains("broken pipe")
         || low.contains("timed out")
         || low.contains("unexpected eof")
-        || low.contains("server returned no sse events")
 }
 
 fn sleep_cancelable(dur: Duration, cancel: Option<&AtomicBool>) -> bool {
@@ -299,6 +308,7 @@ struct RunnerState {
     accounting: PromptAccounting,
     keep_reasoning_tail: Option<usize>,
     last_written_sig: Option<(u64, usize)>,
+    last_written_stat: Option<(u64, u128)>,
     last_transcript_err: Option<String>,
     pending_edit_note: Option<String>,
     recent_calls: Vec<(String, String, bool)>,
@@ -333,6 +343,11 @@ impl RunnerCtx<'_> {
         match write_transcript(self.cfg, &st.messages) {
             Ok(sig) => {
                 st.last_written_sig = sig;
+                st.last_written_stat = self
+                    .cfg
+                    .session_dir
+                    .as_ref()
+                    .and_then(|d| file_stat_sig(&d.join("transcript.json")));
                 st.last_transcript_err = None;
             }
             Err(err) => {
@@ -383,11 +398,16 @@ impl RunnerCtx<'_> {
     fn prepare_turn_context(&self, st: &mut RunnerState) -> Result<usize, ()> {
         let budget = st.budget(self.cfg);
         let mut est = self.effective_context_tokens(st);
+        // Hysteresis recovery: if self-pruning reclaimed context well below the
+        // soft-prune threshold, restore full active-turn reasoning visibility.
+        if st.keep_reasoning_tail.is_some() && est < budget.soft_prune_at.saturating_mul(4) / 5 {
+            st.keep_reasoning_tail = None;
+            st.accounting.mark_history_mutated();
+            est = self.effective_context_tokens(st);
+        }
         let pressure = budget.pressure(est);
 
         if pressure == ContextPressure::Normal {
-            // Restore full intra-turn reasoning once comfortably back below pressure.
-            st.keep_reasoning_tail = None;
             return Ok(budget.generation_limit(est));
         }
 
@@ -405,7 +425,25 @@ impl RunnerCtx<'_> {
             est = self.effective_context_tokens(st);
         }
 
-        let budget = st.budget(self.cfg);
+        // Probe exact server tokenization BEFORE irreversible compaction when supported,
+        // so an overestimating heuristic never triggers unnecessary history reduction.
+        let mut budget = st.budget(self.cfg);
+        if self.cfg.compact && est >= budget.compact_at {
+            let layout = st.wire_layout();
+            if let Some(exact) = st.accounting.probe_exact_prompt_tokens(
+                &self.client,
+                self.cfg,
+                &st.messages,
+                layout,
+                self.include_oracle,
+                self.include_ask_user,
+                self.cancel.as_deref(),
+            ) {
+                est = exact;
+                budget = st.budget(self.cfg);
+            }
+        }
+
         if self.cfg.compact && est >= budget.compact_at {
             match compact(
                 self.cfg,
@@ -424,15 +462,9 @@ impl RunnerCtx<'_> {
                 Err(e) => {
                     (self.on_event)(&AgentEvent::Compaction {
                         ok: false,
-                        detail: format!("compaction failed: {}; trimming oldest history", e),
+                        detail: format!("compaction failed: {e}. Preserving history."),
                     });
                     let _ = self.run_smart_prune(st, PruneLevel::Emergency, "emergency-");
-                    while self.effective_context_tokens(st) > budget.compact_at
-                        && drop_oldest_turn_group(&mut st.messages)
-                    {
-                        st.accounting.mark_history_mutated();
-                    }
-                    self.persist_transcript(st);
                 }
             }
             est = self.effective_context_tokens(st);
@@ -483,12 +515,6 @@ impl RunnerCtx<'_> {
                         if st.tighten_reasoning_tail(0) {
                             st.accounting.mark_history_mutated();
                         }
-                        while self.effective_context_tokens(st) >= budget.input_limit
-                            && drop_oldest_turn_group(&mut st.messages)
-                        {
-                            st.accounting.mark_history_mutated();
-                        }
-                        self.persist_transcript(st);
                     }
                 }
                 est = self.effective_context_tokens(st);
@@ -563,6 +589,9 @@ impl RunnerCtx<'_> {
     ) -> Result<(ChatResult, WireLayout), String> {
         const MAX_OVERFLOW_RECOVERIES: usize = 3;
         for recovery in 0..=MAX_OVERFLOW_RECOVERIES {
+            if turn_cfg.max_tokens == 0 {
+                return Err("No context space left. History preserved. Prune or compact before retrying.".into());
+            }
             let layout = st.wire_layout();
             match self.chat_with_retries(
                 turn_cfg,
@@ -654,7 +683,7 @@ impl RunnerCtx<'_> {
                     }
 
                     // 3. Insufficient room remains: run structured compaction (tightening keep_tokens),
-                    //    falling back to dropping the oldest turn group if compaction cannot shrink further.
+                    //    Preserve the transcript when the summary cannot shrink it.
                     let tight_keep = if recovery <= 1 {
                         (budget.input_limit / 6).clamp(1_024, 8_192)
                     } else {
@@ -685,19 +714,6 @@ impl RunnerCtx<'_> {
                             _ => {}
                         }
                     }
-                    if !compacted {
-                        if drop_oldest_turn_group(&mut st.messages) {
-                            st.accounting.mark_history_mutated();
-                            self.persist_transcript(st);
-                            (self.on_event)(&AgentEvent::Compaction {
-                                ok: true,
-                                detail: "overflow recovery: dropped oldest conversation turn"
-                                    .to_string(),
-                            });
-                            compacted = true;
-                        }
-                    }
-
                     let new_est = self.effective_context_tokens(st);
                     let mut next_max = st.budget(self.cfg).generation_limit(new_est);
                     if !compacted && !shrank_history {
@@ -763,6 +779,10 @@ impl RunnerCtx<'_> {
         let fin_est = st.accounting.prompt_tokens(&finalize_msgs, fin_layout).0;
         let fin_budget = st.budget(self.cfg);
         finalize_cfg.max_tokens = fin_budget.generation_limit(fin_est).min(6_144);
+        if finalize_cfg.max_tokens == 0 {
+            st.messages.push(res.message.clone());
+            return None;
+        }
         match chat_with_layout(
             &self.client,
             &finalize_cfg,
@@ -786,14 +806,17 @@ impl RunnerCtx<'_> {
                     }
                     st.messages.push(r2.message);
                     self.persist_transcript(st);
-                    let ctx_now = if r2.prompt_tokens > 0 {
-                        r2.prompt_tokens.saturating_add(r2.completion_tokens)
-                    } else {
-                        self.effective_context_tokens(st)
-                    };
+                    if let Some(err) = st.last_transcript_err.take() {
+                        (self.on_event)(&AgentEvent::Error { message: err.clone() });
+                        return Some(Err(err));
+                    }
+                    st.accounting.mark_history_mutated();
+                    let ctx_now = self.effective_context_tokens(st);
                     (self.on_event)(&AgentEvent::Turn {
                         n: turn,
                         context_tokens: ctx_now,
+                        context_measured: false,
+                        breakdown: st.accounting.breakdown(&st.messages),
                         prompt_tokens: st.stats.total_in,
                         completion_tokens: st.stats.total_out,
                         elapsed_secs: st.stats.started.elapsed().as_secs(),
@@ -838,14 +861,27 @@ impl RunnerCtx<'_> {
         } else {
             0
         };
-        let (prunable_n, prunable_tok) = prunable_stats(&st.messages, st.messages.len());
-        let prune_part = if prunable_n > 0 && prunable_tok >= 4000 {
-            format!(" | {prunable_n} prunable (~{prunable_tok} tok; call context_prune)")
-        } else if prunable_n > 0 && prunable_tok >= 1500 {
-            format!(" | {prunable_n} prunable (~{prunable_tok} tok)")
-        } else {
-            String::new()
-        };
+        let budget = st.budget(self.cfg);
+        let room = budget.available_for_input(ctx_now);
+        let mut prune_part = String::new();
+        if pct >= 50 {
+            let bd = st.accounting.breakdown(&st.messages);
+            let k = |t: usize| {
+                if t >= 1000 {
+                    format!("{:.1}k", t as f64 / 1000.0)
+                } else {
+                    t.to_string()
+                }
+            };
+            prune_part.push_str(&format!(
+                " | tools ~{}, chat ~{}",
+                k(bd.tool_tokens),
+                k(bd.chat_tokens)
+            ));
+        }
+        if ctx_now >= budget.soft_prune_at.saturating_mul(3) / 4 && turn + 2 < self.max_turns {
+            prune_part.push_str(&crate::agent::tools::pruning_hint(&st.messages));
+        }
         let wrap_part = if turn + 1 == self.max_turns {
             " | FINAL TURN: do not call tools; write your concise final answer now"
         } else if turn + 2 == self.max_turns {
@@ -854,7 +890,7 @@ impl RunnerCtx<'_> {
             ""
         };
         let mut trailer = format!(
-            "\n[harness: turn {turn}/{} | ctx ~{ctx_now}/{} ({pct}%) | {elapsed}s{prune_part}{wrap_part}]",
+            "\n[harness: turn {turn}/{} | ctx ~{ctx_now}/{} ({pct}%) | ~{room} input left | {elapsed}s{prune_part}{wrap_part}]",
             self.max_turns, st.window
         );
         let plan_line = plan_summary_line(self.cfg);
@@ -873,8 +909,7 @@ impl RunnerCtx<'_> {
         if let Some(idx) = last_tool_msg_idx {
             if let Some(Value::Obj(ref mut pairs)) = st.messages.get_mut(idx) {
                 if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k == "content") {
-                    let prev = val.as_str().unwrap_or("").to_string();
-                    *val = Value::str(format!("{prev}{trailer}"));
+                    if let Value::Str(text) = val { text.push_str(&trailer); }
                     st.accounting.mark_dirty_at(idx);
                 }
             }
@@ -968,6 +1003,11 @@ pub fn run_agent_with_hooks(
     on_event: &(dyn Fn(&AgentEvent) + Sync),
     hooks: AgentHooks,
 ) -> Result<(), String> {
+    let _writer = if cfg.depth == 0 {
+        crate::agent::leases::session_writer(cfg)?
+    } else {
+        None
+    };
     let include_oracle = cfg.depth == 0 && cfg.oracle.is_enabled();
     let include_ask_user = cfg.depth == 0 && hooks.ask_user.is_some();
     let api_key = (!cfg.api_key.trim().is_empty()).then(|| cfg.api_key.trim().to_string());
@@ -998,7 +1038,7 @@ pub fn run_agent_with_hooks(
     }
     let cfg = &effective_cfg;
     let tool_schema_tokens =
-        active_tool_schema_tokens(cfg.depth, include_oracle, include_ask_user);
+        schema_tokens(cfg, include_oracle, include_ask_user);
     let ctx = RunnerCtx {
         cfg,
         client,
@@ -1015,6 +1055,7 @@ pub fn run_agent_with_hooks(
         accounting: PromptAccounting::new(tool_schema_tokens),
         keep_reasoning_tail: None,
         last_written_sig: None,
+        last_written_stat: None,
         last_transcript_err: None,
         pending_edit_note: None,
         recent_calls: Vec::new(),
@@ -1031,7 +1072,7 @@ pub fn run_agent_with_hooks(
         }
         // Reload transcript.json if edited externally since our last write.
         if turn > 1 {
-            match check_transcript_edit(cfg, &mut st.last_written_sig) {
+            match check_transcript_edit(cfg, &mut st.last_written_sig, &mut st.last_written_stat) {
                 Some(Some(edited)) => {
                     st.messages = edited;
                     st.keep_reasoning_tail = None;
@@ -1070,9 +1111,17 @@ pub fn run_agent_with_hooks(
             st.prev_turn_had_error,
         );
         let streamed_any = AtomicBool::new(false);
+        let partial_stream = Mutex::new(String::new());
         let on_delta = |t: &str| {
             if !t.is_empty() {
                 streamed_any.store(true, Ordering::Relaxed);
+                if let Ok(mut buf) = partial_stream.lock() {
+                    if buf.len() < 256 * 1024 {
+                        let rem = (256usize * 1024).saturating_sub(buf.len());
+                        let take = t.floor_char_boundary(rem.min(t.len()));
+                        buf.push_str(&t[..take]);
+                    }
+                }
             }
             on_event(&AgentEvent::Delta {
                 text: t.to_string(),
@@ -1114,6 +1163,27 @@ pub fn run_agent_with_hooks(
                 continue;
             }
             Err(e) => {
+                let terminal = StreamTerminal::from_error(&e);
+                if matches!(terminal, StreamTerminal::Truncated | StreamTerminal::Interrupted) {
+                    let partial = partial_stream
+                        .lock()
+                        .map(|g| g.trim().to_string())
+                        .unwrap_or_default();
+                    if !partial.is_empty() {
+                        let status_tag = if terminal == StreamTerminal::Truncated {
+                            "[truncated: reached max_tokens before completion]"
+                        } else {
+                            "[interrupted before completion]"
+                        };
+                        st.messages.push(Value::obj(vec![
+                            ("role".into(), Value::str("assistant")),
+                            (
+                                "content".into(),
+                                Value::str(format!("{partial}\n\n{status_tag}")),
+                            ),
+                        ]));
+                    }
+                }
                 st.stats.emit_metric(cfg, "error", turn);
                 ctx.persist_transcript(&mut st);
                 on_event(&AgentEvent::Error { message: e.clone() });
@@ -1160,14 +1230,17 @@ pub fn run_agent_with_hooks(
                 return Err(msg);
             }
             ctx.persist_transcript(&mut st);
-            let ctx_now = if res.prompt_tokens > 0 {
-                res.prompt_tokens.saturating_add(res.completion_tokens)
-            } else {
-                ctx.effective_context_tokens(&mut st)
-            };
+            if let Some(err) = st.last_transcript_err.take() {
+                let msg = format!("Agent work could not be saved: {err}");
+                on_event(&AgentEvent::Error { message: msg.clone() });
+                return Err(msg);
+            }
+            let ctx_now = ctx.effective_context_tokens(&mut st);
             on_event(&AgentEvent::Turn {
                 n: turn,
                 context_tokens: ctx_now,
+                context_measured: false,
+                breakdown: st.accounting.breakdown(&st.messages),
                 prompt_tokens: st.stats.total_in,
                 completion_tokens: st.stats.total_out,
                 elapsed_secs: st.stats.started.elapsed().as_secs(),
@@ -1183,6 +1256,7 @@ pub fn run_agent_with_hooks(
         let mut history_mutated = false;
         let mut turn_all_readonly = !calls.is_empty();
         let mut turn_had_error = false;
+        let mut checkpoint_focus: Option<String> = None;
         let workdir_str = cfg.workdir.to_string_lossy().to_string();
         let dispatch_ctx = ToolDispatchCtx {
             cfg,
@@ -1213,12 +1287,49 @@ pub fn run_agent_with_hooks(
             did_bash: &mut did_bash,
             turn_all_readonly: &mut turn_all_readonly,
             turn_had_error: &mut turn_had_error,
+            checkpoint_focus: &mut checkpoint_focus,
         };
-        for (call_idx, call) in calls.iter().enumerate() {
-            dispatch_tool_call(&dispatch_ctx, &mut dispatch_state, call_idx, call);
+        if prevalidate_tool_calls(&dispatch_ctx, &mut dispatch_state, &calls) {
+            for (call_idx, call) in calls.iter().enumerate() {
+                dispatch_tool_call(&dispatch_ctx, &mut dispatch_state, call_idx, call);
+            }
         }
         if history_mutated {
             st.accounting.mark_history_mutated();
+        }
+        if let Some(focus) = checkpoint_focus {
+            let focus_arg = (!focus.is_empty()).then_some(focus.as_str());
+            match compact_messages(
+                cfg,
+                &ctx.client,
+                &mut st.messages,
+                st.window,
+                focus_arg,
+                ctx.cancel.as_deref(),
+            ) {
+                Ok(detail) if detail != "nothing older to compact" => {
+                    st.keep_reasoning_tail = None;
+                    st.accounting.mark_history_mutated();
+                    last_tool_msg_idx = st
+                        .messages
+                        .iter()
+                        .rposition(|m| m.get_str("role") == Some("tool"));
+                    ctx.persist_transcript(&mut st);
+                    on_event(&AgentEvent::Compaction { ok: true, detail });
+                }
+                Ok(_) => {}
+                Err(e) if e == CANCELLED_ERR => {
+                    st.stats.emit_metric(cfg, "cancelled", turn);
+                    ctx.persist_transcript(&mut st);
+                    return Ok(());
+                }
+                Err(e) => {
+                    on_event(&AgentEvent::Compaction {
+                        ok: false,
+                        detail: format!("self-checkpoint skipped: {e}"),
+                    });
+                }
+            }
         }
 
         // Track whether this turn was purely read-only so the next turn can
@@ -1243,7 +1354,7 @@ pub fn run_agent_with_hooks(
         // Mid-turn transcript edit (e.g. model edited transcript.json via bash):
         // keep the newly executed turn tail appended after the edited history.
         if did_bash {
-            match check_transcript_edit(cfg, &mut st.last_written_sig) {
+            match check_transcript_edit(cfg, &mut st.last_written_sig, &mut st.last_written_stat) {
                 Some(Some(mut edited)) => {
                     let tail = if sent_len <= st.messages.len() {
                         st.messages[sent_len..].to_vec()
@@ -1285,11 +1396,19 @@ pub fn run_agent_with_hooks(
             loop_warning,
         );
         drain_steering(&hooks.steer_rx, &mut st.messages, on_event);
+        let ctx_now = ctx.effective_context_tokens(&mut st);
 
         ctx.persist_transcript(&mut st);
+        if let Some(err) = st.last_transcript_err.take() {
+            let msg = format!("Agent work could not be saved: {err}");
+            on_event(&AgentEvent::Error { message: msg.clone() });
+            return Err(msg);
+        }
         on_event(&AgentEvent::Turn {
             n: turn,
             context_tokens: ctx_now,
+            context_measured: false,
+            breakdown: st.accounting.breakdown(&st.messages),
             prompt_tokens: st.stats.total_in,
             completion_tokens: st.stats.total_out,
             elapsed_secs: elapsed,

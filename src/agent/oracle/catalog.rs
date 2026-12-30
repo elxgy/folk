@@ -1,6 +1,7 @@
 use super::{
     classify_oracle_error, opencode_bin, opencode_server_url, spawn_pipe_reader,
     terminate_process_group, OpenCodeAgentInfo, OpenCodeCatalog, OpenCodeModelInfo,
+    MAX_ORACLE_CAPTURE_BYTES,
 };
 use crate::agent::bash::sanitize_terminal_output;
 use crate::json::Value;
@@ -25,6 +26,7 @@ fn run_opencode_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    crate::agent::configure_child(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             "OpenCode CLI (`opencode`) is not installed or not on PATH.".to_string()
@@ -34,14 +36,14 @@ fn run_opencode_cli(
     })?;
     let (stdout, out_done) = match child.stdout.take() {
         Some(h) => {
-            let (b, rx) = spawn_pipe_reader(h);
+            let (b, rx) = spawn_pipe_reader(h, MAX_ORACLE_CAPTURE_BYTES);
             (Some(b), Some(rx))
         }
         None => (None, None),
     };
     let (stderr, err_done) = match child.stderr.take() {
         Some(h) => {
-            let (b, rx) = spawn_pipe_reader(h);
+            let (b, rx) = spawn_pipe_reader(h, MAX_ORACLE_CAPTURE_BYTES);
             (Some(b), Some(rx))
         }
         None => (None, None),
@@ -60,11 +62,15 @@ fn run_opencode_cli(
             Err(e) => return Err(format!("opencode poll failed: {e}")),
         }
     };
-    if let Some(rx) = out_done {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
-    }
-    if let Some(rx) = err_done {
-        let _ = rx.recv_timeout(Duration::from_secs(1));
+    let stdout_closed = out_done
+        .map(|rx| rx.recv_timeout(Duration::from_secs(1)).is_ok())
+        .unwrap_or(true);
+    let stderr_closed = err_done
+        .map(|rx| rx.recv_timeout(Duration::from_secs(1)).is_ok())
+        .unwrap_or(true);
+    if !stdout_closed || !stderr_closed {
+        terminate_process_group(&mut child);
+        return Err("OpenCode output pipe did not close".to_string());
     }
     if timed_out {
         return Err(format!("opencode timed out after {}s", timeout.as_secs()));
@@ -85,6 +91,12 @@ fn run_opencode_cli(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
+    if out.len() > MAX_ORACLE_CAPTURE_BYTES || err.len() > MAX_ORACLE_CAPTURE_BYTES {
+        return Err(format!(
+            "OpenCode output exceeded the {} MiB capture limit",
+            MAX_ORACLE_CAPTURE_BYTES / (1024 * 1024)
+        ));
+    }
     if !matches!(code, Some(0)) {
         let detail = if !err.trim().is_empty() {
             err.trim().to_string()

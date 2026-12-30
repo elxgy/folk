@@ -9,7 +9,7 @@ use crate::agent::subagent::worker_slot_ids;
 use crate::agent::{run_agent_with_hooks, AgentEvent, AgentHooks, Config};
 use crate::json::Value;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,6 +27,49 @@ pub struct AnalystVerdict {
     pub updated_criteria: Vec<GoalCriterion>,
     pub gaps: Vec<String>,
     pub raw_report: String,
+}
+
+fn canonical_workspace_path(workdir: &Path, path: &str) -> Option<PathBuf> {
+    let path = Path::new(path.trim());
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workdir.join(path)
+    };
+    path.canonicalize().ok()
+}
+
+fn read_matches_changed_file(
+    workdir: &Path,
+    changed_files: &[String],
+    command: &str,
+    output: &str,
+) -> bool {
+    let Some(read_target) = command
+        .strip_prefix("read ")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .and_then(|(path, line)| line.parse::<usize>().ok().map(|_| path.trim()))
+    else {
+        return false;
+    };
+    let Some(read_path) = canonical_workspace_path(workdir, read_target) else {
+        return false;
+    };
+    let inspected_lines = output
+        .lines()
+        .skip(1)
+        .filter(|line| line.starts_with("L"))
+        .count();
+    if inspected_lines == 0 {
+        return false;
+    }
+    changed_files.iter().any(|changed| {
+        canonical_workspace_path(workdir, changed)
+            .is_some_and(|changed_path| changed_path == read_path)
+    })
 }
 
 /// Ask Oracle if allowed (`mode == "auto"`, or user approves via `confirm_oracle`
@@ -57,7 +100,10 @@ pub fn maybe_consult_oracle(
         model_label: model_label.clone(),
     };
     if cfg.oracle.mode.eq_ignore_ascii_case("confirm") {
-        let approved = confirm_oracle.as_ref().map(|cb| cb(req.clone())).unwrap_or(false);
+        let approved = confirm_oracle
+            .as_ref()
+            .map(|cb| cb(req.clone()))
+            .unwrap_or(false);
         if !approved {
             return None;
         }
@@ -196,7 +242,11 @@ pub fn parse_contract_output(raw: &str, objective: &str) -> ContractDraft {
         if t.is_empty() {
             continue;
         }
-        let up = t.trim_start_matches('#').trim().trim_matches('*').to_ascii_uppercase();
+        let up = t
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .to_ascii_uppercase();
         if up.starts_with("CRITERIA") || up.starts_with("ACCEPTANCE CRITERIA") {
             sec = Sec::Criteria;
             continue;
@@ -302,22 +352,20 @@ fn strip_number_prefix(s: &str) -> &str {
 }
 
 /// Run the fresh-context, read-only, tool-using Implementation Analyst inside `wt-goal`.
-/// Unlike a single-shot diff skim, this agent uses `bash` and `repo_map` to read real files,
-/// trace callers, detect stubs/unwired paths, and run targeted behavioral checks.
 #[allow(clippy::too_many_arguments)]
 pub fn run_implementation_analyst(
     work_cfg: &Config,
     state: &GoalState,
+    changed_files: &[String],
     change_summary: &str,
     check_report: &str,
     window: usize,
     cancel: &Option<Arc<AtomicBool>>,
-    confirm_bash: &Option<Arc<dyn Fn(crate::agent::DestructiveCommand) -> bool + Send + Sync>>,
     on_event: &(dyn Fn(&AgentEvent) + Sync),
 ) -> Result<AnalystVerdict, String> {
     let mut analyst_cfg = work_cfg.clone();
-    // depth = 1 exposes inspection tools: bash, repo_map, web_search, web_fetch, context_prune
-    // (NO edit_file, NO delegate, NO plan).
+    analyst_cfg.inspection_only = true;
+    analyst_cfg.no_web = true;
     analyst_cfg.depth = 1;
     analyst_cfg.context_window = window;
     analyst_cfg.session_dir = None;
@@ -339,11 +387,11 @@ pub fn run_implementation_analyst(
             "content".into(),
             Value::str(
                 "You are a strict, independent Implementation Analyst verifying whether a coding goal is TRULY complete.\n\
-                 You have read-only inspection tools (`bash`, `repo_map`, `context_prune`). NEVER modify, create, or delete workspace files.\n\
-                 Static compilation alone is NEVER enough to pass. You MUST actively read the actual changed files and their callers using bash/repo_map:\n\
+                 You have read-only inspection tools (`repo_map`, `context_prune`). NEVER modify, create, or delete workspace files.\n\
+                 Static compilation alone is NEVER enough to pass. You MUST actively read the actual changed files and their callers using repo_map mode read:\n\
                  1. Verify EVERY acceptance criterion against the real implementation.\n\
                  2. Hunt for stubs (`todo!`, `unimplemented!`, dummy/hardcoded returns), unwired functions, swallowed errors, missing edge cases, or broken callers.\n\
-                 3. Run targeted read-only tests or probes via bash if helpful to verify actual runtime behavior.\n\
+                 3. Check mechanical results against the implementation. Flag missing behavioral evidence.\n\
                  4. Do NOT trust claims without checking the code yourself. Every PASS must cite real `file:line` or command output evidence.\n\n\
                  When finished, output ONLY your structured audit in this exact format:\n\
                  CRITERION C1: PASS | <exact file:line or command proof>\n\
@@ -386,15 +434,38 @@ pub fn run_implementation_analyst(
     });
     let final_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let tool_calls: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let inspected_changed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let sink = final_text.clone();
     let tc_ref = tool_calls.clone();
+    let ic_ref = inspected_changed.clone();
+    let pending_read: Mutex<Option<String>> = Mutex::new(None);
     let on_child = |ev: &AgentEvent| match ev {
         AgentEvent::ToolCall { name, command, .. } => {
-            tc_ref.fetch_add(1, Ordering::Relaxed);
+            if name == "repo_map" && command.starts_with("read ") {
+                if let Ok(mut g) = pending_read.lock() {
+                    *g = Some(command.clone());
+                }
+            } else if let Ok(mut g) = pending_read.lock() {
+                *g = None;
+            }
             on_event(&AgentEvent::SubagentProgress {
                 role: "analyst".to_string(),
                 detail: format!("{name}: {}", crate::agent::one_line(command, 90)),
             });
+        }
+        AgentEvent::ToolResult { output, .. } => {
+            let command = pending_read.lock().ok().and_then(|mut g| g.take());
+            if let Some(command) = command {
+                if output.lines().skip(1).any(|line| line.starts_with("L"))
+                    && !output.starts_with("error:")
+                {
+                    tc_ref.fetch_add(1, Ordering::Relaxed);
+                }
+                if read_matches_changed_file(&analyst_cfg.workdir, &changed_files, &command, output)
+                {
+                    ic_ref.store(true, Ordering::Relaxed);
+                }
+            }
         }
         AgentEvent::Final { text } => {
             if let Ok(mut g) = sink.lock() {
@@ -415,25 +486,26 @@ pub fn run_implementation_analyst(
     };
     let hooks = AgentHooks {
         cancel: cancel.clone(),
-        confirm_bash: confirm_bash.clone(),
         ..AgentHooks::default()
     };
     run_agent_with_hooks(&analyst_cfg, vec![sys, user], &on_child, hooks)?;
-    let raw = final_text
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let raw = final_text.lock().map(|g| g.clone()).unwrap_or_default();
     let mut verdict = parse_analyst_verdict(&raw, &state.criteria);
 
-    // Anti-rubber-stamp guard #1: analyst must actually inspect files/commands before passing
+    // Anti-rubber-stamp guard #1: analyst must actually inspect changed files before passing
     // whenever workspace edits exist.
-    let has_changes = !change_summary.trim().is_empty()
-        && !change_summary.contains("no modified files detected");
-    if verdict.passed && has_changes && tool_calls.load(Ordering::Relaxed) == 0 {
+    let has_changes = !changed_files.is_empty()
+        || (!change_summary.trim().is_empty()
+            && !change_summary.contains("no modified files detected"));
+    if verdict.passed
+        && has_changes
+        && (tool_calls.load(Ordering::Relaxed) == 0
+            || (!changed_files.is_empty() && !inspected_changed.load(Ordering::Relaxed)))
+    {
         verdict.passed = false;
         for c in &mut verdict.updated_criteria {
             c.status = CriterionStatus::Fail;
-            c.evidence = "analyst did not inspect workspace files".to_string();
+            c.evidence = "analyst did not inspect changed workspace files".to_string();
         }
         verdict.gaps.push(
             "Implementation analyst marked PASS without inspecting any files or running checks"
@@ -538,10 +610,7 @@ pub fn parse_analyst_verdict(raw: &str, existing: &[GoalCriterion]) -> AnalystVe
         }
         if let Some((cid, status, evidence)) = parse_criterion_line(t) {
             in_gaps = false;
-            if let Some(slot) = updated
-                .iter_mut()
-                .find(|c| c.id.eq_ignore_ascii_case(&cid))
-            {
+            if let Some(slot) = updated.iter_mut().find(|c| c.id.eq_ignore_ascii_case(&cid)) {
                 let has_proof = !is_trivial_evidence(&evidence);
                 if status == CriterionStatus::Pass && !has_proof {
                     slot.status = CriterionStatus::Fail;
@@ -587,15 +656,16 @@ pub fn parse_analyst_verdict(raw: &str, existing: &[GoalCriterion]) -> AnalystVe
         }
     }
 
-    let all_pass = !updated.is_empty()
-        && updated.iter().all(|c| c.status == CriterionStatus::Pass);
+    let all_pass = !updated.is_empty() && updated.iter().all(|c| c.status == CriterionStatus::Pass);
     let passed = all_pass && gaps.is_empty() && explicit_verdict != Some(false);
     if !passed && gaps.is_empty() {
         let excerpt = crate::agent::one_line(raw, 220);
         if !excerpt.is_empty() {
             gaps.push(excerpt);
         } else {
-            gaps.push("Implementation analyst returned an empty or inconclusive verdict.".to_string());
+            gaps.push(
+                "Implementation analyst returned an empty or inconclusive verdict.".to_string(),
+            );
         }
     }
 
@@ -675,4 +745,40 @@ fn parse_criterion_line(line: &str) -> Option<(String, CriterionStatus, String)>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod analyst_inspection_tests {
+    use super::*;
+
+    #[test]
+    fn analyst_requires_a_real_read_of_the_exact_changed_file() {
+        let root = std::env::temp_dir().join(format!("folk-analyst-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::create_dir_all(root.join("src/b")).unwrap();
+        fs::write(root.join("src/a/main.rs"), "pub fn changed() {}\n").unwrap();
+        fs::write(root.join("src/b/main.rs"), "pub fn other() {}\n").unwrap();
+        let files = vec!["src/a/main.rs".to_string()];
+        let read = "read src/b/main.rs:1";
+        assert!(!read_matches_changed_file(
+            &root,
+            &files,
+            read,
+            "src/b/main.rs (line 1)\nL1: pub fn other() {}"
+        ));
+        assert!(!read_matches_changed_file(
+            &root,
+            &files,
+            "read src/a/main.rs:99",
+            "src/a/main.rs (line 99)"
+        ));
+        assert!(read_matches_changed_file(
+            &root,
+            &files,
+            "read src/a/main.rs:1",
+            "src/a/main.rs (line 1)\nL1: pub fn changed() {}"
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
 }

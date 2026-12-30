@@ -287,16 +287,38 @@ fn detect_code_lang(attrs: &str) -> Option<String> {
 fn is_skip_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "script" | "style" | "noscript" | "template" | "svg" | "canvas" | "iframe"
-            | "nav" | "aside" | "footer" | "form" | "head"
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "canvas"
+            | "iframe"
+            | "nav"
+            | "aside"
+            | "footer"
+            | "form"
+            | "head"
     )
 }
 
 fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
-            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -306,7 +328,10 @@ fn is_skip_attrs(attrs: &str) -> bool {
     }
     if let Some(role) = find_attr(attrs, "role") {
         let r = role.trim().to_ascii_lowercase();
-        if matches!(r.as_str(), "navigation" | "banner" | "complementary" | "search" | "contentinfo") {
+        if matches!(
+            r.as_str(),
+            "navigation" | "banner" | "complementary" | "search" | "contentinfo"
+        ) {
             return true;
         }
     }
@@ -387,7 +412,12 @@ pub fn html_to_markdown(html: &str, base_url: &str) -> String {
         let already_titled = body
             .lines()
             .find(|l| !l.trim().is_empty())
-            .is_some_and(|l| l.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(&t));
+            .is_some_and(|l| {
+                l.trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case(&t)
+            });
         if !already_titled {
             out.push_str("# ");
             out.push_str(&t);
@@ -478,10 +508,7 @@ fn render_html_region(html: &str, base_url: &str) -> String {
             }
             let closing = raw_tag.starts_with('/');
             let self_closing = raw_tag.ends_with('/');
-            let inner = raw_tag
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .trim();
+            let inner = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
             let (tag_raw, attrs) = match inner.find(|c: char| c.is_ascii_whitespace()) {
                 Some(sp) => (&inner[..sp], &inner[sp..]),
                 None => (inner, ""),
@@ -493,13 +520,20 @@ fn render_html_region(html: &str, base_url: &str) -> String {
                     if let Some(pos) = skip_stack.iter().rposition(|t| t == &tag) {
                         skip_stack.truncate(pos);
                     }
-                } else if !self_closing && !is_void_tag(&tag) && (is_skip_tag(&tag) || skip_stack.last().is_some_and(|top| top == &tag)) {
+                } else if !self_closing
+                    && !is_void_tag(&tag)
+                    && (is_skip_tag(&tag) || skip_stack.last().is_some_and(|top| top == &tag))
+                {
                     skip_stack.push(tag);
                 }
                 continue;
             }
 
-            if !closing && !self_closing && !is_void_tag(&tag) && (is_skip_tag(&tag) || is_skip_attrs(attrs)) {
+            if !closing
+                && !self_closing
+                && !is_void_tag(&tag)
+                && (is_skip_tag(&tag) || is_skip_attrs(attrs))
+            {
                 skip_stack.push(tag);
                 continue;
             }
@@ -766,7 +800,13 @@ fn render_html_region(html: &str, base_url: &str) -> String {
                     }
                 }
                 if !collapsed.is_empty() {
-                    push_text(&collapsed, &mut out, &link_href, &mut link_buf, &mut cell_buf);
+                    push_text(
+                        &collapsed,
+                        &mut out,
+                        &link_href,
+                        &mut link_buf,
+                        &mut cell_buf,
+                    );
                 }
             }
         }
@@ -1003,4 +1043,3 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let keep: String = s.chars().take(max_chars).collect();
     format!("{keep}\n\n[truncated at {max_chars} of {total} chars]")
 }
-
