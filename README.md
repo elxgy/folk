@@ -1,118 +1,171 @@
-# folk
+<p align="center">
+  <img src="assets/folk-icon.svg" width="72" height="72" alt="folk logo">
+</p>
 
-A coding-agent harness for **small local models** (~30–40B parameters) served by
-OpenAI-compatible local servers (llama.cpp, Basalt). One agent loop, every
-surface: CLI, egui desktop app, ACP, MCP, web UI, daemon.
+<h1 align="center">folk</h1>
 
-The core is **std-only Rust** — hand-rolled JSON and HTTP, no serde/reqwest/
-tokio, builds offline with zero dependency risk. GUI dependencies (egui/eframe)
-sit behind the default-on `gui` feature, so `cargo build --no-default-features`
-stays dependency-free.
+<p align="center">
+  <strong>A local-first coding agent and native desktop workspace tuned for small open-weight models.</strong>
+</p>
 
-Everything is tuned for the constraints local inference actually has:
+<p align="center">
+  <a href="#the-idea">The idea</a> ·
+  <a href="#desktop-workspace">Desktop workspace</a> ·
+  <a href="#autonomous-goal-mode">Goal mode</a> ·
+  <a href="#tools">Tools</a> ·
+  <a href="#build--run">Build &amp; run</a> ·
+  <a href="#credits">Credits</a>
+</p>
 
-- **KV-cache stability** — the system prompt is never mutated mid-session
-  (plan/loop state rides in a harness trailer instead); localhost requests send
-  `cache_prompt: true` and parse llama.cpp `timings` for real token accounting.
-- **Small context windows** — context length auto-detected from `/props` /
-  `/v1/models`; tool outputs are middle-truncated with spill-to-disk pointers;
-  `context_prune` summarizes old observations; automatic compaction keeps
-  assistant+tool groups atomic.
-- **Local-model failure guards** — loop-level retries with backoff on transient
-  server errors, SSE idle timeout, repetition-tail abort (content *and*
-  tool-call arguments), malformed tool-call JSON repair, doom-loop detection,
-  mid-run user steering.
-- **Small-model tool ergonomics** — lenient tool-argument repair (fence
-  stripping, prose extraction, trailing commas), a fast `repo_map` symbol
-  outline so models locate code in one turn, and an optional escalation to a
-  bigger advisor model (`ask_oracle`).
+<p align="center">
+  <img src="assets/demo.webp" width="960" alt="folk desktop walkthrough: Qwen4-35B-A3B running locally in /goal mode inside an isolated wt-goal worktree, catching a streaming EOF bug via the Implementation Analyst, rolling a fresh Pass 2 context to fix it, and surfacing View Diff and Apply.">
+  <br>
+  <sub><code>Qwen4-35B-A3B</code> running locally on Basalt (4 slots): <code>/goal</code> freezes criteria in an isolated <code>wt-goal</code> worktree, catches an EOF bug via the Implementation Analyst after <code>cargo check</code> passes, rolls a fresh Pass 2 context, and stages <b>View Diff</b> / <b>Apply</b>.</sub>
+</p>
 
-## Build
+---
+
+## The idea
+
+Frontier agent harnesses have shown that when a massive cloud model can reason and self-correct reliably, heavyweight prompts and rigid toolchains become a cage. **Running a 30–40B open-weight model locally on your own GPU is a different reality.**
+
+Local inference runs into hard physical constraints that hosted APIs hide:
+
+- **KV-cache eviction is expensive.** Mutating the system prompt mid-session invalidates gigabytes of KV cache and turns every turn into a multi-second prefill stall. Folk keeps `messages[0]` byte-identical for the entire session, rides dynamic state (plan, loop notes) in a trailing harness note, sends `cache_prompt: true`, and pins parallel subagents onto separate Basalt / llama.cpp slots (`slot 0` stays dedicated to the parent thread).
+- **Context windows degrade fast under noise.** Dumping 40 KB of build output wrecks small-model attention. Folk auto-detects the real context window and slot count from `/props` and `/v1/models`, middle-truncates noisy tool output with spill-to-disk pointers, gives the model `context_prune` with stable observation IDs (`obs-<call_id>`), and compacts assistant+tool groups atomically.
+- **Local failure modes are mechanical.** Repetition tails, trailing-comma JSON tool calls, mid-stream stalls, and single-pass blind spots happen constantly at 30–40B scale. Folk absorbs them silently at the harness layer — repetition-tail abort (on both prose and tool arguments), lenient JSON repair, doom-loop guards, static-check multi-pass verification, and optional read-only escalation (`ask_oracle`) to a bigger advisor model when truly stuck.
+- **Long tasks suffer from context rot.** Instead of letting one giant 80-turn session drift, `/goal` freezes acceptance criteria upfront, rolls fresh contexts inside an isolated git worktree (`wt-goal`), and verifies *actual implementation quality* before stopping.
+- **Zero dependency bloat.** The entire agent core (`src/agent/`, hand-rolled HTTP/1.1 + cancelable SSE, hand-rolled JSON) is **std-only Rust** — zero serde/reqwest/tokio, builds offline in seconds, and powers every surface: CLI, native GPUI desktop app (`folk-gui`), daemon, localhost web UI, MCP, and ACP.
+
+| Concern | Typical cloud harness | folk (local-first) |
+| --- | --- | --- |
+| **Prompt & KV cache** | Rewrites system prompt with dynamic reminders | Immutable `messages[0]` + `cache_prompt: true` + explicit slot pinning (`slot 0` parent, worker slots for subagents) |
+| **Context & memory** | Blind truncation or opaque compaction | Live `/props` window probe, spill-to-disk pointers, stable-ID `context_prune`, real token breakdown in Overview |
+| **Failure recovery** | Assumes frontier tool accuracy | Lenient tool-JSON repair, repetition-tail abort, doom-loop guards, static-check passes, optional read-only Oracle |
+| **Autonomous work** | Fixed turn cap in one degrading thread | Unbounded `/goal` loop rolling fresh contexts in isolated `wt-goal` until a read-only Implementation Analyst verifies `file:line` proof |
+| **Footprint** | Node/Electron runtime + heavy dependency tree | Std-only Rust core + native GPUI desktop shell, compiles offline with zero idle CPU spin |
+
+---
+
+## Desktop workspace
+
+`folk-gui` is a native, borderless desktop workspace with four dual-mode dark/light themes (`Storm Slate`, `Elbe Nocturne`, `Dresden Lantern`, `Obsidian`) plus JSON custom themes in `~/.folk/themes/`.
+
+The right panel opens straight to **Overview** — combining real-time Context & Slot accounting, active `/goal` criteria, Tasks, parallel Subagents, and customizable **native widgets** — while **Files** and **Changes** stay one click away.
+
+<p align="center">
+  <img src="assets/workspace-light.png" width="960" alt="folk in Cloudbreak Light showing an everyday coding thread with a de-boxed Markdown verification table, expanded Context and 4 Basalt Slots breakdown, Tasks, and parallel Subagents.">
+  <br>
+  <sub><b>Overview &amp; Cloudbreak Light:</b> live Context and Basalt slot accounting (<code>4 slots</code>), atomic pruning/compaction controls, active tasks, and parallel subagent summaries alongside clean Markdown tables and code.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/custom-widgets.png" width="960" alt="folk in Storm Slate Dark showing agent-built native widgets: a Local inference KV and Basalt slot arc gauge with throughput sparkline alongside Workspace checks.">
+  <br>
+  <sub><b>Agent-built native widgets (Storm Slate Dark):</b> ask Folk via <code>/widget</code> or <b>+ › Build with agent</b> to build live Basalt telemetry gauges, charts, or workspace status cards that inherit your active theme. See <a href="docs/widgets.md">docs/widgets.md</a>.</sub>
+</p>
+
+Visual design tokens, themes, and icon specs live in [`docs/DESIGN-SHEET.md`](docs/DESIGN-SHEET.md).
+
+---
+
+## Autonomous Goal Mode
+
+`/goal` is designed for larger tasks you want verified end-to-end without babysitting or context rot:
+
+1. **Isolated worktree (`wt-goal`)** — Runs in `<session_dir>/wt-goal` (snapshotting any pre-existing dirty files into its detached base commit). Your real working tree stays untouched until you inspect **View Diff** and click **Apply** (which saves a safety checkpoint first so `/undo` can always revert).
+2. **Frozen acceptance criteria** — Phase 0 writes concrete criteria (`C1..Cn`) and milestones into `goal.json` + `plan.json` before coding starts, preventing goalpost shifting.
+3. **Real implementation analysis, not just static checks** — Static checks (`cargo check`, `tsc`, `--check`) act only as the fast-fail floor. A fresh, read-only, tool-using **Implementation Analyst** inspects real files, callers, edge cases, and tests, grading every criterion `PASS` / `FAIL` with cited `file:line` or command evidence (rubber-stamped `PASS` without proof is automatically rejected).
+4. **No arbitrary pass or time caps** — Rolls fresh builder contexts (up to 100 turns per pass by default) until verified, interrupted (`Esc`), or paused on a genuine 3× zero-delta deadlock.
+5. **Strategic Oracle checkpoints** — When Oracle is enabled (and `--no-oracle` isn't passed), Folk consults Oracle at three high-leverage moments: drafting the Phase 0 criteria, diagnosing a 2-pass stall, and running an independent read-only final audit before declaring **Goal Achieved**.
 
 ```sh
-cargo build --release --offline          # CLI only (no deps)
-cargo build --release                    # + desktop app (folk-gui)
-cargo test                               # 249 tests
+# In folk-gui composer (or Ctrl+K › Start autonomous goal…)
+/goal Refactor session persistence to atomic writes --check "cargo test --offline"
+/goal resume     # continue a paused or blocked goal from goal.json
+/goal apply      # checkpoint + apply wt-goal cleanly to your repo
+/goal status     # inspect verified criteria count
+
+# From the CLI
+folk --goal --workdir ~/Projects/myproj "Add token-bucket rate limiter with burst tests"
 ```
 
-## Run
+Completed goals leave Overview automatically. Their reports remain in the thread. Review pending edits in **Changes › Worktrees** before applying them. Paused and blocked goals stay visible. The X dismisses a goal without discarding its worktree.
 
-```sh
-./target/release/folk --workdir ~/Projects/myproj \
-  "Find the largest Markdown file and report its path and size."
-./target/release/folk-gui --workdir ~/Projects/myproj
-```
-
-Defaults: `http://127.0.0.1:8082/v1`, model `Qwen4-35B-A3B`, `max_tokens=16384`.
-State lives in `~/.folk/` (sessions, settings, themes, metrics).
-
-The desktop workspace panel opens to **Overview**, which brings together context
-usage, active tasks, and widgets. Use **+ → Build with agent** or type
-`/widget` to build a custom view, and choose **Edit with agent** from a widget’s menu
-to change it in plain language. Native widgets support
-live data, charts, and actions that can add text to the composer.
-See the [widget authoring guide](docs/widgets.md).
-
-### Configuration
-
-Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`.
-
-| Env | Purpose |
-| --- | --- |
-| `FOLK_BASE_URL` / `FOLK_MODEL` / `FOLK_API_KEY` | server, model id, Bearer key |
-| `FOLK_WORKDIR` / `FOLK_HOME` | working dir, state directory |
-| `FOLK_MAX_TOKENS` / `FOLK_MAX_TURNS` / `FOLK_TEMPERATURE` | generation limits |
-| `FOLK_SLOTS` | concurrent server slots (auto-detected from Basalt/llama.cpp when omitted) |
-| `FOLK_REASONING_EFFORT` | `none\|low\|high\|xhigh` (omitted by default) |
-| `FOLK_COMPACT` / `FOLK_COMPACT_THRESHOLD` | compaction on/off, threshold |
-| `FOLK_LOOP_MODE` / `FOLK_LOOP_PASSES` / `FOLK_LOOP_VERIFY_CMD` | multi-pass modes |
-| `FOLK_ORACLE_MODE` / `FOLK_ORACLE_MODEL` | advisor escalation |
-| `FOLK_SEARCH_PROVIDER` / `FOLK_SEARCH_URL` / `FOLK_SEARCH_API_KEY` | web search backend (also `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`) |
-| `FOLK_THEME` / `FOLK_APPEARANCE` | GUI theme, dark/light |
-
-Per-project overrides: a checked-in `folk.json` (`verify_cmd`, `loop_mode`,
-`reasoning_effort`) or Settings → Projects in the GUI.
-
-## Tools
-
-Dynamically gated (subagents and depth-limited runs see fewer):
-
-| Tool | Purpose |
-| --- | --- |
-| `bash` | shell with process-group timeout/cancel, streaming, destructive-command gate |
-| `edit_file` | exact/whitespace-tolerant edits with unified diff output |
-| `repo_map` | fast symbol outline of the workspace |
-| `web_search` | docs/issues/reference search (SearXNG/Brave/Tavily/Exa or zero-config federation) |
-| `web_fetch` | fetch a page/JSON as clean Markdown, spill-to-disk on truncation |
-| `plan` | persistent step tracker |
-| `delegate` | 1–3 parallel subagents, optional git-worktree isolation |
-| `widget` | right-panel views: native `ui` layouts, text/list/filetree (GUI) |
-| `context_prune` | replace old tool outputs with compact summaries |
-| `ask_user` | multiple-choice clarification card (when a UI is wired) |
-| `ask_oracle` | read-only escalation to a bigger model via OpenCode CLI |
+---
 
 ## Multi-pass modes
 
-`--loop single|auto|critique|parallel` (GUI: composer popover or `/passes`):
+For everyday tasks, choose a pass mode with `--loop single|auto|critique|parallel` (GUI: composer popover or `/passes`):
 
 - **single** — one direct pass.
-- **auto** — static checks on touched languages, fresh-context second look on
-  substantial work.
+- **auto** — static checks on touched languages, plus a fresh-context second look on substantial work.
 - **critique** — draft, adversarial background critique, clean synthesis.
-- **parallel** — independent git-worktree attempts at varied temperatures;
-  the best passing patch wins.
+- **parallel** — independent git-worktree attempts at varied temperatures; the best passing patch wins.
 
-Verification is **strictly static** — `cargo check`, `tsc --noEmit`, `go vet`,
-`ruff`/`pyright`, Makefile `check` targets, syntax fallbacks. Test suites are
-never run automatically.
+Static checks cover `cargo check`, `tsc --noEmit`, `go vet`, `ruff`/`pyright`, Makefile `check` targets, and syntax fallbacks — full test suites are never run automatically unless explicitly configured via `folk.json` or `/goal --check`.
 
-`/goal <task>` (CLI: `--goal`) runs the unbounded **Goal mode**: acceptance
-criteria are frozen upfront (optionally Oracle-drafted), each pass rolls a
-fresh context inside an isolated git worktree (`wt-goal`), and a read-only
-Implementation Analyst verifies real implementation quality. Progress persists
-to `goal.json` — `/goal resume` continues, `/goal apply` lands the patch.
+---
 
-## Surfaces
+## Tools
+
+Dynamically gated by role and depth (subagents and the read-only Implementation Analyst only see safe inspection tools):
+
+| Tool | Purpose |
+| --- | --- |
+| `bash` | non-login shell with cached login `PATH`, process-group timeout/cancel, streaming, destructive-command gate |
+| `edit_file` | exact / whitespace-tolerant edits with unified diff output |
+| `repo_map` | fast symbol outline so small models locate code in one turn |
+| `web_search` | search through Folk-managed SearXNG by default, with Brave, Tavily and Exa available in Settings |
+| `web_fetch` | read up to four URLs, extract page text, JSON or PDF content, and save long output in the session |
+| `plan` | persistent step tracker synced live to **Overview › Tasks** |
+| `delegate` | slot-aware parallel subagents with optional git-worktree isolation |
+| `widget` | create/inspect/update native `ui` layouts, gauges, charts, SVGs, and live command views |
+| `context_prune` | replace old tool observations (`obs-<call_id>`) with compact summaries |
+| `ask_user` | multiple-choice clarification card when a UI is attached |
+| `ask_oracle` | read-only escalation to a bigger advisor model via OpenCode CLI |
+
+---
+
+## Build & run
+
+```sh
+cargo build --release --no-default-features --offline   # CLI only (std-only Rust, 0 external deps)
+cargo build --release                                   # CLI + desktop app (folk-gui)
+cargo test
+```
+
+```sh
+./target/release/folk --workdir ~/Projects/myproj "Explain the retry loop and spot edge cases."
+./target/release/folk-gui --workdir ~/Projects/myproj
+```
+
+Defaults: `http://127.0.0.1:8082/v1`, model `Qwen4-35B-A3B`, `max_tokens=16384`. State lives in `~/.folk/` (sessions, settings, themes, widgets, metrics).
+
+### Install
+
+- **User-level (no root):** `./packaging/install.sh` installs `folk`, `folk-gui`, desktop entry, and icons into `~/.local/`. Remove with `./packaging/uninstall.sh`.
+- **Arch / CachyOS:** `cd packaging && makepkg -f && sudo pacman -U folk-*.pkg.tar.zst`.
+
+### Web research
+
+On the first search, Folk downloads a pinned SearXNG archive, verifies its SHA-256 checksum and installs a private Python environment in `~/.folk/searxng`. It needs `curl`, `tar`, `sha256sum` and either `uv` or Python with venv and pip. The managed endpoint listens on `127.0.0.1:8888`. Searches reach external engines through SearXNG. Folk reads the URLs you select directly with `web_fetch`.
+
+Folk shares matching searches across agent calls for three minutes. The managed instance loads engines for general, IT, science, news and file searches. Set a custom SearXNG endpoint or select a different provider in **Settings › Web research**.
+
+```sh
+folk searxng status
+folk searxng install
+folk searxng start
+folk searxng stop
+folk searxng remove
+```
+
+### Uninstall
+
+Close the app first. Use `folk uninstall --dry-run` to inspect the removal plan. Run `folk uninstall` to stop managed services and remove the default profile, sessions, runtime, caches and user-installed binaries after confirmation. Add `--keep-sessions` to retain conversations. A custom `FOLK_HOME` may contain unrelated files, so Folk preserves that directory and removes only its marked managed search runtime. For a system installation, remove the Arch package separately with `sudo pacman -Rns folk`.
+
+### Other surfaces
 
 ```sh
 folk snapshot checkpoint|list|restore <id>   # non-destructive git snapshots
@@ -122,36 +175,44 @@ folk acp                                     # ACP stdio agent
 folk web --port 8080 --workdir DIR           # localhost web UI
 ```
 
-Every surface shares the same agent core; transcripts are inspectable JSONL at
-`~/.folk/sessions/<id>/transcript.json`, written after every turn and editable
-live mid-run.
+Every surface shares the same core; transcripts are inspectable JSONL at `~/.folk/sessions/<id>/transcript.json`, flushed after every turn and editable live mid-run.
 
-## Layout
+### Configuration
 
-- `src/agent/` — the core, split into focused modules: `config.rs` (`Config`),
-  `prompt.rs`, `runner.rs` (agent loop), `chat.rs`, `tool_dispatch.rs`,
-  `tools/` (bash, edit, plan, delegate, widget, context_prune, web),
-  `loops/` (multi-pass + static checks), `oracle/`, `subagent.rs`,
-  `events.rs` (UI hooks), `transcript.rs`, `session.rs`, `models.rs`,
-  `attachments.rs`, `repomap.rs`.
-- `src/http.rs` / `src/json.rs` — std-only HTTP/1.1 client (cancelable SSE)
-  and JSON parser.
-- `src/gui/` — egui desktop shell: `app/` (state + update), `chat/`, `sidebar/`,
-  `right_panel/`, `settings/`, `modals/`, `theme/`, `ui_kit/`, `tests/`
-  (headless layout/interaction regressions).
-- `src/main.rs`, `src/acp.rs`, `src/mcp.rs`, `src/web.rs`, `src/daemon.rs`,
-  `src/snapshots.rs` — thin surfaces over the same core.
+Precedence: `defaults → ~/.folk/settings.json → FOLK_* env → CLI flags`. Per-project overrides live in a checked-in `folk.json` (`verify_cmd`, `loop_mode`, `reasoning_effort`) or **Settings › Projects**.
 
-## Install
+| Env | Purpose |
+| --- | --- |
+| `FOLK_BASE_URL` / `FOLK_MODEL` / `FOLK_API_KEY` | server URL, model id, Bearer key |
+| `FOLK_WORKDIR` / `FOLK_HOME` | working directory, state directory |
+| `FOLK_MAX_TOKENS` / `FOLK_MAX_TURNS` / `FOLK_TEMPERATURE` | generation limits. The main agent defaults to 100 turns per run or goal pass. Subagents use the smaller of 50 turns and the configured limit. |
+| `FOLK_SLOTS` | concurrent server slots (auto-detected from Basalt / llama.cpp when omitted) |
+| `FOLK_REASONING_EFFORT` | `low\|high\|xhigh` (omitted by default) |
+| `FOLK_COMPACT` / `FOLK_COMPACT_THRESHOLD` | auto-compaction toggle and threshold |
+| `FOLK_LOOP_MODE` / `FOLK_LOOP_PASSES` / `FOLK_LOOP_VERIFY_CMD` | multi-pass defaults |
+| `FOLK_ORACLE_MODE` / `FOLK_ORACLE_MODEL` | read-only Oracle escalation |
+| `FOLK_SEARCH_PROVIDER` / `FOLK_SEARCH_URL` / `FOLK_SEARCH_API_KEY` | select a provider, endpoint and key. The selected provider can also use `FOLK_BRAVE_API_KEY`, `FOLK_TAVILY_API_KEY` or `FOLK_EXA_API_KEY` |
+| `FOLK_SEARXNG_NO_AUTO` | set to `1` to disable automatic installation and startup |
+| `FOLK_THEME` / `FOLK_APPEARANCE` | GUI theme id and dark/light appearance |
 
-User-level (no root): `./packaging/install.sh` → `~/.local/bin/{folk,folk-gui}`
-+ desktop entry + icons. Remove with `./packaging/uninstall.sh`.
+### Layout
 
-Arch/CachyOS: `cd packaging && makepkg -f && sudo pacman -U folk-*.pkg.tar.zst`.
+- `src/agent/` — std-only agent core (`config`, `prompt`, `runner`, `chat`, `tool_dispatch`, `tools/`, `loops/` including `goal/`, `oracle/`, `subagent`, `events`, `transcript`, `session`, `models`, `attachments`, `repomap`).
+- `src/http.rs` / `src/json.rs` — zero-dependency HTTP/1.1 client (cancelable SSE) and JSON parser.
+- `src/gui/` — native GPUI desktop shell (`app/`, `chat/`, `sidebar/`, `right_panel/`, `render/`, `file_viewer/`, `settings/`, `modals/`, `theme/`, `ui_kit/`, `tests/`).
+- `src/main.rs`, `src/acp.rs`, `src/mcp.rs`, `src/web.rs`, `src/daemon.rs`, `src/snapshots.rs` — thin surfaces over the same core.
 
-Design language, themes, and icon system: [`docs/DESIGN-SHEET.md`](docs/DESIGN-SHEET.md).
+---
+
+## Credits
+
+Folk was shaped directly by two open-source projects whose ideas and craft pushed this codebase forward:
+
+- **[FreeHand](https://github.com/microsoft/FreeHand)** *(Microsoft Research, AgentOpt series)* — for challenging bloated agent harnesses with a minimalist runtime, transparent context metering, and model-driven memory control. Folk adapts that spirit to the physical constraints of local 30–40B inference.
+- **[T3 Code](https://github.com/pingdotgg/t3code)** *(T3 Tools)* — for setting the bar on what a fast, calm, worktree-first coding-agent desktop UI should feel like. Folk's borderless surfaces, compact tab/control rhythm, Overview ergonomics, and diff/worktree review flow draw heavily from T3 Code's design discipline.
+
+*Folk is an independent open-source project and is not affiliated with or endorsed by Microsoft or T3 Tools.*
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
