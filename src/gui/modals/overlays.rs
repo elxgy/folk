@@ -130,6 +130,8 @@ impl FolkRoot {
         // Render highest-priority active modal cleanly centered
         if self.app.add_project.open {
             scrim = scrim.child(self.render_add_project_modal(t, cx));
+        } else if self.app.attach_picker.open {
+            scrim = scrim.child(self.render_attach_picker_modal(t, cx));
         } else if self.app.dialogs.confirm_delete.is_some()
             || self.app.dialogs.confirm_undo.is_some()
             || self.app.dialogs.confirm_revert.is_some()
@@ -161,6 +163,8 @@ impl FolkRoot {
     fn dismiss_top_modal(&mut self) {
         if self.app.add_project.open {
             self.app.add_project.open = false;
+        } else if self.app.attach_picker.open {
+            self.app.close_attach_picker();
         } else if self.app.dialogs.confirm_delete.is_some() {
             self.app.dialogs.confirm_delete = None;
         } else if self.app.dialogs.confirm_undo.is_some() {
@@ -223,7 +227,8 @@ impl FolkRoot {
             (Ico::SquarePen, "Build or edit widget with agent".into(), "/widget".into(), PaletteAction::WidgetWithAgent),
             (Ico::LayoutGrid, "Open widget editor".into(), "Widgets".into(), PaletteAction::NewWidget),
             (Ico::FileDiff, "Toggle Changes tab".into(), "Workspace".into(), PaletteAction::ToggleChangesView),
-            (Ico::Terminal, "Open workspace in terminal".into(), "Workspace".into(), PaletteAction::OpenTerminal),
+            (Ico::Terminal, "Toggle integrated terminal".into(), "Ctrl+J".into(), PaletteAction::ToggleTerminal),
+            (Ico::ArrowUpRight, "Open external terminal".into(), "Workspace".into(), PaletteAction::OpenTerminal),
             (Ico::Sidebar, "Toggle sidebar".into(), "Ctrl+B".into(), PaletteAction::ToggleSidebar),
             (Ico::Panel, "Toggle workspace panel".into(), "Ctrl+Shift+B".into(), PaletteAction::ToggleRightPanel),
             (Ico::Search, "Find in thread".into(), "Ctrl+F".into(), PaletteAction::FindInThread),
@@ -402,6 +407,9 @@ impl FolkRoot {
             PaletteAction::ToggleChangesView => {
                 self.app.show_workspace_panel(vw);
                 self.app.set_rp_tab(RpTab::Changes);
+            }
+            PaletteAction::ToggleTerminal => {
+                self.app.toggle_terminal();
             }
             PaletteAction::OpenTerminal => {
                 if let Err(e) = crate::gui::right_panel::spawn_terminal_in(&self.app.cfg.workdir) {
@@ -1796,6 +1804,9 @@ impl FolkRoot {
                                 let _ = std::fs::remove_dir_all(&target);
                                 this.app.runs.remove(&target);
                                 this.app.unread_sessions.remove(&target);
+                                this.app
+                                    .terminal
+                                    .close_and_kill(&format!("session:{}", target.display()));
                                 if this.app.cfg.session_dir.as_ref() == Some(&target) {
                                     if this.app.no_project_active || this.app.projects.is_empty() {
                                         let _ = this.app.open_new_no_project_thread();

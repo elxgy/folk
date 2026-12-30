@@ -9,6 +9,7 @@ pub(crate) mod right_panel;
 pub(crate) mod root;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
+pub(crate) mod terminal;
 pub(crate) mod theme;
 pub(crate) mod ui_kit;
 

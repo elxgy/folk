@@ -233,15 +233,15 @@ impl FolkRoot {
                     .gap(px(6.0))
                     .flex_shrink_0()
                     .when(show_term, |d| {
+                        let term_key = self.app.active_terminal_key();
+                        let term_open = self.app.terminal.is_open(&term_key);
                         d.child(
-                            icon_btn("rp-term", Ico::Terminal, 28.0, 14.5, false, false, t)
-                                .tooltip(folk_tooltip("Open workspace in terminal"))
+                            icon_btn("rp-term", Ico::Terminal, 28.0, 14.5, term_open, false, t)
+                                .tooltip(folk_tooltip("Toggle terminal drawer (Ctrl+J / Ctrl+`)"))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        if let Err(e) = spawn_terminal_in(&this.app.cfg.workdir) {
-                                            this.app.toast(&e, true);
-                                        }
+                                        this.app.toggle_terminal();
                                         cx.notify();
                                     }),
                                 ),

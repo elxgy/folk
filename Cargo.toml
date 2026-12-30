@@ -27,7 +27,9 @@ gui = [
     "dep:gpui",
     "dep:gpui_platform",
     "dep:image",
+    "dep:libc",
     "dep:unicode-segmentation",
+    "dep:vt100",
 ]
 
 [dependencies]
@@ -35,7 +37,9 @@ anyhow = { version = "1.0", optional = true }
 gpui = { version = "0.3.0", optional = true }
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+libc = { version = "0.2", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
+vt100 = { version = "0.16", optional = true }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }

@@ -24,11 +24,12 @@ pub(crate) struct ComposerState {
     pub(crate) slash_sel: usize,
     pub(crate) mention_sel: usize,
     pub(crate) pending_attachments: Vec<agent::Attachment>,
+    pub(crate) pending_attachment_sources: HashMap<PathBuf, PathBuf>,
     pub(crate) clipboard_paste_seq: usize,
     pub(crate) attach_tx: Sender<Vec<PathBuf>>,
     pub(crate) attach_rx: Receiver<Vec<PathBuf>>,
-    pub(crate) attach_ready_tx: Sender<Result<agent::Attachment, String>>,
-    pub(crate) attach_ready_rx: Receiver<Result<agent::Attachment, String>>,
+    pub(crate) attach_ready_tx: Sender<(Option<PathBuf>, Result<agent::Attachment, String>)>,
+    pub(crate) attach_ready_rx: Receiver<(Option<PathBuf>, Result<agent::Attachment, String>)>,
     pub(crate) stashed_prompts: Vec<String>,
     pub(crate) stash_popup_open: bool,
     pub(crate) loop_menu_open: bool,
@@ -266,6 +267,26 @@ pub(crate) struct ProjectPickerState {
     pub(crate) open: bool,
     pub(crate) query: String,
     pub(crate) sel: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AttachDirEntry {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
+    pub(crate) size: Option<u64>,
+}
+
+pub(crate) struct AttachPickerState {
+    pub(crate) open: bool,
+    pub(crate) query: String,
+    pub(crate) browse_mode: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) current_dir: PathBuf,
+    pub(crate) selected: Vec<PathBuf>,
+    pub(crate) sel: usize,
+    pub(crate) dir_cache_key: Option<PathBuf>,
+    pub(crate) dir_cache: Vec<AttachDirEntry>,
 }
 
 pub(crate) struct ThreadFindState {

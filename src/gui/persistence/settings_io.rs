@@ -54,6 +54,7 @@ pub(crate) struct GuiSettings {
     pub(crate) sidebar_w: f32,
     pub(crate) right_panel_open: bool,
     pub(crate) right_panel_w: f32,
+    pub(crate) terminal_height: f32,
     pub(crate) oracle_mode: String,
     pub(crate) oracle_model: String,
     pub(crate) oracle_agent: String,
@@ -142,6 +143,7 @@ pub(crate) fn load_settings() -> GuiSettings {
         sidebar_w: 320.0,
         right_panel_open: true,
         right_panel_w: 0.0,
+        terminal_height: crate::gui::terminal::DEFAULT_TERMINAL_HEIGHT,
         oracle_mode: "off".to_string(),
         oracle_model: String::new(),
         oracle_agent: "plan".to_string(),
@@ -320,6 +322,17 @@ pub(crate) fn load_settings() -> GuiSettings {
                             } else {
                                 0.0
                             };
+                        }
+                    }
+                    "terminal_height" => {
+                        if let Value::Num(n) = v {
+                            let h = n as f32;
+                            if h.is_finite() && h >= 140.0 {
+                                s.terminal_height = h.clamp(
+                                    crate::gui::terminal::MIN_TERMINAL_HEIGHT,
+                                    720.0,
+                                );
+                            }
                         }
                     }
                     "oracle_mode" => {
@@ -525,6 +538,10 @@ pub(crate) fn save_settings(s: &GuiSettings) -> Result<(), String> {
         (
             "right_panel_w".to_string(),
             Value::Num(s.right_panel_w as f64),
+        ),
+        (
+            "terminal_height".to_string(),
+            Value::Num(s.terminal_height.round() as f64),
         ),
         ("oracle_mode".to_string(), Value::Str(s.oracle_mode.clone())),
         (

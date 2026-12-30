@@ -95,6 +95,7 @@ pub(crate) enum PaletteAction {
     ToggleSidebar,
     ToggleRightPanel,
     ToggleChangesView,
+    ToggleTerminal,
     OpenTerminal,
     FindInThread,
     BranchThread,
@@ -375,8 +376,10 @@ pub(crate) struct FolkApp {
     pub(crate) widget_editor: WidgetEditorState,
     pub(crate) commit: CommitModalState,
     pub(crate) add_project: AddProjectState,
+    pub(crate) attach_picker: AttachPickerState,
     pub(crate) palette: PaletteState,
     pub(crate) picker: ProjectPickerState,
+    pub(crate) terminal: crate::gui::terminal::TerminalManager,
     pub(crate) thread_find: ThreadFindState,
     pub(crate) dialogs: DialogsState,
     pub(crate) demo: DemoState,
@@ -404,9 +407,33 @@ impl FolkApp {
         v
     }
 
+    pub(crate) fn active_terminal_key(&self) -> String {
+        if let Some(ref sd) = self.cfg.session_dir {
+            return format!("session:{}", sd.display());
+        }
+        if let Some(id) = self.side.active_draft {
+            return format!("draft:{id}");
+        }
+        format!("workspace:{}", self.cfg.workdir.display())
+    }
+
+    pub(crate) fn toggle_terminal(&mut self) {
+        let key = self.active_terminal_key();
+        let cwd = self.cfg.workdir.clone();
+        let wake = self.wake.clone();
+        match self.terminal.open_or_toggle(&key, &cwd, &wake) {
+            Ok(false) => {
+                self.composer.want_focus = true;
+            }
+            Ok(true) => {}
+            Err(e) => self.toast(&e, true),
+        }
+    }
+
     pub(crate) fn has_any_modal(&self) -> bool {
         self.settings.open
             || self.add_project.open
+            || self.attach_picker.open
             || self.palette.open
             || self.widget_editor.open
             || self.dialogs.widget_agent_request.is_some()

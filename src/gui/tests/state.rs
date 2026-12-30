@@ -497,6 +497,7 @@ fn folk_env_overrides_settings_and_cli_overrides_env() {
         sidebar_w: 360.0,
         right_panel_open: false,
         right_panel_w: 420.0,
+        terminal_height: 260.0,
         oracle_mode: "off".into(),
         oracle_model: String::new(),
         oracle_agent: String::new(),
@@ -2493,5 +2494,263 @@ fn failed_run_pauses_queue_and_slot_telemetry_separates_sources() {
         Some("Follow-up after check")
     );
     assert!(app.lines.iter().any(|l| l.contains("Auto verification failed")));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn terminal_keymap_encodes_xterm_and_mouse_sequences() {
+    use crate::gui::terminal::keymap::{encode_keystroke, encode_mouse_wheel};
+    use gpui::{Keystroke, Modifiers};
+    use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+    let ks = |key: &str, key_char: Option<&str>, mods: Modifiers| Keystroke {
+        modifiers: mods,
+        key: key.to_string(),
+        key_char: key_char.map(str::to_string),
+    };
+    let none = Modifiers::default();
+    let ctrl = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    assert_eq!(encode_keystroke(&ks("enter", None, none), false), Some(vec![b'\r']));
+    assert_eq!(encode_keystroke(&ks("backspace", None, none), false), Some(vec![0x7f]));
+    assert_eq!(encode_keystroke(&ks("escape", None, none), false), Some(vec![0x1b]));
+    assert_eq!(encode_keystroke(&ks("tab", None, shift), false), Some(b"\x1b[Z".to_vec()));
+    assert_eq!(encode_keystroke(&ks("c", None, ctrl), false), Some(vec![0x03]));
+    assert_eq!(encode_keystroke(&ks("k", None, ctrl), false), Some(vec![0x0b]));
+    assert_eq!(encode_keystroke(&ks("up", None, none), false), Some(b"\x1b[A".to_vec()));
+    assert_eq!(encode_keystroke(&ks("up", None, none), true), Some(b"\x1bOA".to_vec()));
+    assert_eq!(encode_keystroke(&ks("left", None, ctrl), false), Some(b"\x1b[1;5D".to_vec()));
+    assert_eq!(encode_keystroke(&ks("b", Some("b"), alt), false), Some(b"\x1bb".to_vec()));
+    assert_eq!(encode_keystroke(&ks("a", Some("A"), shift), false), Some(b"A".to_vec()));
+    assert_eq!(encode_keystroke(&ks("f5", None, none), false), Some(b"\x1b[15~".to_vec()));
+    // Dead keys on ABNT2 / US-International emit `key` with `key_char: None` while composing;
+    // must NOT emit prematurely, while composed UTF-8 characters emit cleanly via `key_char`.
+    assert_eq!(encode_keystroke(&ks("~", None, none), false), None);
+    assert_eq!(encode_keystroke(&ks("`", None, none), false), None);
+    assert_eq!(
+        encode_keystroke(&ks("ã", Some("ã"), none), false),
+        Some("ã".as_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_mouse_wheel(true, 4, 9, MouseProtocolMode::Press, MouseProtocolEncoding::Sgr),
+        Some(b"\x1b[<64;10;5M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_wheel(false, 4, 9, MouseProtocolMode::None, MouseProtocolEncoding::Sgr),
+        None
+    );
+}
+
+#[test]
+fn integrated_pty_runs_command_scrolls_resizes_extracts_and_kills_cleanly() {
+    use crate::gui::terminal::TerminalSession;
+
+    let dir = std::env::temp_dir().join(format!(
+        "folk-pty-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let wake = RepaintWake::new();
+    let mut sess = TerminalSession::spawn_program(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf '\\033]2;folk-pty\\007\\033[32mhello\\033[0m folk\\n'; i=1; while [ $i -le 45 ]; do printf 'row-%02d\\n' $i; i=$((i+1)); done; printf 'READY\\n'; sleep 15",
+        ],
+        &dir,
+        12,
+        60,
+        wake,
+    )
+    .expect("pty spawn");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if sess.with_screen(|s| s.contents().contains("READY")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sess.revision() > 1, "pty reader should advance revision");
+    assert!(
+        sess.with_screen(|s| s.contents().contains("READY")),
+        "expected READY in screen output: {:?}",
+        sess.with_screen(|s| s.contents())
+    );
+    assert_eq!(sess.title(), "folk-pty");
+
+    // Scroll back into history and verify scrollback depth + snap back to bottom.
+    assert!(sess.scroll_by(15));
+    assert!(sess.scrollback_offset() > 0);
+    assert!(sess.scroll_to_bottom());
+    assert_eq!(sess.scrollback_offset(), 0);
+
+    // Resize updates both parser and PTY winsize.
+    assert!(sess.resize(18, 84));
+    assert_eq!(sess.size(), (18, 84));
+
+    // Selection extraction on deterministic synthetic buffer.
+    let syn = TerminalSession::synthetic(
+        dir.clone(),
+        "zsh",
+        6,
+        40,
+        b"\x1b[32mhello\x1b[0m folk\r\nline two\r\n",
+    );
+    assert_eq!(syn.extract_selection((0, 0), (0, 9)), "hello folk");
+    assert_eq!(syn.word_bounds_at(0, 2), (0, 4));
+
+    // Non-blocking large paste (32 KiB) must enqueue without stalling the caller thread.
+    let start_paste = Instant::now();
+    let big_paste = "x".repeat(32 * 1024);
+    assert!(sess.paste_text(&big_paste));
+    assert!(
+        start_paste.elapsed() < Duration::from_millis(200),
+        "large PTY paste must not block the UI thread"
+    );
+
+    // Clean kill leaves exited status without hanging.
+    sess.kill();
+    assert!(!sess.is_running());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_manager_persists_when_hidden_migrates_draft_and_kills_on_close() {
+    use crate::gui::terminal::TerminalManager;
+
+    let dir = std::env::temp_dir().join(format!("folk-term-mgr-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let wake = RepaintWake::new();
+    let mut mgr = TerminalManager::new(260.0);
+
+    // Open on draft key -> live session created.
+    assert!(mgr.open_or_toggle("draft:1", &dir, &wake).unwrap());
+    assert!(mgr.is_open("draft:1"));
+    assert!(mgr.has_live_session("draft:1"));
+
+    // Toggle hides drawer while keeping shell alive in background.
+    assert!(!mgr.open_or_toggle("draft:1", &dir, &wake).unwrap());
+    assert!(!mgr.is_open("draft:1"));
+    assert!(mgr.has_live_session("draft:1"));
+
+    // Migrate draft to persisted session dir; reopening reuses same live shell.
+    mgr.migrate_key("draft:1", "session:/tmp/s1");
+    assert!(mgr.has_live_session("session:/tmp/s1"));
+    assert!(mgr.open_or_toggle("session:/tmp/s1", &dir, &wake).unwrap());
+    assert!(mgr.is_open("session:/tmp/s1"));
+
+    // Explicit close_and_kill stops PTY and removes entry.
+    mgr.close_and_kill("session:/tmp/s1");
+    assert!(!mgr.is_open("session:/tmp/s1"));
+    assert!(!mgr.has_live_session("session:/tmp/s1"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attach_picker_filters_workspace_multi_selects_and_browses_folders() {
+    let base = std::env::temp_dir().join(format!(
+        "folk-att-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let sub = base.join("src");
+    let sd = base.join("sess");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&sd).unwrap();
+    let f1 = sub.join("alpha.rs");
+    let f2 = sub.join("beta.md");
+    let dot = sub.join(".env.local");
+    fs::write(&f1, "fn alpha() {}\n").unwrap();
+    fs::write(&f2, "# Beta notes\n").unwrap();
+    fs::write(&dot, "SECRET=1\n").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.base_url = "http://127.0.0.1:1/v1".into();
+    cfg.workdir = base.clone();
+    cfg.session_dir = Some(sd.clone());
+    let mut app = FolkApp::new(cfg);
+    app.demo.mode = true;
+    app.no_project_active = false;
+
+    app.open_attach_picker();
+    assert!(app.attach_picker.open);
+    assert!(app.has_any_modal());
+    assert!(!app.attach_picker.browse_mode);
+
+    // Filter workspace files with query & verify match ranking.
+    app.attach_picker.query = "alpha".into();
+    let rows = app.attach_picker_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "alpha.rs");
+
+    // Direct path entry resolves an absolute file cleanly.
+    app.attach_picker.query = f2.display().to_string();
+    let direct_rows = app.attach_picker_rows();
+    assert_eq!(direct_rows.len(), 1);
+    assert_eq!(direct_rows[0].path, f2);
+
+    // Folder browse mode navigates subdirectories and parent, hiding dotfiles by default
+    // and revealing them on `.` query or explicit `show_hidden` toggle.
+    app.attach_picker_navigate(sub.clone());
+    assert!(app.attach_picker.browse_mode);
+    let dir_rows = app.attach_picker_rows();
+    assert!(dir_rows.iter().any(|r| r.is_parent && r.name == ".."));
+    assert!(dir_rows.iter().any(|r| r.name == "alpha.rs"));
+    assert!(dir_rows.iter().any(|r| r.name == "beta.md"));
+    assert!(!dir_rows.iter().any(|r| r.name == ".env.local"));
+
+    app.attach_picker.query = ".env".into();
+    assert!(app.attach_picker_rows().iter().any(|r| r.name == ".env.local"));
+    app.attach_picker.query.clear();
+    app.attach_picker.show_hidden = true;
+    assert!(app.attach_picker_rows().iter().any(|r| r.name == ".env.local"));
+    app.attach_picker.show_hidden = false;
+
+    // Multi-select toggle + commit attaches both files and records exact canonical source paths.
+    app.attach_picker_toggle_path(f1.clone());
+    app.attach_picker_toggle_path(f2.clone());
+    assert_eq!(app.attach_picker.selected.len(), 2);
+    assert_eq!(app.attach_picker_commit_selected(None), 2);
+    assert!(!app.attach_picker.open);
+
+    // Wait briefly for background attachment prep threads and verify both land in composer.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.composer.pending_attachments.len() < 2 {
+        app.poll_background();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(app.composer.pending_attachments.len(), 2);
+    let f1_canon = fs::canonicalize(&f1).unwrap();
+    assert!(
+        app.composer.pending_attachment_sources.values().any(|p| p == &f1_canon),
+        "source path map must track exact attached file"
+    );
+
+    // Escape closes picker cleanly in No-project mode (which defaults to Folders mode).
+    app.no_project_active = true;
+    app.open_attach_picker();
+    assert!(app.attach_picker.browse_mode);
+    assert!(app.handle_escape());
+    assert!(!app.attach_picker.open);
+
     let _ = fs::remove_dir_all(&base);
 }

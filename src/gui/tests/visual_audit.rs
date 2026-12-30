@@ -899,3 +899,90 @@ fn audit_12_t3_question_and_approval_banners() {
         );
     });
 }
+
+#[test]
+fn audit_27_terminal_drawer_and_attach_picker() {
+    let sample_term_bytes = concat!(
+        "\x1b[1;36mpengusz@folk\x1b[0m:\x1b[1;34m~/ssd2/test/folk\x1b[0m (\x1b[32mmain\x1b[0m) $ cargo test --lib\r\n",
+        "   \x1b[1;32mCompiling\x1b[0m folk v0.2.0 (/home/pengusz/ssd2/test/folk)\r\n",
+        "    \x1b[1;32mFinished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 4.12s\r\n",
+        "     \x1b[1;32mRunning\x1b[0m unittests src/lib.rs\r\n",
+        "\r\n",
+        "test agent::budget::tests::overflow_recovery_fits_output_tokens ... \x1b[32mok\x1b[0m\r\n",
+        "test agent::tools::tests::smart_prune_archives_bulky_outputs ... \x1b[32mok\x1b[0m\r\n",
+        "test agent::leases::tests::sessions_and_inference_have_independent_lifetimes ... \x1b[32mok\x1b[0m\r\n",
+        "\r\n",
+        "test result: \x1b[1;32mok\x1b[0m. 218 passed; 0 failed; 1 ignored; finished in 6.84s\r\n",
+        "\x1b[1;36mpengusz@folk\x1b[0m:\x1b[1;34m~/ssd2/test/folk\x1b[0m (\x1b[32mmain\x1b[0m) $ git status -sb\r\n",
+        "\x1b[32m##\x1b[0m main...origin/main [ahead 13]\r\n",
+        "\x1b[1;36mpengusz@folk\x1b[0m:\x1b[1;34m~/ssd2/test/folk\x1b[0m (\x1b[32mmain\x1b[0m) $ "
+    );
+
+    // 1. Dark workspace with T3-style integrated bottom terminal drawer open.
+    render_audit_png("27_terminal_drawer_dark.png", 1440.0, 900.0, move |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        let key = app.active_terminal_key();
+        let cwd = app.cfg.workdir.clone();
+        app.terminal.height = 264.0;
+        app.terminal
+            .insert_synthetic(&key, cwd, "zsh", 13, 96, sample_term_bytes.as_bytes());
+    });
+
+    // 2. Light workspace with right panel hidden (top-header terminal toggle active) & scrollback jump pill.
+    render_audit_png("28_terminal_drawer_light.png", 1440.0, 900.0, move |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_rich_conversation(app);
+        app.rp.open = false;
+        let key = app.active_terminal_key();
+        let cwd = app.cfg.workdir.clone();
+        let mut long_buf = String::new();
+        for i in 1..=36 {
+            long_buf.push_str(&format!("\x1b[2m[{i:02}]\x1b[0m building step {i} ... \x1b[32mok\x1b[0m\r\n"));
+        }
+        long_buf.push_str(sample_term_bytes);
+        app.terminal.height = 250.0;
+        app.terminal
+            .insert_synthetic(&key, cwd, "zsh", 14, 112, long_buf.as_bytes());
+        if let Some(s) = app.terminal.entry(&key).and_then(|e| e.session.as_ref()) {
+            s.scroll_by(12);
+        }
+    });
+
+    // 3. In-app multi-select Attachment Picker (Dark, Workspace search mode).
+    render_audit_png("29_attach_picker_dark.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Dark, false);
+        seed_rich_conversation(app);
+        app.open_attach_picker();
+        app.rp.file_index = vec![
+            "src/gui/terminal/pty.rs".into(),
+            "src/gui/terminal/view.rs".into(),
+            "src/gui/terminal/keymap.rs".into(),
+            "src/gui/modals/attach_picker.rs".into(),
+            "src/gui/right_panel/overview.rs".into(),
+            "src/gui/root.rs".into(),
+            "README.md".into(),
+            "Cargo.toml".into(),
+        ];
+        app.rp.file_index_root = Some(app.cfg.workdir.clone());
+        app.rp.file_index_at = Some(Instant::now());
+        app.attach_picker.browse_mode = false;
+        app.attach_picker.query = "src/gui".into();
+        app.attach_picker.sel = 1;
+        app.attach_picker
+            .selected
+            .push(app.cfg.workdir.join("src/gui/terminal/pty.rs"));
+        app.attach_picker
+            .selected
+            .push(app.cfg.workdir.join("src/gui/modals/attach_picker.rs"));
+    });
+
+    // 4. In-app Attachment Picker (Light, Folders browse mode with quick-jump places).
+    render_audit_png("30_attach_picker_folders_light.png", 1440.0, 900.0, |app| {
+        app.apply_theme("storm-slate", Appearance::Light, false);
+        seed_rich_conversation(app);
+        app.open_attach_picker();
+        app.attach_picker.browse_mode = true;
+        app.attach_picker.sel = 2;
+    });
+}

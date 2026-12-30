@@ -1746,7 +1746,12 @@ impl FolkRoot {
                                     gpui::MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         if ai < this.app.composer.pending_attachments.len() {
-                                            this.app.composer.pending_attachments.remove(ai);
+                                            let removed =
+                                                this.app.composer.pending_attachments.remove(ai);
+                                            this.app
+                                                .composer
+                                                .pending_attachment_sources
+                                                .remove(&removed.saved_path);
                                             cx.notify();
                                         }
                                     }),

@@ -353,6 +353,7 @@ impl FolkApp {
                 slash_sel: 0,
                 mention_sel: 0,
                 pending_attachments: Vec::new(),
+                pending_attachment_sources: HashMap::new(),
                 clipboard_paste_seq: 0,
                 attach_tx,
                 attach_rx,
@@ -576,6 +577,17 @@ impl FolkApp {
                 suggest_key: String::new(),
                 suggestions: Vec::new(),
             },
+            attach_picker: AttachPickerState {
+                open: false,
+                query: String::new(),
+                browse_mode: false,
+                show_hidden: false,
+                current_dir: cfg.workdir.clone(),
+                selected: Vec::new(),
+                sel: 0,
+                dir_cache_key: None,
+                dir_cache: Vec::new(),
+            },
             palette: PaletteState {
                 open: false,
                 query: String::new(),
@@ -586,6 +598,7 @@ impl FolkApp {
                 query: String::new(),
                 sel: None,
             },
+            terminal: crate::gui::terminal::TerminalManager::new(gui_settings.terminal_height),
             thread_find: ThreadFindState {
                 open: false,
                 query: String::new(),

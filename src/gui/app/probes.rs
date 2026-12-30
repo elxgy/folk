@@ -100,6 +100,7 @@ impl FolkApp {
             sidebar_w: self.side.width,
             right_panel_open: self.rp.open,
             right_panel_w: self.rp.width.unwrap_or(0.0),
+            terminal_height: self.terminal.height,
             oracle_mode: self.cfg.oracle.mode.clone(),
             oracle_model: self.cfg.oracle.model.clone(),
             oracle_agent: self.cfg.oracle.agent.clone(),

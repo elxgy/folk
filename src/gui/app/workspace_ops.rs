@@ -265,13 +265,17 @@ impl FolkApp {
             }
             let dest = dest_dir.join(fname);
             if fs::copy(&att.saved_path, &dest).is_ok() {
-                let _ = fs::remove_file(&att.saved_path);
-                att.saved_path = dest;
+                let old_saved = att.saved_path.clone();
+                let _ = fs::remove_file(&old_saved);
+                att.saved_path = dest.clone();
+                if let Some(src) = self.composer.pending_attachment_sources.remove(&old_saved) {
+                    self.composer.pending_attachment_sources.insert(dest, src);
+                }
             }
         }
     }
 
-    pub(crate) fn open_attach_picker(&mut self) {
+    pub(crate) fn open_system_attach_picker(&mut self) {
         let picker = if agent::command_exists("zenity") {
             "zenity"
         } else if agent::command_exists("kdialog") {
@@ -341,11 +345,12 @@ impl FolkApp {
             std::env::temp_dir().join(format!("folk-pending-{}", std::process::id()))
         });
         let path_owned = path.to_path_buf();
+        let src_canon = fs::canonicalize(&path_owned).unwrap_or_else(|_| path_owned.clone());
         let tx = self.composer.attach_ready_tx.clone();
         let wake = self.wake.clone();
         thread::spawn(move || {
             let res = agent::prepare_file_attachment(&target_dir, &path_owned);
-            let _ = tx.send(res);
+            let _ = tx.send((Some(src_canon), res));
             wake.notify();
         });
     }
@@ -427,7 +432,7 @@ impl FolkApp {
         thread::spawn(move || {
             let name = format!("clipboard-{next_idx}.png");
             let res = agent::save_image_bytes(&target_dir, &name, &bytes);
-            let _ = tx.send(res);
+            let _ = tx.send((None, res));
             wake.notify();
         });
     }
@@ -497,7 +502,7 @@ impl FolkApp {
             let Some((ext, bytes)) = read_img else { return };
             let name = format!("clipboard-{next_idx}.{ext}");
             let res = agent::save_image_bytes(&target_dir, &name, &bytes);
-            let _ = tx.send(res);
+            let _ = tx.send((None, res));
             wake.notify();
         });
     }

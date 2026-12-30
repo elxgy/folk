@@ -21,6 +21,7 @@ pub(crate) enum ScrollbarTarget {
     Settings,
     OraclePicker,
     Palette,
+    AttachPicker,
     ProjectPicker,
     ModelModels,
     ModelPresets,
@@ -38,6 +39,7 @@ impl ScrollbarTarget {
             ScrollbarTarget::Settings => "vscroll-settings",
             ScrollbarTarget::OraclePicker => "vscroll-oracle-picker",
             ScrollbarTarget::Palette => "vscroll-palette",
+            ScrollbarTarget::AttachPicker => "vscroll-attach-picker",
             ScrollbarTarget::ProjectPicker => "vscroll-picker",
             ScrollbarTarget::ModelModels => "vscroll-model-models",
             ScrollbarTarget::ModelPresets => "vscroll-model-presets",
@@ -99,6 +101,7 @@ impl FolkRoot {
             ScrollbarTarget::Settings => self.scroll_settings.clone(),
             ScrollbarTarget::OraclePicker => self.scroll_oracle_picker.clone(),
             ScrollbarTarget::Palette => self.scroll_palette.clone(),
+            ScrollbarTarget::AttachPicker => self.scroll_attach_picker.clone(),
             ScrollbarTarget::ProjectPicker => self.scroll_picker.clone(),
             ScrollbarTarget::ModelModels => self.scroll_model_models.clone(),
             ScrollbarTarget::ModelPresets => self.scroll_model_presets.clone(),
@@ -211,6 +214,12 @@ impl FolkRoot {
             }
             return true;
         }
+        if self.app.attach_picker.open {
+            if self.scroll_attach_picker.bounds().contains(&pos) {
+                return self.nudge_smooth_scroll(ScrollbarTarget::AttachPicker, delta_lines_y, cx);
+            }
+            return true;
+        }
         if self.app.picker.open {
             if self.scroll_picker.bounds().contains(&pos) {
                 return self.nudge_smooth_scroll(ScrollbarTarget::ProjectPicker, delta_lines_y, cx);
@@ -246,6 +255,17 @@ impl FolkRoot {
         }
 
         if self.point_in_floating_widget(pos) {
+            self.cancel_all_smooth_scrolls();
+            return false;
+        }
+
+        let term_key = self.app.active_terminal_key();
+        if self.app.terminal.is_open(&term_key)
+            && self
+                .terminal_grid_bounds
+                .get()
+                .is_some_and(|b| b.contains(&pos))
+        {
             self.cancel_all_smooth_scrolls();
             return false;
         }

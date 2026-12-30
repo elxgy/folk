@@ -98,7 +98,7 @@ impl FolkApp {
             }
             changed = true;
         }
-        while let Ok(res) = self.composer.attach_ready_rx.try_recv() {
+        while let Ok((src_opt, res)) = self.composer.attach_ready_rx.try_recv() {
             match res {
                 Ok(att) => {
                     let label = if att.name.starts_with("clipboard-") {
@@ -106,6 +106,11 @@ impl FolkApp {
                     } else {
                         format!("Attached {} ({})", att.name, att.meta_label())
                     };
+                    if let Some(src) = src_opt {
+                        self.composer
+                            .pending_attachment_sources
+                            .insert(att.saved_path.clone(), src);
+                    }
                     if !self
                         .composer
                         .pending_attachments
@@ -220,6 +225,8 @@ impl FolkApp {
             self.rp.open_widget_menu = None;
         } else if self.add_project.open {
             self.add_project.open = false;
+        } else if self.attach_picker.open {
+            self.close_attach_picker();
         } else if self.dialogs.rename_target.is_some() {
             self.dialogs.rename_target = None;
         } else if self.dialogs.confirm_delete.is_some() {

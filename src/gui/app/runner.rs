@@ -40,6 +40,7 @@ impl FolkApp {
             self.migrate_pending_attachments(&sd);
         }
         let atts = std::mem::take(&mut self.composer.pending_attachments);
+        self.composer.pending_attachment_sources.clear();
         if let Some(run) = self.runs.get_mut(&sd) {
             run.queued.push((task, atts));
             self.toast("Queued follow-up", false);
@@ -138,6 +139,7 @@ impl FolkApp {
         let mut attachments = queued_attachments;
         if sync_active_ui && echo_user && !widget_request {
             self.migrate_pending_attachments(sd);
+            self.composer.pending_attachment_sources.clear();
             for a in std::mem::take(&mut self.composer.pending_attachments) {
                 if !attachments.iter().any(|x| x.saved_path == a.saved_path) {
                     attachments.push(a);

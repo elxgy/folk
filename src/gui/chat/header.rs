@@ -311,17 +311,31 @@ impl FolkRoot {
         }
 
         if !rp_shown {
-            right = right.child(
-                icon_btn("hdr-panel", Ico::Panel, 28.0, 15.0, false, false, t)
-                    .tooltip(folk_tooltip("Show workspace panel (Ctrl+Shift+B)"))
-                    .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.app.toggle_workspace_panel(vw);
-                        cx.notify();
-                    }),
-                ),
-            );
+            let term_key = self.app.active_terminal_key();
+            let term_open = self.app.terminal.is_open(&term_key);
+            right = right
+                .child(
+                    icon_btn("hdr-term", Ico::Terminal, 28.0, 14.5, term_open, false, t)
+                        .tooltip(folk_tooltip("Toggle terminal drawer (Ctrl+J / Ctrl+`)"))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.app.toggle_terminal();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    icon_btn("hdr-panel", Ico::Panel, 28.0, 15.0, false, false, t)
+                        .tooltip(folk_tooltip("Show workspace panel (Ctrl+Shift+B)"))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.app.toggle_workspace_panel(vw);
+                                cx.notify();
+                            }),
+                        ),
+                );
         }
 
         if side_w == 0.0 {

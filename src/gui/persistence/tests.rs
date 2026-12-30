@@ -443,3 +443,13 @@ use std::fs;
             .expect("auto-height saved");
         assert_eq!((a.x, a.y, a.w, a.h, a.z), (120.0, 64.0, 340.0, 0.0, 6));
     }
+
+    #[test]
+    fn terminal_height_setting_roundtrips() {
+        let _g = TEST_SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = load_settings();
+        s.terminal_height = 312.0;
+        save_settings(&s).unwrap();
+        let loaded = load_settings();
+        assert_eq!(loaded.terminal_height, 312.0);
+    }

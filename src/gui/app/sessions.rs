@@ -248,7 +248,10 @@ impl FolkApp {
         self.composer.last_prompt = None;
         self.last_timings = TurnTimings::default();
         self.composer.pending_attachments.clear();
+        self.composer.pending_attachment_sources.clear();
         self.composer.popup_dismissed_for = None;
+        self.terminal.selection = None;
+        self.terminal.selecting = false;
         self.dialogs.widget_agent_request = None;
     }
 
@@ -584,6 +587,8 @@ impl FolkApp {
                 return Err("Could not create the session folder".to_string());
             }
             self.migrate_pending_attachments(&sd);
+            self.terminal
+                .migrate_key(&format!("draft:{id}"), &format!("session:{}", sd.display()));
             self.no_project_active = true;
             self.cfg.workdir = scratch;
             self.cfg.session_dir = Some(sd);
@@ -596,6 +601,8 @@ impl FolkApp {
                 return Err("Could not create the session folder".to_string());
             }
             self.migrate_pending_attachments(&sd);
+            self.terminal
+                .migrate_key(&format!("draft:{id}"), &format!("session:{}", sd.display()));
             self.no_project_active = false;
             self.cfg.workdir = PathBuf::from(&canon);
             self.default_project = canon;

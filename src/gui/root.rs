@@ -30,6 +30,7 @@ actions!(
         NewThread,
         ToggleSidebar,
         ToggleRightPanel,
+        ToggleTerminal,
         OpenSettings,
         FindInView,
         CopySelection,
@@ -55,6 +56,10 @@ pub(crate) fn register_folk_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-b", ToggleRightPanel, None),
         KeyBinding::new("cmd-shift-b", ToggleRightPanel, None),
+        KeyBinding::new("ctrl-j", ToggleTerminal, None),
+        KeyBinding::new("cmd-j", ToggleTerminal, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("cmd-`", ToggleTerminal, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("ctrl-f", FindInView, None),
@@ -84,8 +89,14 @@ pub(crate) struct FolkRoot {
     pub(crate) started_at: Instant,
     pub(crate) dragging_sidebar: bool,
     pub(crate) dragging_rp: bool,
+    pub(crate) dragging_terminal: bool,
     pub(crate) dragging_widget: Option<WidgetDrag>,
     pub(crate) dragging_scrollbar: Option<(ScrollbarTarget, f32)>,
+    pub(crate) terminal_focus_handle: FocusHandle,
+    pub(crate) terminal_focused_flag: bool,
+    pub(crate) terminal_pending_size: Rc<Cell<Option<(u16, u16)>>>,
+    pub(crate) terminal_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) terminal_cell_metrics: Rc<Cell<(f32, f32)>>,
     pub(crate) floating_widget_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
     pub(crate) floating_widget_scrolls: HashMap<String, ScrollHandle>,
     pub(crate) smooth_scrolls: HashMap<ScrollbarTarget, SmoothScrollState>,
@@ -121,6 +132,7 @@ pub(crate) struct FolkRoot {
     pub(crate) scroll_settings: ScrollHandle,
     pub(crate) scroll_oracle_picker: ScrollHandle,
     pub(crate) scroll_palette: ScrollHandle,
+    pub(crate) scroll_attach_picker: ScrollHandle,
     pub(crate) scroll_picker: ScrollHandle,
     pub(crate) scroll_model_models: ScrollHandle,
     pub(crate) scroll_model_presets: ScrollHandle,
@@ -133,6 +145,7 @@ pub(crate) struct FolkRoot {
     pub(crate) rp_files_filter: Entity<TextInput>,
     pub(crate) file_search_input: Entity<TextInput>,
     pub(crate) palette_input: Entity<TextInput>,
+    pub(crate) attach_picker_input: Entity<TextInput>,
     pub(crate) add_project_input: Entity<TextInput>,
     pub(crate) rename_input: Entity<TextInput>,
     pub(crate) commit_msg_input: Entity<TextInput>,
@@ -165,6 +178,7 @@ impl FolkRoot {
         set_active_theme(app.theme_ui.active_theme);
         set_ui_scale(app.theme_ui.ui_scale);
         let focus_handle = cx.focus_handle();
+        let terminal_focus_handle = cx.focus_handle();
 
         let composer_input = cx.new(|cx| {
             TextInput::multi_line("Ask anything…", 1, 8, cx).with_font_size(T_PROSE)
@@ -175,6 +189,11 @@ impl FolkRoot {
         let rp_files_filter = cx.new(|cx| TextInput::single_line("Filter files…", cx));
         let file_search_input = cx.new(|cx| TextInput::single_line("Find in file…", cx));
         let palette_input = cx.new(|cx| TextInput::single_line("Type a command or thread…", cx));
+        let attach_picker_input = cx.new(|cx| {
+            let mut inp = TextInput::single_line("Filter files or paste a path…", cx);
+            inp.set_intercept_nav(true);
+            inp
+        });
         let add_project_input = cx.new(|cx| TextInput::single_line("/path/to/project", cx));
         let rename_input = cx.new(|cx| TextInput::single_line("Thread title", cx));
         let commit_msg_input = cx.new(|cx| {
@@ -474,6 +493,46 @@ impl FolkRoot {
                         }
                     }
                     this.app.submit_add_project();
+                    cx.notify();
+                }
+                TextInputEvent::Escape => {
+                    if this.app.handle_escape() {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        }));
+
+        // In-app multi-select Attachment Picker modal
+        subs.push(cx.subscribe(&attach_picker_input, |this, _, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Change(s) => {
+                    this.app.attach_picker.query = s.clone();
+                    this.app.attach_picker.sel = 0;
+                    cx.notify();
+                }
+                TextInputEvent::Up => {
+                    if this.app.attach_picker.sel > 0 {
+                        this.app.attach_picker.sel -= 1;
+                        this.scroll_attach_picker_to_sel();
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Down => {
+                    let count = this.app.attach_picker_rows().len();
+                    if this.app.attach_picker.sel + 1 < count {
+                        this.app.attach_picker.sel += 1;
+                        this.scroll_attach_picker_to_sel();
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Tab => {
+                    this.activate_attach_picker_selection(true);
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    this.activate_attach_picker_selection(false);
                     cx.notify();
                 }
                 TextInputEvent::Escape => {
@@ -891,8 +950,14 @@ impl FolkRoot {
             started_at: Instant::now(),
             dragging_sidebar: false,
             dragging_rp: false,
+            dragging_terminal: false,
             dragging_widget: None,
             dragging_scrollbar: None,
+            terminal_focus_handle,
+            terminal_focused_flag: false,
+            terminal_pending_size: crate::gui::terminal::view::new_pending_size_cell(),
+            terminal_grid_bounds: Rc::new(Cell::new(None)),
+            terminal_cell_metrics: Rc::new(Cell::new((8.0, 18.5))),
             floating_widget_bounds: HashMap::new(),
             floating_widget_scrolls: HashMap::new(),
             smooth_scrolls: HashMap::new(),
@@ -924,6 +989,7 @@ impl FolkRoot {
             scroll_settings: ScrollHandle::new(),
             scroll_oracle_picker: ScrollHandle::new(),
             scroll_palette: ScrollHandle::new(),
+            scroll_attach_picker: ScrollHandle::new(),
             scroll_picker: ScrollHandle::new(),
             scroll_model_models: ScrollHandle::new(),
             scroll_model_presets: ScrollHandle::new(),
@@ -934,6 +1000,7 @@ impl FolkRoot {
             rp_files_filter,
             file_search_input,
             palette_input,
+            attach_picker_input,
             add_project_input,
             rename_input,
             commit_msg_input,
@@ -1033,6 +1100,8 @@ impl FolkRoot {
             6
         } else if self.app.palette.open {
             7
+        } else if self.app.attach_picker.open {
+            11
         } else if self.app.picker.open {
             8
         } else if self.app.thread_find.open {
@@ -1095,6 +1164,7 @@ impl FolkRoot {
             sync_one(&self.file_search_input, &fv.search_query, cx);
         }
         sync_one(&self.palette_input, &self.app.palette.query, cx);
+        sync_one(&self.attach_picker_input, &self.app.attach_picker.query, cx);
         sync_one(&self.add_project_input, &self.app.add_project.field, cx);
         sync_one(&self.rename_input, &self.app.dialogs.rename_text, cx);
         sync_one(&self.commit_msg_input, &self.app.commit.message, cx);
@@ -1146,6 +1216,7 @@ impl FolkRoot {
                 8 => Some(&self.picker_input),
                 9 => Some(&self.thread_find_input),
                 10 => Some(&self.set_oracle_filter),
+                11 => Some(&self.attach_picker_input),
                 _ => None,
             };
             if let Some(ent) = target {
@@ -1157,6 +1228,12 @@ impl FolkRoot {
                 window.focus(&fh, cx);
             }
         }
+        self.terminal_focused_flag = self.terminal_focused(window);
+        if self.app.terminal.want_focus && !self.app.has_any_modal() && !self.app.picker.open {
+            self.app.terminal.want_focus = false;
+            window.focus(&self.terminal_focus_handle, cx);
+            self.terminal_focused_flag = self.terminal_focused(window);
+        }
         if self.app.composer.want_focus
             && !self.app.has_any_modal()
             && !self.app.picker.open
@@ -1166,6 +1243,26 @@ impl FolkRoot {
             let fh = self.composer_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
         }
+    }
+
+    fn forward_pty_if_focused(&mut self, window: &Window, bytes: &[u8]) -> bool {
+        if !self.terminal_focused(window) || self.app.has_any_modal() {
+            return false;
+        }
+        let k = self.app.active_terminal_key();
+        let wrote = self
+            .app
+            .terminal
+            .entry(&k)
+            .and_then(|e| e.session.as_ref())
+            .is_some_and(|s| {
+                let _ = s.write_bytes(bytes);
+                true
+            });
+        if wrote {
+            self.app.terminal.selection = None;
+        }
+        wrote
     }
 }
 
@@ -1235,6 +1332,9 @@ impl Render for FolkRoot {
                 .child(self.render_transcript(vw, center_w, t, cx))
                 .child(self.render_dock(vw, center_w, t, cx));
         }
+        if let Some(term_drawer) = self.render_terminal_drawer(vh, t, cx) {
+            center = center.child(term_drawer);
+        }
 
         let mut root = div()
             .id("folk-root")
@@ -1247,6 +1347,10 @@ impl Render for FolkRoot {
             .flex()
             .flex_row()
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
+                if this.forward_pty_if_focused(window, b"\x0b") {
+                    cx.notify();
+                    return;
+                }
                 if !this.app.has_any_modal() || this.app.palette.open {
                     this.app.close_all_popups();
                     this.app.palette.open = !this.app.palette.open;
@@ -1261,7 +1365,11 @@ impl Render for FolkRoot {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NewThread, _, cx| {
+            .on_action(cx.listener(|this, _: &NewThread, window, cx| {
+                if this.forward_pty_if_focused(window, b"\x0e") {
+                    cx.notify();
+                    return;
+                }
                 if !this.app.has_any_modal() {
                     if this.app.no_project_active || this.app.projects.is_empty() {
                         let _ = this.app.open_new_no_project_thread();
@@ -1272,7 +1380,11 @@ impl Render for FolkRoot {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(move |this, _: &ToggleSidebar, _, cx| {
+            .on_action(cx.listener(move |this, _: &ToggleSidebar, window, cx| {
+                if this.forward_pty_if_focused(window, b"\x02") {
+                    cx.notify();
+                    return;
+                }
                 if !this.app.has_any_modal() {
                     this.app.toggle_project_sidebar(vw);
                     cx.notify();
@@ -1281,6 +1393,12 @@ impl Render for FolkRoot {
             .on_action(cx.listener(move |this, _: &ToggleRightPanel, _, cx| {
                 if !this.app.has_any_modal() {
                     this.app.toggle_workspace_panel(vw);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
+                if !this.app.has_any_modal() {
+                    this.app.toggle_terminal();
                     cx.notify();
                 }
             }))
@@ -1295,6 +1413,10 @@ impl Render for FolkRoot {
                 }
             }))
             .on_action(cx.listener(|this, _: &FindInView, window, cx| {
+                if this.forward_pty_if_focused(window, b"\x06") {
+                    cx.notify();
+                    return;
+                }
                 if this.app.settings.open {
                     let fh = this.settings_search_input.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
@@ -1311,7 +1433,38 @@ impl Render for FolkRoot {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+            .on_action(cx.listener(|this, _: &CopySelection, window, cx| {
+                if this.terminal_focused(window) && !this.app.has_any_modal() {
+                    let k = this.app.active_terminal_key();
+                    if let Some(sel) = this.app.terminal.selection.take() {
+                        if sel.anchor != sel.head {
+                            if let Some(s) = this
+                                .app
+                                .terminal
+                                .entry(&k)
+                                .and_then(|e| e.session.as_ref())
+                            {
+                                let txt = s.extract_selection(sel.anchor, sel.head);
+                                if !txt.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                    this.app.toast("Copied terminal selection", false);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s) = this
+                        .app
+                        .terminal
+                        .entry(&k)
+                        .and_then(|e| e.session.as_ref())
+                    {
+                        let _ = s.write_bytes(b"\x03");
+                    }
+                    cx.notify();
+                    return;
+                }
                 let (selected, sel_scope) = {
                     let st = this.text_selection.borrow();
                     (st.selected_text.clone(), st.scope)
@@ -1367,7 +1520,11 @@ impl Render for FolkRoot {
                 this.app.adjust_ui_scale(None);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &EscapeKey, _, cx| {
+            .on_action(cx.listener(|this, _: &EscapeKey, window, cx| {
+                if this.forward_pty_if_focused(window, b"\x1b") {
+                    cx.notify();
+                    return;
+                }
                 if this.app.handle_escape() {
                     cx.notify();
                 }
@@ -1414,6 +1571,7 @@ impl Render for FolkRoot {
                     || ev.keystroke.modifiers.platform
                     || ev.keystroke.modifiers.shift
                     || this.any_inline_text_input_focused(window, cx)
+                    || this.terminal_focused(window)
                 {
                     return;
                 }
@@ -1435,6 +1593,10 @@ impl Render for FolkRoot {
                     let y: f32 = ev.position.y.into();
                     this.apply_scrollbar_drag(target, grab_off, y);
                     cx.notify();
+                } else if this.app.terminal.selecting {
+                    if this.update_terminal_drag_selection(ev.position) {
+                        cx.notify();
+                    }
                 } else if this.dragging_widget.is_some() {
                     if this.apply_widget_drag(x, y_log, vw, vh) {
                         cx.notify();
@@ -1442,6 +1604,13 @@ impl Render for FolkRoot {
                 } else if this.dragging_sidebar {
                     this.app.side.width = x.clamp(240.0, 420.0);
                     this.app.side.dirty = true;
+                    cx.notify();
+                } else if this.dragging_terminal {
+                    let max_h = (vh * 0.65)
+                        .min((vh - 280.0).max(crate::gui::terminal::MIN_TERMINAL_HEIGHT));
+                    this.app.terminal.height = (vh - y_log)
+                        .clamp(crate::gui::terminal::MIN_TERMINAL_HEIGHT, max_h.max(crate::gui::terminal::MIN_TERMINAL_HEIGHT));
+                    this.app.terminal.dirty = true;
                     cx.notify();
                 } else if this.dragging_rp {
                     let next = (vw - x).clamp(rp_lo, rp_hi.max(rp_lo));
@@ -1461,12 +1630,23 @@ impl Render for FolkRoot {
                         this.app.save_settings_live();
                         changed = true;
                     }
-                    if this.dragging_sidebar || this.dragging_rp {
+                    if this.app.terminal.selecting {
+                        this.app.terminal.selecting = false;
+                        if let Some(sel) = this.app.terminal.selection {
+                            if sel.anchor == sel.head {
+                                this.app.terminal.selection = None;
+                            }
+                        }
+                        changed = true;
+                    }
+                    if this.dragging_sidebar || this.dragging_rp || this.dragging_terminal {
                         this.dragging_sidebar = false;
                         this.dragging_rp = false;
+                        this.dragging_terminal = false;
                         this.app.save_settings_live();
                         this.app.side.dirty = false;
                         this.app.rp.dirty = false;
+                        this.app.terminal.dirty = false;
                         changed = true;
                     }
                     if changed {
@@ -1489,12 +1669,23 @@ impl Render for FolkRoot {
                         this.app.save_settings_live();
                         changed = true;
                     }
-                    if this.dragging_sidebar || this.dragging_rp {
+                    if this.app.terminal.selecting {
+                        this.app.terminal.selecting = false;
+                        if let Some(sel) = this.app.terminal.selection {
+                            if sel.anchor == sel.head {
+                                this.app.terminal.selection = None;
+                            }
+                        }
+                        changed = true;
+                    }
+                    if this.dragging_sidebar || this.dragging_rp || this.dragging_terminal {
                         this.dragging_sidebar = false;
                         this.dragging_rp = false;
+                        this.dragging_terminal = false;
                         this.app.save_settings_live();
                         this.app.side.dirty = false;
                         this.app.rp.dirty = false;
+                        this.app.terminal.dirty = false;
                         changed = true;
                     }
                     if changed {
