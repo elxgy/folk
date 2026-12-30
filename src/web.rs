@@ -3,11 +3,18 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_WEB_CONNS: usize = 16;
+const MAX_RENDERED_TURNS: usize = 200;
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -85,35 +92,33 @@ fn render_page(cfg: &Config, session_dir: &PathBuf, transcript: &[String], last_
 }
 
 fn load_transcript(session_dir: &PathBuf) -> Vec<String> {
-    let raw = fs::read_to_string(session_dir.join("transcript.json")).unwrap_or_default();
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            match crate::json::parse(l) {
-                Ok(v) => {
-                    let role = v.get_str("role").unwrap_or("?");
-                    let content = agent::message_display_line(&v);
-                    let tool = v
-                        .get("tool_calls")
-                        .and_then(|tc| tc.as_arr())
-                        .and_then(|arr| arr.first())
-                        .map(|tc| {
-                            tc.get("function")
-                                .and_then(|f| f.get_str("name"))
-                                .map(|n| format!("[tool {}]", n))
-                                .unwrap_or_else(|| "[tool]".into())
-                        })
-                        .unwrap_or_default();
-                    if tool.is_empty() {
-                        format!("{}: {}", role, content)
-                    } else {
-                        format!("{}: {} {}", role, tool, content)
-                    }
-                }
-                Err(_) => l.to_string(),
-            }
-        })
-        .collect()
+    let msgs = agent::load_transcript_file(&session_dir.join("transcript.json"));
+    let start = msgs.len().saturating_sub(MAX_RENDERED_TURNS);
+    let mut out = Vec::with_capacity(msgs.len().saturating_sub(start) + 1);
+    if start > 0 {
+        out.push(format!("... ({start} earlier messages omitted) ..."));
+    }
+    for v in &msgs[start..] {
+        let role = v.get_str("role").unwrap_or("?");
+        let content = agent::message_display_line(v);
+        let tool = v
+            .get("tool_calls")
+            .and_then(|tc| tc.as_arr())
+            .and_then(|arr| arr.first())
+            .map(|tc| {
+                tc.get("function")
+                    .and_then(|f| f.get_str("name"))
+                    .map(|n| format!("[tool {}]", n))
+                    .unwrap_or_else(|| "[tool]".into())
+            })
+            .unwrap_or_default();
+        if tool.is_empty() {
+            out.push(format!("{}: {}", role, content));
+        } else {
+            out.push(format!("{}: {} {}", role, tool, content));
+        }
+    }
+    out
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -191,15 +196,39 @@ impl RequestError {
     }
 }
 
+fn read_bounded_line(reader: &mut BufReader<&TcpStream>) -> Result<String, RequestError> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| RequestError::bad(format!("cannot read request: {}", e)))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > MAX_HEADER_LINE_BYTES {
+                return Err(RequestError::too_large("header line too large"));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > MAX_HEADER_LINE_BYTES {
+            return Err(RequestError::too_large("header line too large"));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn read_request(
     stream: &TcpStream,
 ) -> Result<(String, String, Option<String>, Option<String>, String), RequestError> {
     let mut reader = BufReader::new(stream);
-    let mut first = String::new();
-    reader
-        .read_line(&mut first)
-        .map_err(|e| RequestError::bad(format!("cannot read request: {}", e)))?;
-    let first = first.trim().to_string();
+    let first = read_bounded_line(&mut reader)?.trim().to_string();
     let parts: Vec<&str> = first.split_whitespace().collect();
     if parts.len() < 3 {
         return Err(RequestError::bad("bad request line"));
@@ -210,14 +239,16 @@ fn read_request(
     let mut origin: Option<String> = None;
     let mut host: Option<String> = None;
     let mut chunked = false;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| RequestError::bad(format!("cannot read headers: {}", e)))?;
-        let line = line.trim();
+        let line_raw = read_bounded_line(&mut reader)?;
+        let line = line_raw.trim();
         if line.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(RequestError::bad("too many headers"));
         }
         let (name, value) = match line.split_once(':') {
             Some(pair) => pair,
@@ -269,7 +300,9 @@ fn reason_phrase(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -324,6 +357,13 @@ fn handle_conn(stream: TcpStream, cfg: Config, session_dir: PathBuf, port: u16) 
             // overwrite each other's transcript.
             let guard = run_lock().lock().unwrap_or_else(|e| e.into_inner());
             let transcript_path = session_dir.join("transcript.json");
+            let _writer = match agent::session_writer(&cfg) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    let page = render_page(&cfg, &session_dir, &load_transcript(&session_dir), &e);
+                    return respond(&stream, 409, &page);
+                }
+            };
             let initial = agent::load_or_init_messages_for_config(
                 &transcript_path,
                 &cfg,
@@ -363,7 +403,8 @@ fn handle_conn(stream: TcpStream, cfg: Config, session_dir: PathBuf, port: u16) 
     }
 }
 
-pub fn run(port: u16, cfg: Config, session_dir: PathBuf) -> Result<(), String> {
+pub fn run(port: u16, mut cfg: Config, session_dir: PathBuf) -> Result<(), String> {
+    cfg.session_dir = Some(session_dir.clone());
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("cannot bind 127.0.0.1:{}: {}", port, e))?;
     println!("folk web listening on http://127.0.0.1:{}", port);
@@ -372,9 +413,21 @@ pub fn run(port: u16, cfg: Config, session_dir: PathBuf) -> Result<(), String> {
             Ok(s) => {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+                if ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel) >= MAX_WEB_CONNS {
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::Release);
+                    let _ = respond(&s, 503, "<html><body>server busy</body></html>");
+                    continue;
+                }
                 let cfg = cfg.clone();
                 let session_dir = session_dir.clone();
                 thread::spawn(move || {
+                    struct ConnGuard;
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            ACTIVE_CONNS.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                    let _guard = ConnGuard;
                     if let Err(e) = handle_conn(s, cfg, session_dir, port) {
                         eprintln!("folk web: {}", e);
                     }

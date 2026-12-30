@@ -249,17 +249,60 @@ pub fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
+            "--allow-destructive" => {
+                cfg.allow_destructive = true;
+            }
             _ => {}
         }
         i += 1;
     }
     cfg.workdir = std::fs::canonicalize(&cfg.workdir).unwrap_or(cfg.workdir);
 
+    const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut reader = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut read_any = false;
+        loop {
+            let avail = reader.fill_buf().map_err(|e| e.to_string())?;
+            if avail.is_empty() {
+                break;
+            }
+            read_any = true;
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                let take = nl + 1;
+                if buf.len().saturating_add(take) <= MAX_MCP_LINE_BYTES {
+                    buf.extend_from_slice(&avail[..take]);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(take);
+                break;
+            }
+            let len = avail.len();
+            if buf.len().saturating_add(len) <= MAX_MCP_LINE_BYTES {
+                buf.extend_from_slice(avail);
+            } else {
+                oversized = true;
+            }
+            reader.consume(len);
+        }
+        if !read_any {
+            break;
+        }
+        if oversized {
+            let resp = error_response(&Value::Null, -32600, "request exceeds 4 MiB limit");
+            out.write_all(resp.to_json().as_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(b"\n").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }

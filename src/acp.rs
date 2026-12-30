@@ -349,6 +349,7 @@ fn run_prompt(
     );
     let transcript_path = session.session_dir.join("transcript.json");
     // Continue the session: reload prior turns persisted by earlier prompts.
+    let _writer = agent::session_writer(&cfg)?;
     let initial = agent::load_or_init_messages_for_config(
         &transcript_path,
         &cfg,
@@ -525,24 +526,84 @@ fn parse_error_response(err: &str) -> Value {
 }
 
 pub fn run() -> Result<(), String> {
+    const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_ACP_QUEUE: usize = 16;
     let stdin = std::io::stdin();
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let (tx, rx) = mpsc::channel::<Value>();
+    let queued_cancels: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let (tx, rx) = mpsc::sync_channel::<Value>(MAX_ACP_QUEUE);
     let worker_out = Arc::clone(&stdout);
     let worker_cancels = Arc::clone(&active_cancels);
+    let worker_queued_cancels = Arc::clone(&queued_cancels);
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut agent = Agent::with_cancels(worker_cancels);
         let mut writer = SharedStdout(worker_out);
         while let Ok(req) = rx.recv() {
+            if req.get_str("method") == Some("session/prompt") {
+                if let Some(sid) = req.get("params").and_then(|p| p.get_str("sessionId")) {
+                    let was_cancelled = worker_queued_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(sid);
+                    if was_cancelled {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        write_response(
+                            &mut writer,
+                            result_response(&id, obj(vec![("stopReason", Value::Str("cancelled".into()))])),
+                        )?;
+                        continue;
+                    }
+                }
+            }
             agent.handle(req, &mut writer)?;
         }
         Ok(())
     });
     let mut main_writer = SharedStdout(stdout);
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut reader = stdin.lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        let mut read_any = false;
+        loop {
+            let avail = reader.fill_buf().map_err(|e| e.to_string())?;
+            if avail.is_empty() {
+                break;
+            }
+            read_any = true;
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                let take = nl + 1;
+                if buf.len().saturating_add(take) <= MAX_ACP_LINE_BYTES {
+                    buf.extend_from_slice(&avail[..take]);
+                } else {
+                    oversized = true;
+                }
+                reader.consume(take);
+                break;
+            }
+            let len = avail.len();
+            if buf.len().saturating_add(len) <= MAX_ACP_LINE_BYTES {
+                buf.extend_from_slice(avail);
+            } else {
+                oversized = true;
+            }
+            reader.consume(len);
+        }
+        if !read_any {
+            break;
+        }
+        if oversized {
+            write_response(
+                &mut main_writer,
+                error_response(&Value::Null, -32600, "request exceeds 4 MiB limit"),
+            )?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
@@ -558,17 +619,36 @@ pub fn run() -> Result<(), String> {
                 .get("params")
                 .and_then(|p| p.get_str("sessionId"))
                 .unwrap_or("");
-            if let Some(flag) = active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(sid)
-            {
-                flag.store(true, Ordering::SeqCst);
+            if !sid.is_empty() {
+                let mut found = false;
+                if let Some(flag) = active_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(sid)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                    found = true;
+                }
+                if !found {
+                    queued_cancels
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(sid.to_string());
+                }
             }
             continue;
         }
-        if tx.send(req).is_err() {
-            break;
+        match tx.try_send(req) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(rejected)) => {
+                if let Some(id) = rejected.get("id") {
+                    write_response(
+                        &mut main_writer,
+                        error_response(id, -32000, "server busy: request queue full"),
+                    )?;
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => break,
         }
     }
     drop(tx);

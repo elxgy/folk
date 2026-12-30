@@ -123,12 +123,13 @@ fn cli_events(ev: &agent::AgentEvent) {
         agent::AgentEvent::Compaction { ok, detail } => {
             if !*ok { eprintln!("folk: {}", detail); }
         }
-        agent::AgentEvent::Turn { n, context_tokens, prompt_tokens, completion_tokens, elapsed_secs, timings } => {
+        agent::AgentEvent::Turn { n, context_tokens, context_measured, prompt_tokens, completion_tokens, elapsed_secs, timings, .. } => {
             let kv = timings
                 .cache_hit_ratio()
                 .map(|r| format!(", kv {:.0}%", r * 100.0))
                 .unwrap_or_default();
-            eprintln!("[folk turn {}: context {} tokens (est.), in {} out {}, {}s{}]", n, context_tokens, prompt_tokens, completion_tokens, elapsed_secs, kv);
+            let source = if *context_measured { "measured" } else { "est." };
+            eprintln!("[folk turn {}: context {} tokens ({}), in {} out {}, {}s{}]", n, context_tokens, source, prompt_tokens, completion_tokens, elapsed_secs, kv);
         }
         agent::AgentEvent::ToolCall { n, name, command } => eprintln!("folk: {} (turn {}): {}", name, n, command),
         agent::AgentEvent::ToolOutputChunk { .. } => {}
@@ -489,6 +490,7 @@ fn main() -> Result<(), String> {
         } else {
             format!("/goal {}", joined.trim())
         };
+        let _writer = agent::session_writer(&cfg)?;
         let msgs = agent::load_or_init_messages_for_config(&tx_path, &cfg, prompt, false, false);
         return agent::run_goal_loop(&cfg, msgs, run_mode, &cli_events, agent::AgentHooks::default());
     }
@@ -501,6 +503,7 @@ fn main() -> Result<(), String> {
             if line.is_empty() || line.eq_ignore_ascii_case("exit") || line.eq_ignore_ascii_case("quit") {
                 break;
             }
+            let _writer = agent::session_writer(&cfg)?;
             let msgs = agent::load_or_init_messages_for_config(&tx_path, &cfg, line.to_string(), false, false);
             if let Err(e) = agent::run_agent_with_loop(&cfg, msgs, &cli_events, agent::AgentHooks::default()) {
                 eprintln!("folk: turn failed: {e}");
@@ -509,6 +512,7 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    let _writer = agent::session_writer(&cfg)?;
     let msgs = agent::load_or_init_messages_for_config(&tx_path, &cfg, task.join(" "), false, false);
     agent::run_agent_with_loop(&cfg, msgs, &cli_events, agent::AgentHooks::default())
 }

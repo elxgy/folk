@@ -163,6 +163,8 @@ pub fn start(
         .arg(cfg.max_output_chars.to_string())
         .arg("--context-window")
         .arg(cfg.context_window.to_string())
+        .arg("--slots")
+        .arg(cfg.server_slots.to_string())
         .arg("--compact-threshold")
         .arg(cfg.compact_threshold.to_string())
         .arg("--compact-keep")
@@ -179,6 +181,9 @@ pub fn start(
     }
     if !cfg.compact {
         child.arg("--no-compact");
+    }
+    if cfg.allow_destructive {
+        child.arg("--allow-destructive");
     }
     if !cfg.api_key.trim().is_empty() {
         child.env("FOLK_API_KEY", cfg.api_key.trim());
@@ -363,6 +368,11 @@ pub fn child_run(args: &[String]) -> Result<(), String> {
                     cfg.context_window = v.parse().unwrap_or(cfg.context_window);
                 }
             }
+            "--slots" => {
+                if let Some(v) = next(&mut i) {
+                    cfg.server_slots = v.parse().unwrap_or(cfg.server_slots);
+                }
+            }
             "--compact-threshold" => {
                 if let Some(v) = next(&mut i) {
                     cfg.compact_threshold = v.parse().unwrap_or(cfg.compact_threshold);
@@ -379,6 +389,7 @@ pub fn child_run(args: &[String]) -> Result<(), String> {
                 }
             }
             "--no-compact" => cfg.compact = false,
+            "--allow-destructive" => cfg.allow_destructive = true,
             "--loop" => {
                 if let Some(v) = next(&mut i) {
                     if let Some(m) = agent::LoopMode::parse_opt(&v) {
@@ -429,7 +440,9 @@ pub fn child_run(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| agent::new_session_dir(None));
     cfg.workdir = fs::canonicalize(&cfg.workdir).unwrap_or(cfg.workdir);
     agent::apply_project_config(&mut cfg, explicit_loop, explicit_effort);
+    cfg.session_dir = Some(session_dir.clone());
     let transcript_path = session_dir.join("transcript.json");
+    let _writer = agent::session_writer(&cfg)?;
     let initial = agent::load_or_init_messages_for_config(&transcript_path, &cfg, task, false, false);
     let final_text = std::sync::Mutex::new(Option::<String>::None);
     let error = std::sync::Mutex::new(Option::<String>::None);
