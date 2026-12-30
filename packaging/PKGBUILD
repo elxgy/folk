@@ -1,10 +1,10 @@
 # Personal PKGBUILD for folk (Arch/CachyOS). Packages the local tree with cargo.
 # Build (from the packaging dir):   cd packaging && makepkg -f
-# Install (needs root):             sudo pacman -U packaging/folk-0.2.0-51-x86_64.pkg.tar.zst
+# Install (needs root):             sudo pacman -U packaging/folk-0.2.0-53-x86_64.pkg.tar.zst
 # The registry cache must be warm: the release build runs with --offline first.
 pkgname=folk
 pkgver=0.2.0
-pkgrel=51
+pkgrel=53
 pkgdesc="Local-model coding agent: CLI, daemon, MCP/ACP/web, native GPUI desktop app"
 arch=('x86_64')
 license=('MIT')
