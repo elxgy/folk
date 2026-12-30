@@ -48,6 +48,23 @@ fn pid_alive(pid: u32) -> bool {
     exe_ok && parts.iter().any(|a| *a == "--daemon-child")
 }
 
+fn pid_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_start_ticks(&stat)
+}
+
+fn parse_proc_start_ticks(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn pid_alive_for_state(pid: u32, state: &Value) -> bool {
+    pid_alive(pid)
+        && state
+            .get_num("start_ticks")
+            .map(|ticks| pid_start_ticks(pid) == Some(ticks as u64))
+            .unwrap_or(true)
+}
+
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     fs::write(path, value.to_json()).map_err(|e| e.to_string())
@@ -177,8 +194,16 @@ pub fn start(
     child.stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?));
     child.stderr(Stdio::from(log));
     let mut child = child.spawn().map_err(|e| e.to_string())?;
+    let start_ticks = match pid_start_ticks(child.id()) {
+        Some(ticks) => ticks,
+        None => {
+            let _ = child.kill();
+            return Err("cannot read daemon process identity".to_string());
+        }
+    };
     let state = obj(vec![
         ("pid", Value::Num(child.id() as f64)),
+        ("start_ticks", Value::Num(start_ticks as f64)),
         ("session_dir", Value::Str(session_dir.display().to_string())),
         ("workdir", Value::Str(workdir.display().to_string())),
         ("started_at", Value::Num(now_secs() as f64)),
@@ -202,7 +227,7 @@ pub fn status() -> Result<String, String> {
         Err(_) => return Ok("no daemon running".to_string()),
     };
     let pid = state.get_num("pid").map(|n| n as u32).unwrap_or(0);
-    let alive = pid_alive(pid);
+    let alive = pid_alive_for_state(pid, &state);
     let mut out = format!(
         "daemon: pid {} {} session {} started {}",
         pid,
@@ -240,7 +265,16 @@ pub fn stop() -> Result<String, String> {
         Err(_) => return Ok("no daemon running".to_string()),
     };
     let pid = state.get_num("pid").map(|n| n as u32).unwrap_or(0);
-    if !pid_alive(pid) {
+    let Some(start_ticks) = state.get_num("start_ticks").map(|n| n as u64) else {
+        if pid_alive(pid) {
+            return Err(format!(
+                "cannot safely stop legacy daemon pid {pid} without its recorded process identity"
+            ));
+        }
+        let _ = fs::remove_file(daemon_file());
+        return Ok("daemon not running (stale state cleared)".to_string());
+    };
+    if !pid_alive(pid) || pid_start_ticks(pid) != Some(start_ticks) {
         let _ = fs::remove_file(daemon_file());
         return Ok("daemon not running (stale state cleared)".to_string());
     }
@@ -442,5 +476,20 @@ pub fn child_run(args: &[String]) -> Result<(), String> {
     }
     println!("{}", out);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_proc_start_ticks;
+
+    #[test]
+    fn parses_start_ticks_after_a_command_name_with_parentheses() {
+        let mut fields = vec!["S".to_string()];
+        fields.extend((4..=21).map(|n| n.to_string()));
+        fields.push("987654".to_string());
+        let stat = format!("123 (folk command ) detail) {}", fields.join(" "));
+
+        assert_eq!(parse_proc_start_ticks(&stat), Some(987654));
+    }
 }
 
