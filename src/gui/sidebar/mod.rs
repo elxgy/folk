@@ -7,7 +7,7 @@ use crate::gui::theme::{
     collapse_ws, folk_mark, icon, spx as px, with_alpha, Ico, Theme, T_CAPTION, T_SMALL, UI_FONT,
 };
 use crate::gui::ui_kit::{
-    arc_spinner, btn_compact, folk_tooltip, icon_btn, monogram_tile, ScrollbarTarget,
+    btn_compact, folk_tooltip, icon_btn, monogram_tile, working_indicator, ScrollbarTarget,
 };
 use gpui::{div, prelude::*, AnyElement, Context, Focusable, FontWeight, SharedString};
 use std::collections::HashMap;
@@ -21,7 +21,6 @@ impl FolkRoot {
         let compact = self.app.theme_ui.density_compact;
         let row_h = if compact { 26.0 } else { 29.0 };
         let proj_h = if compact { 28.0 } else { 30.0 };
-        let phase = self.spinner_phase();
         let find_q = self.app.side.find_text.trim().to_lowercase();
         let active_sd = self.app.cfg.session_dir.clone();
         let active_draft = self.app.side.active_draft;
@@ -314,7 +313,7 @@ impl FolkRoot {
                 )
                 .when(!np_expanded && (np_any_running || np_any_unread), |d| {
                     d.child(if np_any_running {
-                        arc_spinner(11.0, 1.5, phase, t.link).into_any_element()
+                        working_indicator("sb-np-work", 12.0, t.link_prose).into_any_element()
                     } else {
                         div()
                             .size(px(6.0))
@@ -499,7 +498,12 @@ impl FolkRoot {
                             )
                             .when(is_run || is_unread, |d| {
                                 d.child(if is_run {
-                                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
+                                    working_indicator(
+                                        SharedString::from(format!("sb-np-run-{si}")),
+                                        12.5,
+                                        t.link_prose,
+                                    )
+                                    .into_any_element()
                                 } else {
                                     div()
                                         .size(px(6.0))
@@ -752,7 +756,12 @@ impl FolkRoot {
                 )
                 .when(!expanded && (any_running || any_unread), |d| {
                     d.child(if any_running {
-                        arc_spinner(11.0, 1.5, phase, t.link).into_any_element()
+                        working_indicator(
+                            SharedString::from(format!("sb-proj-work-{pi}")),
+                            12.0,
+                            t.link_prose,
+                        )
+                        .into_any_element()
                     } else {
                         div()
                             .size(px(6.0))
@@ -954,7 +963,12 @@ impl FolkRoot {
                             )
                             .when(is_run || is_unread, |d| {
                                 d.child(if is_run {
-                                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
+                                    working_indicator(
+                                        SharedString::from(format!("sb-s-run-{pi}-{si}")),
+                                        12.5,
+                                        t.link_prose,
+                                    )
+                                    .into_any_element()
                                 } else {
                                     div()
                                         .size(px(6.0))

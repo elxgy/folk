@@ -203,7 +203,7 @@ impl FolkRoot {
                 .items_center()
                 .gap(px(6.0))
                 .child(if probe_pending {
-                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
+                    arc_spinner(12.0, 1.5, phase, t.muted).into_any_element()
                 } else {
                     div()
                         .size(px(7.0))
@@ -745,7 +745,7 @@ impl FolkRoot {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(if oracle_probing {
-                                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
+                                    arc_spinner(12.0, 1.5, phase, t.muted).into_any_element()
                                 } else {
                                     div()
                                         .size(px(7.0))
@@ -1147,7 +1147,7 @@ impl FolkRoot {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(arc_spinner(12.0, 1.5, phase, t.warn))
+                    .child(arc_spinner(12.0, 1.5, phase, t.muted))
                     .child(
                         div()
                             .text_size(px(T_MICRO))
@@ -1248,7 +1248,7 @@ impl FolkRoot {
                                                 }),
                                         )
                                         .child(if sx_pending.is_some() || sx_probing {
-                                            arc_spinner(10.5, 1.4, phase, t.warn).into_any_element()
+                                            arc_spinner(10.5, 1.4, phase, t.muted).into_any_element()
                                         } else {
                                             div()
                                                 .size(px(6.5))

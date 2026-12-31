@@ -236,7 +236,7 @@ impl FolkRoot {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(arc_spinner(13.0, 1.6, phase, t.link))
+                    .child(arc_spinner(13.0, 1.6, phase, t.muted))
                     .child(
                         div()
                             .text_size(px(T_SMALL))

@@ -1,6 +1,5 @@
 use crate::gui::root::FolkRoot;
 use crate::gui::theme::{icon, spx as px, Ico, Theme, T_CAPTION, T_MICRO};
-use crate::gui::ui_kit::arc_spinner;
 use folk::json::{self, Value};
 use gpui::{div, prelude::*, AnyElement, Context, FontWeight, Hsla, SharedString};
 use std::fs;
@@ -86,7 +85,6 @@ impl FolkRoot {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let phase = self.spinner_phase();
         let sd = self.app.cfg.session_dir.as_ref()?;
         let steps =
             super::SessionFile::read(&mut self.app.rp.plan_cache, sd, "plan.json", |path| {
@@ -180,7 +178,7 @@ impl FolkRoot {
             let (marker, color) = match status.as_str() {
                 "completed" | "done" => (icon(Ico::Check, 13.0, t.ok).into_any_element(), t.muted),
                 "in_progress" | "running" => (
-                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element(),
+                    icon(Ico::CircleDot, 13.0, t.link_prose).into_any_element(),
                     t.ink,
                 ),
                 _ => (icon(Ico::Circle, 13.0, t.faint).into_any_element(), t.soft),

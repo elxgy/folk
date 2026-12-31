@@ -282,77 +282,84 @@ fn audit_02_streaming_goal_and_subagents() {
     );
 
     let sd_clone = sd.clone();
-    render_audit_png("03_live_goal_subagents.png", 1440.0, 900.0, move |app| {
-        app.apply_theme("storm-slate", Appearance::Dark, false);
-        app.cfg.session_dir = Some(sd_clone.clone());
-        app.lines = vec![
-            "You: /goal Migrate folk-gui to GPUI 0.3.0 and verify all views visually".into(),
-            "@subagent parallel (1): worker\n=== [1] worker ===\nVerified 4-slot KV affinity and clean worktree diff.\n[worktree kept: /tmp/wt-sub]".into(),
-        ];
-        app.rp.ctx_expanded = false;
-        app.rp
-            .expanded_subagent_rows
-            .insert("hist:1:0:worker".into());
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let (stx, _srx) = std::sync::mpsc::channel();
-        app.runs.insert(
-            sd_clone,
-            ActiveRun {
-                rx,
-                steer_tx: stx,
-                pending_steers: Vec::new(),
-                is_goal: false,
-                cancel: Arc::new(AtomicBool::new(false)),
-                started: Instant::now(),
-                partial: "Running final visual verification pass across dark and light palettes, GPU native widgets, and modal overlays...".into(),
-                reasoning: "Comparing Storm Slate Dark contrast ratios and inspecting widget chart bounds at narrow and wide widths.".into(),
-                live_tool_cmd: Some("cargo test --bin folk-gui visual_audit".into()),
-                live_tool_out: "running 5 tests\ntest audit_01_workspace_dark_and_light ... ok".into(),
-                live_status: Some("Pass 2 · verifying visual audit".into()),
-                live_subagents: vec![
-                    LiveSubagent {
-                        role: "ui-auditor".into(),
-                        task: "Inspect dark & light contrast".into(),
-                        worktree: true,
-                        slot_id: Some(1),
-                        status: SubagentState::Running,
-                        detail: "Checking right-panel widget margins and header truncation".into(),
-                        steps: 4,
-                        started: Instant::now(),
-                        finished_secs: None,
-                    },
-                    LiveSubagent {
-                        role: "chart-verifier".into(),
-                        task: "Verify arc gauge & area chart bounds".into(),
-                        worktree: false,
-                        slot_id: Some(2),
-                        status: SubagentState::Done,
-                        detail: "All 3 chart types render cleanly at 2x HiDPI".into(),
-                        steps: 3,
-                        started: Instant::now(),
-                        finished_secs: Some(6),
-                    },
-                ],
-                active_delegate_header: None,
-                turn_count: 2,
-                tok_chars: 240,
-                first_tok_at: Some(Instant::now()),
-                last_tok_s: Some(61.2),
-                ctx_tokens: 44_800,
-                ctx_measured: true,
-                last_prompt_tokens: None,
-                ctx_breakdown: app.rp.ctx_breakdown,
-                last_timings: app.last_timings.clone(),
-                lines_cache: vec![],
-                queued: vec![("Polish any spacing issues found in audit".into(), vec![])],
-                last_prompt: "/goal".into(),
-                pending_question: None,
-                pending_oracle: None,
-                pending_bash: None,
-            },
-        );
-        app.live_thinking_open = true;
-    });
+    for (fname, appearance) in [
+        ("03_live_goal_subagents.png", Appearance::Dark),
+        ("03b_live_working_steer_light.png", Appearance::Light),
+    ] {
+        let sd_run = sd_clone.clone();
+        render_audit_png(fname, 1440.0, 900.0, move |app| {
+            app.apply_theme("storm-slate", appearance, false);
+            app.cfg.session_dir = Some(sd_run.clone());
+            app.lines = vec![
+                "You: /goal Migrate folk-gui to GPUI 0.3.0 and verify all views visually".into(),
+                "@steer Focus on light-mode contrast and spacing in the right panel first".into(),
+                "@subagent parallel (1): worker\n=== [1] worker ===\nVerified 4-slot KV affinity and clean worktree diff.\n[worktree kept: /tmp/wt-sub]".into(),
+            ];
+            app.rp.ctx_expanded = false;
+            app.rp
+                .expanded_subagent_rows
+                .insert("hist:2:0:worker".into());
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let (stx, _srx) = std::sync::mpsc::channel();
+            app.runs.insert(
+                sd_run,
+                ActiveRun {
+                    rx,
+                    steer_tx: stx,
+                    pending_steers: vec!["Also double-check header chip truncation at 1024px".into()],
+                    is_goal: false,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    started: Instant::now() - std::time::Duration::from_secs(14),
+                    partial: "Running final visual verification pass across dark and light palettes, GPU native widgets, and modal overlays...".into(),
+                    reasoning: "Comparing Storm Slate Dark contrast ratios and inspecting widget chart bounds at narrow and wide widths.".into(),
+                    live_tool_cmd: Some("cargo test --bin folk-gui visual_audit".into()),
+                    live_tool_out: "running 5 tests\ntest audit_01_workspace_dark_and_light ... ok".into(),
+                    live_status: Some("Pass 2 · verifying visual audit".into()),
+                    live_subagents: vec![
+                        LiveSubagent {
+                            role: "ui-auditor".into(),
+                            task: "Inspect dark & light contrast".into(),
+                            worktree: true,
+                            slot_id: Some(1),
+                            status: SubagentState::Running,
+                            detail: "Checking right-panel widget margins and header truncation".into(),
+                            steps: 4,
+                            started: Instant::now(),
+                            finished_secs: None,
+                        },
+                        LiveSubagent {
+                            role: "chart-verifier".into(),
+                            task: "Verify arc gauge & area chart bounds".into(),
+                            worktree: false,
+                            slot_id: Some(2),
+                            status: SubagentState::Done,
+                            detail: "All 3 chart types render cleanly at 2x HiDPI".into(),
+                            steps: 3,
+                            started: Instant::now(),
+                            finished_secs: Some(6),
+                        },
+                    ],
+                    active_delegate_header: None,
+                    turn_count: 2,
+                    tok_chars: 240,
+                    first_tok_at: Some(Instant::now()),
+                    last_tok_s: Some(61.2),
+                    ctx_tokens: 44_800,
+                    ctx_measured: true,
+                    last_prompt_tokens: None,
+                    ctx_breakdown: app.rp.ctx_breakdown,
+                    last_timings: app.last_timings.clone(),
+                    lines_cache: vec![],
+                    queued: vec![("Polish any spacing issues found in audit".into(), vec![])],
+                    last_prompt: "/goal".into(),
+                    pending_question: None,
+                    pending_oracle: None,
+                    pending_bash: None,
+                },
+            );
+            app.live_thinking_open = true;
+        });
+    }
     let _ = fs::remove_dir_all(&sd);
 }
 

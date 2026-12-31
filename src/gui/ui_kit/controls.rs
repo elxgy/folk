@@ -5,9 +5,10 @@ use crate::gui::theme::{
     T_SMALL, UI_FONT,
 };
 use gpui::{
-    canvas, div, point, prelude::*, svg, AnyView, App, Bounds, BoxShadow, Context, Div, ElementId,
-    FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, TimedTransformation, Transformation,
-    Window,
+    canvas, div, point, prelude::*, size, svg, Animation, AnimationExt as _, AnyView, App, Bounds,
+    BoxShadow, ContentMask, Context, Div, Element, ElementId, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, Pixels, SharedString, Stateful, StyledText, Svg,
+    TimedTransformation, Transformation, Window,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -287,8 +288,7 @@ pub(crate) fn popover_card(width: f32, t: Theme) -> Div {
 }
 
 /// Native GPU scene-animated T3 `LoaderCircle` spinner via GPUI `TimedTransformation`.
-/// Paints once and rotates on the GPU at native display refresh rate (e.g. 144 Hz)
-/// with zero `FolkRoot::render()` rebuilds.
+/// Reserved for short indeterminate async actions (server probes, commit draft, Basalt start/stop).
 pub(crate) fn arc_spinner(diameter: f32, _stroke_w: f32, _phase_rad: f32, color: Hsla) -> Svg {
     svg()
         .path("icons/loader_circle.svg")
@@ -299,6 +299,209 @@ pub(crate) fn arc_spinner(diameter: f32, _stroke_w: f32, _phase_rad: f32, color:
             Duration::from_millis(900),
             Transformation::default(),
         ))
+}
+
+/// T3-style calm working indicator (`CircleDashed` with duty-cycled status-pulse opacity).
+/// Matches T3's `TOP_STATUS_ICONS.working` + `--animate-status-pulse` (2s stepped hold/fade).
+pub(crate) fn working_indicator(
+    id: impl Into<ElementId>,
+    diameter: f32,
+    color: Hsla,
+) -> impl IntoElement {
+    icon(Ico::CircleDashed, diameter, color).with_animation(
+        id,
+        Animation::new(Duration::from_millis(2000))
+            .repeat_synced()
+            .with_steps(12),
+        |el, delta| {
+            // 0.0..0.4 hold 1.0, 0.4..0.5 ease down, 0.5..0.9 hold 0.5, 0.9..1.0 ease up
+            let alpha = if delta < 0.4 {
+                1.0
+            } else if delta < 0.5 {
+                1.0 - 0.5 * ((delta - 0.4) / 0.1)
+            } else if delta < 0.9 {
+                0.5
+            } else {
+                0.5 + 0.5 * ((delta - 0.9) / 0.1)
+            };
+            el.opacity(alpha)
+        },
+    )
+}
+
+const SHIMMER_LAYERS: usize = 10;
+const SHIMMER_HALF_WIDTH_PX: f32 = 36.0;
+
+struct ShimmerGlyphs {
+    text: StyledText,
+    highlight: Hsla,
+    is_light: bool,
+    phase: f32,
+}
+
+impl ShimmerGlyphs {
+    fn paint_highlight(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let width: f32 = bounds.size.width.into();
+        let height: f32 = bounds.size.height.into();
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let half_w = SHIMMER_HALF_WIDTH_PX.min((width * 0.65).max(18.0));
+        let pad = half_w + 8.0;
+        let center = -pad + self.phase * (width + pad * 2.0);
+        let masks: [Option<ContentMask<Pixels>>; SHIMMER_LAYERS] = std::array::from_fn(|layer| {
+            let radius = half_w * (1.0 - layer as f32 / SHIMMER_LAYERS as f32);
+            let left = (center - radius).max(0.0);
+            let right = (center + radius).min(width);
+            (right > left).then(|| ContentMask {
+                bounds: Bounds::new(
+                    point(bounds.origin.x + gpui::px(left), bounds.origin.y),
+                    size(gpui::px(right - left), bounds.size.height),
+                ),
+            })
+        });
+        if masks.iter().all(Option::is_none) {
+            return;
+        }
+        let peak_opacity: f32 = if self.is_light { 0.86 } else { 0.82 };
+        let layer_opacity = 1.0 - (1.0 - peak_opacity).powf(1.0 / SHIMMER_LAYERS as f32);
+        let color = Hsla {
+            a: self.highlight.a * layer_opacity,
+            ..self.highlight
+        };
+        let layout = self.text.layout();
+        let line_height = layout.line_height();
+        let mut line_origin = bounds.origin;
+        window.paint_layer(|window| {
+            for wrapped in layout.line_layouts() {
+                let line = &wrapped.unwrapped_layout;
+                let baseline_offset = point(
+                    gpui::px(0.0),
+                    (line_height - line.ascent - line.descent) / 2.0 + line.ascent,
+                );
+                let mut wraps = wrapped.wrap_boundaries.iter().peekable();
+                let mut glyph_origin = line_origin;
+                let mut prev_x = gpui::px(0.0);
+                for (run_ix, run) in line.runs.iter().enumerate() {
+                    let glyph_size = cx
+                        .text_system()
+                        .bounding_box(run.font_id, line.font_size)
+                        .size;
+                    for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                        glyph_origin.x += glyph.position.x - prev_x;
+                        if wraps
+                            .peek()
+                            .is_some_and(|w| w.run_ix == run_ix && w.glyph_ix == glyph_ix)
+                        {
+                            wraps.next();
+                            glyph_origin.x = line_origin.x;
+                            glyph_origin.y += line_height;
+                        }
+                        prev_x = glyph.position.x;
+                        if glyph.is_emoji {
+                            continue;
+                        }
+                        let glyph_bounds = Bounds::new(glyph_origin, glyph_size);
+                        let paint_origin =
+                            glyph_origin + baseline_offset + point(gpui::px(0.0), glyph.position.y);
+                        for mask in masks.iter().flatten() {
+                            if !glyph_bounds.intersects(&mask.bounds) {
+                                continue;
+                            }
+                            window.with_content_mask(Some(*mask), |window| {
+                                let _ = window.paint_glyph(
+                                    paint_origin,
+                                    run.font_id,
+                                    glyph.id,
+                                    line.font_size,
+                                    color,
+                                );
+                            });
+                        }
+                    }
+                }
+                line_origin.y += wrapped.size(line_height).height;
+            }
+        });
+    }
+}
+
+impl Element for ShimmerGlyphs {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text
+            .request_layout(global_id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.text
+            .prepaint(global_id, inspector_id, bounds, layout, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text
+            .paint(global_id, inspector_id, bounds, layout, prepaint, window, cx);
+        self.paint_highlight(bounds, window, cx);
+    }
+}
+
+/// T3-style sweeping text highlight (`live-activity-focus`, 2.2s steps(30) infinite).
+/// Inherits parent font, size, color, and truncation via `StyledText`.
+pub(crate) fn shimmer_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    highlight: Hsla,
+    is_light: bool,
+) -> impl IntoElement {
+    ShimmerGlyphs {
+        text: StyledText::new(text.into()),
+        highlight,
+        is_light,
+        phase: 0.0,
+    }
+    .with_animation(
+        id,
+        Animation::new(Duration::from_millis(2200))
+            .repeat_synced()
+            .with_steps(30),
+        |mut this, phase| {
+            this.phase = phase;
+            this
+        },
+    )
 }
 
 /// Zero-cost overlay probe that records its parent's exact window-space bounds on prepaint

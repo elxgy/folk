@@ -7,7 +7,7 @@ use crate::gui::root::FolkRoot;
 use crate::gui::theme::{
     collapse_ws, icon, spx as px, truncate, with_alpha, Ico, Theme, T_CAPTION, T_MICRO,
 };
-use crate::gui::ui_kit::{arc_spinner, folk_tooltip, SelectableText};
+use crate::gui::ui_kit::{folk_tooltip, working_indicator, SelectableText};
 use folk::agent::subagent_concurrency;
 use gpui::{
     div, prelude::*, AnyElement, ClipboardItem, Context, FontWeight, SharedString, StyledText,
@@ -167,7 +167,6 @@ impl FolkRoot {
         let total = items.len();
         let all_done = running == 0 && queued == 0 && failed == 0 && done == total;
         let collapsed = self.app.rp.subagents_collapsed;
-        let phase = self.spinner_phase();
 
         let (badge_txt, badge_col) = if running > 0 && queued > 0 {
             (format!("{running} running · {queued} queued"), t.link_prose)
@@ -274,9 +273,12 @@ impl FolkRoot {
                 expandable && self.app.rp.expanded_subagent_rows.contains(&item.key);
             let has_sub = !is_open && !item.detail.is_empty();
             let marker: AnyElement = match item.status {
-                SubagentState::Running => {
-                    arc_spinner(12.0, 1.5, phase, t.link).into_any_element()
-                }
+                SubagentState::Running => working_indicator(
+                    SharedString::from(format!("rp-sub-work-{idx}")),
+                    12.5,
+                    t.link_prose,
+                )
+                .into_any_element(),
                 SubagentState::Queued => icon(Ico::Circle, 11.5, t.faint).into_any_element(),
                 SubagentState::Done => icon(Ico::Check, 12.0, t.ok).into_any_element(),
                 SubagentState::Error => icon(Ico::X, 12.0, t.red).into_any_element(),

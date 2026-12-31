@@ -11,7 +11,8 @@ use crate::gui::theme::{
     T_PROSE, T_SMALL,
 };
 use crate::gui::ui_kit::{
-    arc_spinner, btn_compact, folk_tooltip, ScrollbarTarget, SelectableText, SelectableTextCtx,
+    btn_compact, folk_tooltip, shimmer_text, working_indicator, ScrollbarTarget, SelectableText,
+    SelectableTextCtx,
 };
 use gpui::{
     div, img, prelude::*, AnyElement, ClipboardItem, Context, FontWeight, ObjectFit, SharedString,
@@ -244,45 +245,16 @@ impl FolkRoot {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("@steer ") {
-                items.push(
-                    div()
-                        .w_full()
-                        .my(px(4.0))
-                        .flex()
-                        .justify_end()
-                        .child(
-                            div()
-                                .max_w(gpui::relative(0.8))
-                                .min_w_0()
-                                .overflow_hidden()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(t.r_ctrl))
-                                .bg(with_alpha(t.link, if t.is_light { 20 } else { 28 }))
-                                .flex()
-                                .items_start()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .pt(px(1.5))
-                                        .text_size(px(T_CAPTION))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.link_prose)
-                                        .child("Steered"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_normal()
-                                        .text_size(px(T_SMALL))
-                                        .text_color(t.ink)
-                                        .child(SharedString::from(rest.trim().to_string())),
-                                ),
-                        )
-                        .into_any_element(),
-                );
+                let continues_steer = i > 0 && lines[i - 1].starts_with("@steer ");
+                items.push(self.render_steer_bubble(
+                    i,
+                    rest.trim(),
+                    false,
+                    continues_steer,
+                    is_active_match,
+                    &sel_ctx,
+                    t,
+                ));
                 i += 1;
                 continue;
             }
@@ -324,12 +296,9 @@ impl FolkRoot {
                 let raw = SharedString::from(rest.to_string());
                 items.push(
                     div()
-                        .my(px(4.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(t.r_ctrl))
-                        .bg(t.raised)
-                        .text_size(px(T_SMALL))
+                        .py(px(4.0))
+                        .px(px(2.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(t.muted)
                         .child(SelectableText::new(
                             hash_str("note", rest).wrapping_add(i as u64),
@@ -508,6 +477,91 @@ impl FolkRoot {
             .justify_end()
             .child(bubble)
             .into_any_element()
+    }
+
+    /// T3-style steered user message bubble (`TimelineUserMessageRow` + `UserMessageDeliveryMarker`):
+    /// calm `t.message` bubble matching normal user messages, with a quiet right-aligned
+    /// `Redo2` + `Steer` (or `Steer · waiting to be read`) marker sitting above the bubble.
+    #[allow(clippy::too_many_arguments)]
+    fn render_steer_bubble(
+        &self,
+        idx: usize,
+        body: &str,
+        unread: bool,
+        continues_steer: bool,
+        is_active_match: bool,
+        sel_ctx: &SelectableTextCtx,
+        t: Theme,
+    ) -> AnyElement {
+        let compact = self.app.theme_ui.density_compact;
+        let raw = SharedString::from(body.to_string());
+        let tip = if unread {
+            "Waiting for the agent to read this. It reads steers between steps, after a running command finishes."
+        } else {
+            "Steered the active turn"
+        };
+        let label = if unread {
+            "Steer · waiting to be read"
+        } else {
+            "Steer"
+        };
+        let bubble = div()
+            .max_w(gpui::relative(0.82))
+            .min_w_0()
+            .rounded(px(t.r_modal))
+            .when(continues_steer, |d| d.rounded_tr(px(t.r_ctrl)))
+            .bg(if is_active_match {
+                with_alpha(t.find_active, if t.is_light { 36 } else { 44 })
+            } else {
+                t.message
+            })
+            .px(px(14.0))
+            .py(px(9.0))
+            .text_size(px(T_PROSE))
+            .line_height(px(22.0))
+            .text_color(t.ink)
+            .child(SelectableText::new(
+                hash_str(if unread { "steer-unread" } else { "steer" }, body)
+                    .wrapping_add(idx as u64),
+                raw.clone(),
+                StyledText::new(raw),
+                sel_ctx.clone(),
+            ));
+
+        let mut col = div()
+            .w_full()
+            .pt(px(if continues_steer {
+                2.0
+            } else if compact {
+                8.0
+            } else {
+                12.0
+            }))
+            .pb(px(if compact { 4.0 } else { 6.0 }))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.0));
+        if !continues_steer {
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "steer-marker-{}-{idx}",
+                        if unread { "pending" } else { "sent" }
+                    )))
+                    .mr(px(4.0))
+                    .tooltip(folk_tooltip(tip))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.0))
+                    .text_size(px(T_CAPTION))
+                    .text_color(t.muted)
+                    .child(icon(Ico::Redo2, 12.0, t.muted))
+                    .child(label),
+            );
+        }
+        col.child(bubble).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,27 +1103,27 @@ impl FolkRoot {
         let mut card = div()
             .w_full()
             .my(px(4.0))
-            .rounded(px(t.r_card))
-            .bg(t.raised)
-            .px(px(12.0))
-            .py(px(9.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(icon(Ico::GitBranch, 14.0, t.muted))
-                    .child(
-                        div()
-                            .text_size(px(T_MICRO))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.soft)
-                            .child(SharedString::from(title)),
-                    ),
-            );
+            .gap(px(2.0))
+            .when(sections.len() > 1, |d| {
+                d.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(Ico::Bot, 13.5, t.muted))
+                        .child(
+                            div()
+                                .text_size(px(T_MICRO))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted)
+                                .child(SharedString::from(title)),
+                        ),
+                )
+            });
 
         for (si, (role, reply, failed)) in sections.iter().enumerate() {
             let key = ThoughtKey::Subagent(idx, si);
@@ -1090,7 +1144,7 @@ impl FolkRoot {
                             .hover(|s| s.bg(t.hover_side))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -1102,21 +1156,24 @@ impl FolkRoot {
                                     cx.notify();
                                 }),
                             )
+                            .child(icon(
+                                if is_open { Ico::ChevDown } else { Ico::ChevRight },
+                                12.0,
+                                t.faint,
+                            ))
+                            .child(icon(
+                                if *failed { Ico::X } else { Ico::Bot },
+                                13.5,
+                                if *failed { t.red } else { t.muted },
+                            ))
                             .child(
                                 div()
-                                    .size(px(6.5))
-                                    .flex_shrink_0()
-                                    .rounded(px(99.0))
-                                    .bg(if *failed { t.red } else { t.ok }),
-                            )
-                            .child(
-                                div()
-                                    .max_w(gpui::relative(0.45))
+                                    .max_w(gpui::relative(0.42))
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(T_SMALL))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink)
+                                    .text_color(if *failed { t.red } else { t.soft })
                                     .child(SharedString::from(role.clone())),
                             )
                             .child(
@@ -1131,19 +1188,17 @@ impl FolkRoot {
                                     } else {
                                         preview
                                     })),
-                            )
-                            .child(icon(
-                                if is_open { Ico::ChevDown } else { Ico::ChevRight },
-                                13.0,
-                                t.faint,
-                            )),
+                            ),
                     )
                     .when(is_open && !reply.is_empty(), |d| {
                         let salt = hash_str("sub", reply).wrapping_add((idx * 17 + si) as u64);
                         d.child(
                             div()
-                                .pl(px(18.0))
+                                .ml(px(14.0))
+                                .pl(px(12.0))
                                 .pb(px(4.0))
+                                .border_l_1()
+                                .border_color(t.hair)
                                 .child(render_markdown(reply, salt, true, t, sel_ctx)),
                         )
                     }),
@@ -1306,27 +1361,6 @@ impl FolkRoot {
     ) -> Option<AnyElement> {
         let sd = self.app.cfg.session_dir.as_ref()?;
         let run = self.app.runs.get(sd)?;
-        let phase = self.spinner_phase();
-
-        let status_label = if let Some(ref st) = run.live_status {
-            st.clone()
-        } else if let Some(ref cmd) = run.live_tool_cmd {
-            format!("Running {}", truncate(cmd, 56))
-        } else if !run.partial.is_empty() {
-            match run.last_tok_s {
-                Some(tps) if tps > 0.5 => format!("Writing · {tps:.0} tok/s"),
-                _ => "Writing…".to_string(),
-            }
-        } else if !run.reasoning.is_empty() {
-            let head = latest_thinking_headline(&run.reasoning);
-            if head.is_empty() {
-                "Thinking…".to_string()
-            } else {
-                format!("Thinking · {}", truncate(&head, 64))
-            }
-        } else {
-            "Working…".to_string()
-        };
 
         let elapsed_secs = run.started.elapsed().as_secs();
         let elapsed_txt = if elapsed_secs < 60 {
@@ -1336,91 +1370,182 @@ impl FolkRoot {
         } else {
             format!("{}h {:02}m", elapsed_secs / 3600, (elapsed_secs % 3600) / 60)
         };
+
+        let is_context_op = run
+            .live_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Compacting") || s.starts_with("Pruning"));
+        let working_label = if is_context_op {
+            let verb = if run
+                .live_status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Pruning"))
+            {
+                "Pruning"
+            } else {
+                "Compacting"
+            };
+            format!("{verb} for {elapsed_txt}")
+        } else {
+            format!("Working for {elapsed_txt}")
+        };
+
+        let has_reasoning = !run.reasoning.trim().is_empty();
+        let has_partial = !run.partial.trim().is_empty();
+        let running_subs = run
+            .live_subagents
+            .iter()
+            .filter(|s| s.status == SubagentState::Running)
+            .count();
+
+        let activity_row: Option<(Ico, String, bool)> = if is_context_op {
+            None
+        } else if let Some(ref st) = run.live_status {
+            Some((Ico::Brain, st.clone(), has_reasoning))
+        } else if let Some(ref cmd) = run.live_tool_cmd {
+            Some((Ico::Terminal, format!("Running {}", truncate(cmd, 64)), false))
+        } else if has_partial {
+            None
+        } else if running_subs > 0 && !has_reasoning {
+            Some((
+                Ico::Bot,
+                format!(
+                    "Waiting on {running_subs} subagent{}",
+                    if running_subs == 1 { "" } else { "s" }
+                ),
+                false,
+            ))
+        } else if has_reasoning {
+            let head = latest_thinking_headline(&run.reasoning);
+            let lbl = if head.is_empty() {
+                "Thinking".to_string()
+            } else {
+                format!("Thinking · {}", truncate(&head, 72))
+            };
+            Some((Ico::Brain, lbl, true))
+        } else {
+            Some((Ico::Brain, "Thinking".to_string(), false))
+        };
+
         let mut block = div()
             .w_full()
-            .pt(px(8.0))
+            .pt(px(6.0))
             .pb(px(14.0))
             .flex()
             .flex_col()
             .gap(px(8.0));
 
-        // Status header with T3 LoaderCircle GPU spinner
-        block = block.child(
-            div()
+        // 1. T3 WorkingTimelineRow: calm hairline divider + muted "Working for Ns" (no spinner)
+        let working_row = div()
+            .w_full()
+            .pt(px(2.0))
+            .pb(px(8.0))
+            .border_b_1()
+            .border_color(with_alpha(t.hair, if t.is_light { 165 } else { 150 }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(T_SMALL))
+                    .text_color(t.muted)
+                    .child(if is_context_op {
+                        shimmer_text("live-working-shimmer", working_label, t.ink, t.is_light)
+                            .into_any_element()
+                    } else {
+                        SharedString::from(working_label).into_any_element()
+                    }),
+            );
+        block = block.child(working_row);
+
+        // 2. T3 LiveActivityRow (ThinkingTimelineRow / LiveWorkEntryTimelineRow):
+        // muted leading Brain/Terminal/Bot icon + sweeping shimmer label.
+        if let Some((ico, label, toggles_reasoning)) = activity_row {
+            let open = self.app.live_thinking_open;
+            let row = div()
+                .id("live-activity-row")
+                .w_full()
+                .min_h(px(24.0))
+                .px(px(2.0))
+                .rounded(px(t.r_ctrl))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(arc_spinner(15.0, 2.0, phase, t.link))
+                .when(toggles_reasoning, |d| {
+                    d.cursor_pointer().on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.app.live_thinking_open = !this.app.live_thinking_open;
+                            this.pause_transcript_follow();
+                            cx.notify();
+                        }),
+                    )
+                })
+                .child(icon(ico, 15.0, t.muted))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_size(px(T_SMALL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.soft)
-                        .child(SharedString::from(status_label)),
+                        .text_color(t.muted)
+                        .child(shimmer_text("live-activity-shimmer", label, t.ink, t.is_light)),
                 )
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_size(px(T_CAPTION))
-                        .text_color(t.faint)
-                        .child(SharedString::from(elapsed_txt)),
-                ),
-        );
+                .when(toggles_reasoning, |d| {
+                    d.child(icon(
+                        if open { Ico::ChevDown } else { Ico::ChevRight },
+                        12.0,
+                        t.faint,
+                    ))
+                });
+            block = block.child(row);
+        }
 
-        // Collapsible live reasoning stream
-        if !run.reasoning.trim().is_empty() {
+        // Collapsible live reasoning stream (T3 WorkLogDetails left-hairline prose style)
+        if has_reasoning {
             let open = self.app.live_thinking_open;
             let tail = stable_thinking_tail(&run.reasoning, 900);
-            block = block.child(
-                div()
-                    .rounded(px(t.r_card))
-                    .bg(t.raised)
-                    .px(px(11.0))
-                    .py(px(7.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .id("live-think-toggle")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.app.live_thinking_open = !this.app.live_thinking_open;
-                                    this.pause_transcript_follow();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(
-                                if open { Ico::ChevDown } else { Ico::ChevRight },
-                                12.0,
-                                t.muted,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(T_CAPTION))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.muted)
-                                    .child("Reasoning"),
-                            ),
-                    )
-                    .when(open, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(T_MICRO))
-                                .line_height(px(18.0))
-                                .text_color(t.muted)
-                                .child(SharedString::from(tail.to_string())),
+            if open {
+                block = block.child(
+                    div()
+                        .ml(px(9.0))
+                        .pl(px(14.0))
+                        .py(px(2.0))
+                        .border_l_1()
+                        .border_color(with_alpha(t.hair, if t.is_light { 185 } else { 150 }))
+                        .text_size(px(T_MICRO))
+                        .line_height(px(18.0))
+                        .text_color(t.muted)
+                        .child(SharedString::from(tail.to_string())),
+                );
+            } else if run.live_tool_cmd.is_some() || has_partial {
+                block = block.child(
+                    div()
+                        .id("live-think-toggle")
+                        .px(px(2.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.app.live_thinking_open = !this.app.live_thinking_open;
+                                this.pause_transcript_follow();
+                                cx.notify();
+                            }),
                         )
-                    }),
-            );
+                        .child(icon(Ico::ChevRight, 12.0, t.faint))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(t.muted)
+                                .child("Reasoning"),
+                        ),
+                );
+            }
         }
 
         // Live bash/tool output card
@@ -1445,7 +1570,7 @@ impl FolkRoot {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(icon(Ico::Terminal, 12.0, t.link))
+                            .child(icon(Ico::Terminal, 12.0, t.muted))
                             .child(
                                 div()
                                     .flex_1()
@@ -1474,15 +1599,20 @@ impl FolkRoot {
             );
         }
 
-        // Compact live subagents strip
+        // Compact live subagents strip (matching right-panel Subagents & T3 status icons)
         if !run.live_subagents.is_empty() {
             let mut srow = div().flex().flex_wrap().gap(px(6.0));
-            for s in &run.live_subagents {
-                let dot = match s.status {
-                    SubagentState::Running => t.link,
-                    SubagentState::Queued => t.warn,
-                    SubagentState::Done => t.ok,
-                    SubagentState::Error => t.red,
+            for (si, s) in run.live_subagents.iter().enumerate() {
+                let marker: AnyElement = match s.status {
+                    SubagentState::Running => working_indicator(
+                        SharedString::from(format!("live-sub-work-{si}")),
+                        11.5,
+                        t.link_prose,
+                    )
+                    .into_any_element(),
+                    SubagentState::Queued => icon(Ico::Circle, 11.0, t.faint).into_any_element(),
+                    SubagentState::Done => icon(Ico::Check, 11.5, t.ok).into_any_element(),
+                    SubagentState::Error => icon(Ico::X, 11.5, t.red).into_any_element(),
                 };
                 srow = srow.child(
                     div()
@@ -1493,11 +1623,7 @@ impl FolkRoot {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(if s.status == SubagentState::Running {
-                            arc_spinner(11.0, 1.5, phase, t.link).into_any_element()
-                        } else {
-                            div().size(px(6.0)).rounded(px(99.0)).bg(dot).into_any_element()
-                        })
+                        .child(marker)
                         .child(
                             div()
                                 .text_size(px(T_CAPTION))
@@ -1520,9 +1646,22 @@ impl FolkRoot {
         }
 
         // Live streamed Markdown partial answer (stable salt keeps drag-selection intact while streaming)
-        if !run.partial.trim().is_empty() {
+        if has_partial {
             let salt = hash_str("live-partial", "active");
             block = block.child(render_markdown(&run.partial, salt, false, t, sel_ctx));
+        }
+
+        // Pending (unread) model steers rendered in-timeline like T3 (`Steer · waiting to be read`)
+        for (si, text) in run.pending_steers.iter().enumerate() {
+            block = block.child(self.render_steer_bubble(
+                100_000 + si,
+                text.trim(),
+                true,
+                si > 0,
+                false,
+                sel_ctx,
+                t,
+            ));
         }
 
         Some(block.into_any_element())

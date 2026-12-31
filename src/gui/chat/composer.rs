@@ -1454,98 +1454,149 @@ impl FolkRoot {
         Some(wrap.into_any_element())
     }
 
+    /// T3-style queued follow-up bubbles (`QueuedRunsControl.tsx`):
+    /// right-aligned unfilled outlined bubbles with quiet `Queued · Send now · ×` controls below.
     fn render_queued_chips(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sd = self.app.cfg.session_dir.as_ref()?;
         let run = self.app.runs.get(sd)?;
-        if run.queued.is_empty() && run.pending_steers.is_empty() {
+        if run.queued.is_empty() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap(px(6.0));
-        for text in &run.pending_steers {
-            row = row.child(
-                div()
-                    .h(px(24.0))
-                    .max_w(px(280.0))
-                    .px(px(8.0))
-                    .rounded(px(t.r_chip))
-                    .bg(t.raised)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(6.0));
+        for (qi, (txt, attachments)) in run.queued.iter().enumerate() {
+            let trimmed = txt.trim();
+            let can_steer_now = attachments.is_empty() && !trimmed.is_empty();
+            let mut bubble = div()
+                .max_w(gpui::relative(0.82))
+                .min_w_0()
+                .rounded(px(t.r_modal))
+                .border_1()
+                .border_color(with_alpha(t.muted, if t.is_light { 115 } else { 95 }))
+                .px(px(12.0))
+                .py(px(7.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            if !attachments.is_empty() {
+                let mut arow = div().flex().flex_wrap().gap(px(4.0));
+                for att in attachments {
+                    arow = arow.child(
                         div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(t.r_chip))
+                            .bg(t.raised)
                             .text_size(px(T_CAPTION))
                             .text_color(t.muted)
-                            .child("Pending"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.soft)
-                            .child(collapse_ws(text)),
-                    ),
-            );
-        }
-        for (qi, (txt, attachments)) in run.queued.iter().enumerate() {
-            let label = if txt.trim().is_empty() {
-                format!("{} attached", attachments.len())
-            } else {
-                collapse_ws(txt)
-            };
-            row = row.child(
-                div()
-                    .h(px(24.0))
-                    .max_w(px(280.0))
-                    .px(px(8.0))
-                    .rounded(px(t.r_chip))
-                    .bg(t.raised)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.link_prose)
-                            .child("Queued"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(T_CAPTION))
-                            .text_color(t.soft)
-                            .child(SharedString::from(label)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("q-del-{qi}")))
-                            .size(px(16.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(d) = this.app.cfg.session_dir.clone() {
-                                        if let Some(r) = this.app.runs.get_mut(&d) {
-                                            if qi < r.queued.len() {
-                                                r.queued.remove(qi);
+                            .child(SharedString::from(att.name.clone())),
+                    );
+                }
+                bubble = bubble.child(arow);
+            }
+            if !trimmed.is_empty() {
+                bubble = bubble.child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(T_SMALL))
+                        .line_height(px(19.0))
+                        .text_color(t.muted)
+                        .child(SharedString::from(trimmed.to_string())),
+                );
+            }
+
+            let mut actions = div()
+                .mr(px(4.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .text_size(px(T_CAPTION))
+                .text_color(t.muted)
+                .child(div().text_color(t.faint).child("Queued"));
+            if can_steer_now {
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("q-send-{qi}")))
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .rounded(px(t.r_chip))
+                        .cursor_pointer()
+                        .tooltip(folk_tooltip("Send into the current turn"))
+                        .hover(|s| s.bg(t.hover_side).text_color(t.ink))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.app.cfg.session_dir.clone() {
+                                    let promoted = this
+                                        .app
+                                        .runs
+                                        .get_mut(&d)
+                                        .filter(|r| qi < r.queued.len())
+                                        .map(|r| r.queued.remove(qi));
+                                    if let Some((text, atts)) = promoted {
+                                        if !atts.is_empty() || !this.app.steer_active_run(text.clone())
+                                        {
+                                            if let Some(r) = this.app.runs.get_mut(&d) {
+                                                r.queued.insert(qi.min(r.queued.len()), (text, atts));
                                             }
                                         }
                                     }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(Ico::X, 10.5, t.muted)),
-                    ),
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon(Ico::ArrowUp, 11.0, t.muted))
+                        .child("Send now"),
+                );
+            }
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("q-del-{qi}")))
+                    .size(px(20.0))
+                    .rounded(px(t.r_chip))
+                    .cursor_pointer()
+                    .tooltip(folk_tooltip("Remove from queue"))
+                    .hover(|s| s.bg(t.hover_side))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = this.app.cfg.session_dir.clone() {
+                                if let Some(r) = this.app.runs.get_mut(&d) {
+                                    if qi < r.queued.len() {
+                                        r.queued.remove(qi);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Ico::X, 11.0, t.muted)),
+            );
+
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(3.0))
+                    .child(bubble)
+                    .child(actions),
             );
         }
-        Some(row.into_any_element())
+        Some(list.into_any_element())
     }
 
     fn render_composer_completions(

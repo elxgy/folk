@@ -1291,7 +1291,7 @@ impl FolkRoot {
                                     ),
                                 )
                                 .when(test_pending, |r| {
-                                    r.child(arc_spinner(14.0, 1.6, phase, t.link))
+                                    r.child(arc_spinner(14.0, 1.6, phase, t.muted))
                                 }),
                         ),
                 )
@@ -1464,7 +1464,7 @@ impl FolkRoot {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .when(draft_pending, |d| d.child(arc_spinner(12.0, 1.5, phase, t.link)))
+                            .when(draft_pending, |d| d.child(arc_spinner(12.0, 1.5, phase, t.muted)))
                             .child(
                                 btn_compact("cm-draft", "Draft with model", None, false, t)
                                     .on_mouse_down(
